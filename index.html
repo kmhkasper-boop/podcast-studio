@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio">🎙</span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v4.1</span>
+    <span class="pill ver" id="verPill">v4.2</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -656,7 +656,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v4.1 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v4.2 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -692,6 +692,39 @@
           <div><kbd>⌘Z</kbd> / <kbd>⌘⇧Z</kbd> Undo / Redo</div>
           <div><kbd>⌘</kbd> + Wheel Zoom timeline</div>
           <div><kbd>Esc</kbd> Clear selection</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+
+  <div id="matchSyncModal" class="modal" hidden>
+    <div class="modal-card match-sync-card">
+      <div class="modal-head">
+        <h2 id="matchSyncTitle">🎯 Match Playhead Sync</h2>
+        <button id="matchSyncCloseBtn" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-top:0;font-size:12.5px">Scrub the camera clip to a clear visual cue (clap, flash, or first word), align the audio playhead to that exact sound, then click <strong>Lock Sync</strong>.</p>
+        <div class="match-sync-preview">
+          <canvas id="matchSyncCanvas" width="480" height="270"></canvas>
+        </div>
+        <div class="match-sync-row">
+          <label for="matchCamSlider">Camera frame:</label>
+          <input id="matchCamSlider" type="range" min="0" max="60" step="0.04" value="0" style="flex:1">
+          <button id="matchCamPrevF" class="trk-btn" title="-1 frame (-40ms)">-1f</button>
+          <button id="matchCamNextF" class="trk-btn" title="+1 frame (+40ms)">+1f</button>
+          <input id="matchCamTimeInput" type="number" step="0.01" value="0.00" style="width:76px">s
+        </div>
+        <div class="match-sync-row">
+          <label for="matchMasterTimeInput">Audio playhead:</label>
+          <input id="matchMasterTimeInput" type="number" step="0.01" value="0.00" style="width:86px">s
+          <button id="matchUsePlayheadBtn" class="trk-btn">Use Current Playhead</button>
+          <span id="matchComputedOffset" class="pill ok" style="margin-left:auto">Offset: +0.00s</span>
+        </div>
+        <div class="match-sync-actions">
+          <button id="matchSyncCancelBtn">Cancel</button>
+          <button id="matchSyncLockBtn" class="primary">🎯 Lock Sync</button>
         </div>
       </div>
     </div>

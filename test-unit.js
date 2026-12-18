@@ -15,7 +15,7 @@ function test(name, fn) {
   }
 }
 
-console.log('Running Podcast Studio v4.1 lib.js unit tests...');
+console.log('Running Podcast Studio v4.2 lib.js unit tests...');
 
 // 1. PolyWAV parsing
 test('16-ch 24-bit RØDECaster Pro II PolyWAV parse + silent auto-hide + Main Mix auto-mute', () => {
@@ -700,6 +700,83 @@ test('v4.1 findCaptionOverlaps & fixCaptionOverlaps detect and resolve overlappi
   const fixed = L.fixCaptionOverlaps(cues);
   assert.strictEqual(L.findCaptionOverlaps(fixed).length, 0);
   assert.ok(fixed[0].end < fixed[1].start);
+});
+
+
+test('v4.2 isAudioSilent detects empty/silent buffers (<-65 dB) and syncAudioOffset guards against garbage offsets', () => {
+  assert.strictEqual(L.isAudioSilent(new Float32Array(0)).silent, true);
+  assert.strictEqual(L.isAudioSilent(new Float32Array(4800)).silent, true);
+  const quietNoise = new Float32Array(4800).map(() => (Math.random() - 0.5) * 1e-4); // ~ -85 dB
+  assert.strictEqual(L.isAudioSilent(quietNoise, -65).silent, true);
+
+  const sr = 8000;
+  const master = new Float32Array(sr * 6);
+  for (let i = 0; i < master.length; i++) master[i] = 0.25 * Math.sin(2 * Math.PI * 220 * (i / sr));
+  assert.strictEqual(L.isAudioSilent(master, -65).silent, false);
+
+  const res = L.syncAudioOffset(master, sr, quietNoise, sr);
+  assert.strictEqual(res.silent, true);
+  assert.strictEqual(res.label, 'No Audio');
+  assert.strictEqual(res.offsetSec, 0);
+});
+
+test('v4.2 computeEnvelopeOffset & computeVisualSyncOffset align talking-head motion (pos/neg offsets) and clap spikes', () => {
+  const fps = 8, dur = 30, N = fps * dur;
+  // Build a realistic bursty speech activity pattern (speaker talks in distinct sentences)
+  const masterEnv = new Float32Array(N);
+  const bursts = [[1.5, 4.2], [7.0, 9.8], [13.5, 16.0], [20.0, 24.5]];
+  for (let i = 0; i < N; i++) {
+    const t = i / fps;
+    let v = 0.04;
+    for (const [a, b] of bursts) {
+      if (t >= a && t <= b) v = 0.65 + 0.25 * Math.sin(2 * Math.PI * 1.7 * (t - a));
+    }
+    masterEnv[i] = v;
+  }
+
+  // Positive offset (+2.25s): cam started 2.25s AFTER master => cam[i] matches master[i + 2.25*fps]
+  const posShift = Math.round(2.25 * fps);
+  const camPos = new Float32Array(N - posShift);
+  for (let i = 0; i < camPos.length; i++) camPos[i] = masterEnv[i + posShift] * 0.9 + 0.02;
+  const rPos = L.computeEnvelopeOffset(masterEnv, camPos, fps, { maxLagSec: 15 });
+  assert.ok(Math.abs(rPos.offsetSec - 2.25) < 0.2, 'Expected +2.25s, got ' + rPos.offsetSec);
+  assert.strictEqual(rPos.label, 'High');
+
+  // Negative offset (-1.75s): cam started 1.75s BEFORE master => master[i] matches cam[i + 1.75*fps]
+  const negShift = Math.round(1.75 * fps);
+  const camNeg = new Float32Array(N + negShift);
+  for (let i = 0; i < N; i++) camNeg[i + negShift] = masterEnv[i] * 0.85 + 0.03;
+  const rNeg = L.computeEnvelopeOffset(masterEnv, camNeg, fps, { maxLagSec: 15 });
+  assert.ok(Math.abs(rNeg.offsetSec - (-1.75)) < 0.2, 'Expected -1.75s, got ' + rNeg.offsetSec);
+  assert.strictEqual(rNeg.label, 'High');
+
+  // Clap / flash spike alignment via computeVisualSyncOffset
+  const sr = 8000;
+  const audio = new Float32Array(sr * 20);
+  // Put a sharp audio clap at masterTime = 5.50s
+  for (let i = Math.round(5.48 * sr); i < Math.round(5.55 * sr); i++) audio[i] = 0.95;
+  // Put a matching visual flash/clap spike at camTime = 3.00s => true offset = 5.50 - 3.00 = +2.50s
+  const vLen = 18 * fps;
+  const vMot = new Float32Array(vLen).fill(0.05);
+  const vFlash = new Float32Array(vLen).fill(0.05);
+  vMot[Math.round(3.0 * fps)] = 0.95;
+  vFlash[Math.round(3.0 * fps)] = 1.0;
+  const rSpike = L.computeVisualSyncOffset(audio, sr, vMot, fps, { maxLagSec: 15, visualFlashEnv: vFlash });
+  assert.strictEqual(rSpike.spikeMatched, true, 'Expected clap/flash spike match');
+  assert.strictEqual(rSpike.method, 'visual-spike');
+  assert.ok(Math.abs(rSpike.offsetSec - 2.50) < 0.2, 'Expected +2.50s spike offset, got ' + rSpike.offsetSec);
+});
+
+test('v4.2 computeMatchPlayheadOffset & Save/Load round-trip preserve hasAudio and syncMethod', () => {
+  assert.strictEqual(L.computeMatchPlayheadOffset(12.5, 14.0), -1.5);
+  assert.strictEqual(L.computeMatchPlayheadOffset(8.3, 6.5), 1.8);
+  const ser = L.serializeProject({
+    title: 'Silent Cam Test', duration: 30, cuts: [], tracks: [],
+    cameras: [{ id: 'cam_1', name: 'Silent Sony', offsetSec: -1.5, hasAudio: false, syncMethod: 'visual', syncConfidence: 'High', duration: 32 }]
+  });
+  const back = L.deserializeProject(ser);
+  assert.strictEqual(back.cameras[0].hasAudio, false);
+  assert.strictEqual(back.cameras[0].syncMethod, 'visual');
 });
 
 console.log('\nAll ' + passed + ' unit tests passed!');

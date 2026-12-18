@@ -408,3 +408,13 @@ body.dragover-body::after {
   border: 1.5px solid #22d3ee; border-radius: 5px; padding: 0 6px; font-size: 12px; font-weight: 600; outline: none;
 }
 .helper-local-box { margin-top: 12px; padding: 12px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line); }
+
+/* v4.2 Smart Silent-Video Sync & Match Playhead */
+.pill.warn { background: #2b1d12; color: #f6b76b; border: 1px solid #6b431c; }
+.pill.vis { background: #132234; color: #7dd3fc; border: 1px solid #1e4b6b; }
+.match-sync-card { max-width: 560px; }
+.match-sync-preview { background: #090a10; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); margin-bottom: 10px; display: flex; justify-content: center; }
+.match-sync-preview canvas { width: 100%; height: auto; max-height: 270px; display: block; object-fit: contain; }
+.match-sync-row { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 12px; flex-wrap: wrap; }
+.match-sync-row input[type="number"] { background: #141622; color: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; font-size: 12px; }
+.match-sync-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }

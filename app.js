@@ -133,7 +133,7 @@
         trimIn: Number(c.trimIn) || 0, trimOut: Number(c.trimOut) || 0,
         fadeIn: Number(c.fadeIn) || 0, fadeOut: Number(c.fadeOut) || 0,
         hidden: !!c.hidden, showWave: !!c.showWave, fit: c.fit || 'cover',
-        color: c.color, syncConfidence: c.syncConfidence, width: c.width, height: c.height, duration: c.duration
+        color: c.color, syncConfidence: c.syncConfidence, hasAudio: c.hasAudio !== false, syncMethod: c.syncMethod || null, width: c.width, height: c.height, duration: c.duration
       })),
       transcript: state.transcript,
       captions: state.captions,
@@ -197,6 +197,8 @@
           if ('hidden' in co) cam.hidden = !!co.hidden;
           if ('showWave' in co) cam.showWave = !!co.showWave;
           if ('syncConfidence' in co) cam.syncConfidence = co.syncConfidence;
+          if ('hasAudio' in co) cam.hasAudio = co.hasAudio !== false;
+          if ('syncMethod' in co) cam.syncMethod = co.syncMethod || null;
           nextCams.push(cam);
         }
       }
@@ -539,8 +541,13 @@
       fit: 'cover',
       color: L.CAM_COLORS[idx % L.CAM_COLORS.length],
       syncConfidence: null,
+      syncMethod: null,
+      hasAudio: true,
       scratchAudio: opts.scratchAudio || null,
-      scratchSr: opts.scratchSr || 0
+      scratchSr: opts.scratchSr || 0,
+      visualEnv: null,
+      visualFlashEnv: null,
+      visualFps: 0
     };
     state.cameras.push(cam);
 
@@ -598,6 +605,8 @@
         cam.showWave = !!sc.showWave;
         cam.fit = sc.fit || cam.fit;
         if (sc.syncConfidence) cam.syncConfidence = sc.syncConfidence;
+        if ('hasAudio' in sc) cam.hasAudio = sc.hasAudio !== false;
+        if ('syncMethod' in sc) cam.syncMethod = sc.syncMethod || null;
       }
     }
     if (Array.isArray(savedCamCuts) && savedCamCuts.length > 0 && state.cameras.length > 0) {
@@ -692,11 +701,21 @@
       fitSel.value = cam.fit;
       fitSel.onchange = () => { cam.fit = fitSel.value; updateMulticamMonitors(true); };
       const syncPill = document.createElement('span');
-      syncPill.className = 'pill' + (cam.syncConfidence === 'High' ? ' ok' : '');
       const sign = cam.offsetSec >= 0 ? '+' : '';
-      syncPill.textContent = cam.syncConfidence
-        ? ('Synced ' + sign + cam.offsetSec.toFixed(2) + 's · ' + cam.syncConfidence)
-        : ('Offset ' + sign + cam.offsetSec.toFixed(2) + 's');
+      if (cam.hasAudio === false && (!cam.syncMethod || cam.syncMethod === 'none')) {
+        syncPill.className = 'pill warn';
+        syncPill.textContent = '🔇 No Audio · ' + sign + cam.offsetSec.toFixed(2) + 's';
+      } else if (cam.syncMethod === 'visual' || cam.syncMethod === 'visual-spike') {
+        syncPill.className = 'pill vis';
+        const icon = cam.syncMethod === 'visual-spike' ? '⚡ Clap/Visual ' : '👁 Visual ';
+        syncPill.textContent = icon + sign + cam.offsetSec.toFixed(2) + 's · ' + (cam.syncConfidence || 'Medium');
+      } else if (cam.syncConfidence) {
+        syncPill.className = 'pill' + (cam.syncConfidence === 'High' ? ' ok' : '');
+        syncPill.textContent = 'Synced ' + sign + cam.offsetSec.toFixed(2) + 's · ' + cam.syncConfidence;
+      } else {
+        syncPill.className = 'pill';
+        syncPill.textContent = 'Offset ' + sign + cam.offsetSec.toFixed(2) + 's';
+      }
       row2.append(fitSel, syncPill);
 
       body.append(row1, row2);
@@ -877,30 +896,267 @@
   }
 
   async function ensureCameraScratchAudio(cam) {
-    if (cam.scratchAudio && cam.scratchSr > 0) return;
-    if (!cam.blob) throw new Error('No video blob available for ' + cam.name);
-    const buf = await cam.blob.arrayBuffer();
-    const ctx = ensureAudioCtx();
-    const abuf = await ctx.decodeAudioData(buf.slice(0));
-    cam.scratchAudio = new Float32Array(abuf.getChannelData(0));
-    cam.scratchSr = abuf.sampleRate;
+    if (cam.hasAudio === false) return { hasAudio: false, rmsDb: -120 };
+    if (cam.scratchAudio && cam.scratchSr > 0) {
+      const sc = L.isAudioSilent(cam.scratchAudio, -65);
+      if (sc.silent) {
+        cam.hasAudio = false;
+        cam.scratchAudio = null;
+        cam.scratchSr = 0;
+        if (!cam.syncMethod) cam.syncConfidence = 'No Audio';
+        return { hasAudio: false, rmsDb: sc.rmsDb };
+      }
+      cam.hasAudio = true;
+      return { hasAudio: true, rmsDb: sc.rmsDb };
+    }
+    if (!cam.blob) {
+      cam.hasAudio = false;
+      return { hasAudio: false, rmsDb: -120 };
+    }
+    try {
+      const buf = await cam.blob.arrayBuffer();
+      const ctx = ensureAudioCtx();
+      const abuf = await ctx.decodeAudioData(buf.slice(0));
+      const mono = new Float32Array(abuf.getChannelData(0));
+      const sc = L.isAudioSilent(mono, -65);
+      if (sc.silent) {
+        cam.hasAudio = false;
+        cam.scratchAudio = null;
+        cam.scratchSr = 0;
+        if (!cam.syncMethod) cam.syncConfidence = 'No Audio';
+        return { hasAudio: false, rmsDb: sc.rmsDb };
+      }
+      cam.hasAudio = true;
+      cam.scratchAudio = mono;
+      cam.scratchSr = abuf.sampleRate;
+      return { hasAudio: true, rmsDb: sc.rmsDb };
+    } catch {
+      cam.hasAudio = false;
+      cam.scratchAudio = null;
+      cam.scratchSr = 0;
+      if (!cam.syncMethod) cam.syncConfidence = 'No Audio';
+      return { hasAudio: false, rmsDb: -120 };
+    }
+  }
+
+  function getReferenceAudioForCamera(cam) {
+    // Prefer the specific speaker mic mapped to this camera (much cleaner for visual speech sync!)
+    if (state.micToCam) {
+      for (const [trkId, mappedCamId] of Object.entries(state.micToCam)) {
+        if (mappedCamId === cam.id && state.buffers[trkId] && state.buffers[trkId][0]) {
+          const trk = state.tracks.find(t => t.id === trkId);
+          return { samples: state.buffers[trkId][0], sr: state.sampleRate, label: trk ? trk.name : trkId };
+        }
+      }
+    }
+    // Smart fallback: match camera index to active non-MainMix speaker mic if names or order correspond
+    const activeMics = state.tracks.filter(t => !t.hidden && !t.isMainMix && state.buffers[t.id]);
+    const camLower = String(cam.name || '').toLowerCase();
+    for (const m of activeMics) {
+      const mLower = String(m.name || '').toLowerCase();
+      if (mLower.length >= 3 && camLower.includes(mLower)) {
+        return { samples: state.buffers[m.id][0], sr: state.sampleRate, label: m.name };
+      }
+    }
+    const camIdx = state.cameras.indexOf(cam);
+    if (camIdx >= 0 && camIdx < activeMics.length && activeMics.length >= 2 && !camLower.includes('wide')) {
+      const m = activeMics[camIdx];
+      return { samples: state.buffers[m.id][0], sr: state.sampleRate, label: m.name };
+    }
+    const master = getMasterMonoForSync();
+    return { samples: master.samples, sr: master.sr, label: 'Master Mix' };
+  }
+
+  async function extractCameraVisualEnvelope(cam, fps, maxSec) {
+    fps = fps || 3;
+    maxSec = maxSec || 28;
+    if (cam.visualEnv && cam.visualFlashEnv && cam.visualFps === fps) {
+      return { motionEnv: cam.visualEnv, flashEnv: cam.visualFlashEnv, fps };
+    }
+    const dur = Math.min(cam.duration || 0, maxSec);
+    const totalFrames = Math.max(2, Math.floor(dur * fps));
+    const W = 64, H = 36;
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+
+    // Use a detached <video> so we never disturb live Multiview playback
+    const vid = document.createElement('video');
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = 'auto';
+    vid.src = cam.url;
+
+    const waitEvent = (el, ev, ms) => new Promise(resolve => {
+      let done = false;
+      const fin = () => { if (!done) { done = true; clearTimeout(t); el.removeEventListener(ev, fin); resolve(); } };
+      const t = setTimeout(fin, ms || 1200);
+      el.addEventListener(ev, fin, { once: true });
+    });
+
+    const motionEnv = new Float32Array(totalFrames);
+    const flashEnv = new Float32Array(totalFrames);
+    let prevLuma = null;
+    let prevMean = 0;
+
+    try {
+      if (vid.readyState < 1) await waitEvent(vid, 'loadedmetadata', 3000);
+      for (let i = 0; i < totalFrames; i++) {
+        const targetT = Math.min(Math.max(0, (vid.duration || dur) - 0.02), i / fps);
+        if (Math.abs((vid.currentTime || 0) - targetT) > 0.01) {
+          const pSeek = waitEvent(vid, 'seeked', 400);
+          vid.currentTime = targetT;
+          await pSeek;
+        }
+        ctx.drawImage(vid, 0, 0, W, H);
+        const data = ctx.getImageData(0, 0, W, H).data;
+        const luma = new Float32Array(W * H);
+        let mean = 0;
+        for (let p = 0; p < W * H; p++) {
+          const y = 0.299 * data[p * 4] + 0.587 * data[p * 4 + 1] + 0.114 * data[p * 4 + 2];
+          luma[p] = y;
+          mean += y;
+        }
+        mean /= (W * H);
+        if (prevLuma) {
+          let faceMad = 0, faceWeight = 0, fullMad = 0;
+          for (let y = 0; y < H; y++) {
+            for (let x = 0; x < W; x++) {
+              const p = y * W + x;
+              const d = Math.abs(luma[p] - prevLuma[p]);
+              fullMad += d;
+              // Weight center-upper portrait zone (face/mouth/head) 3x for talking-head speech motion
+              const inPortrait = (x >= 16 && x < 48 && y >= 4 && y < 28);
+              const w = inPortrait ? 3.0 : 0.5;
+              faceMad += d * w;
+              faceWeight += w;
+            }
+          }
+          motionEnv[i] = faceMad / Math.max(1, faceWeight);
+          flashEnv[i] = Math.abs(mean - prevMean) * 2.5 + (fullMad / (W * H));
+        }
+        prevLuma = luma;
+        prevMean = mean;
+        if (i % 20 === 19) { toast('👁 Visual Sync: scanning ' + cam.name + ' (' + Math.round(((i + 1) / totalFrames) * 100) + '%)…'); await new Promise(r => setTimeout(r, 0)); }
+      }
+    } finally {
+      vid.pause();
+      vid.removeAttribute('src');
+      vid.load();
+    }
+
+    cam.visualEnv = motionEnv;
+    cam.visualFlashEnv = flashEnv;
+    cam.visualFps = fps;
+    return { motionEnv, flashEnv, fps };
+  }
+
+  async function visualSyncCamera(cam, opts) {
+    opts = opts || {};
+    if (!cam || state.tracks.length === 0) return null;
+    if (!opts.skipUndo) pushUndo();
+    const ref = getReferenceAudioForCamera(cam);
+    if (!opts.quiet) toast('Visual Sync: scanning ' + cam.name + ' against ' + ref.label + '…');
+    const env = await extractCameraVisualEnvelope(cam, 3, 28);
+    const res = L.computeVisualSyncOffset(ref.samples, ref.sr, env.motionEnv, env.fps, {
+      maxLagSec: 60,
+      visualFlashEnv: env.flashEnv
+    });
+    cam.offsetSec = res.offsetSec;
+    cam.syncConfidence = res.label;
+    cam.syncMethod = res.method;
+    if (!opts.skipRender) {
+      renderCameraImportCards();
+      if (state.step === 'edit') {
+        renderMultiviewTiles();
+        renderVideoTracks();
+        updateMulticamMonitors(true);
+      }
+    }
+    if (!opts.quiet) {
+      const sign = res.offsetSec >= 0 ? '+' : '';
+      toast('👁 Visual Sync ' + cam.name + ': ' + sign + res.offsetSec.toFixed(2) + 's (' + res.label + ' · vs ' + ref.label + ')');
+    }
+    return res;
+  }
+
+  function nudgeCameraOffset(cam, deltaSec) {
+    if (!cam) return;
+    pushUndo();
+    cam.offsetSec = Math.round(((Number(cam.offsetSec) || 0) + deltaSec) * 1000) / 1000;
+    cam.syncConfidence = 'Manual';
+    cam.syncMethod = 'manual';
+    renderCameraImportCards();
+    if (state.step === 'edit') {
+      renderMultiviewTiles();
+      renderVideoTracks();
+      updateMulticamMonitors(true);
+    }
+  }
+
+  function matchPlayheadSync(cam, masterMarkSec, camMarkSec) {
+    if (!cam) return 0;
+    pushUndo();
+    cam.offsetSec = L.computeMatchPlayheadOffset(masterMarkSec, camMarkSec);
+    cam.syncConfidence = 'Manual';
+    cam.syncMethod = 'manual';
+    renderCameraImportCards();
+    if (state.step === 'edit') {
+      renderMultiviewTiles();
+      renderVideoTracks();
+      updateMulticamMonitors(true);
+    }
+    return cam.offsetSec;
+  }
+
+  async function syncSingleCameraSmart(cam) {
+    if (!cam || state.tracks.length === 0) return null;
+    const master = getMasterMonoForSync();
+    const audioInfo = await ensureCameraScratchAudio(cam);
+    if (audioInfo.hasAudio && cam.scratchAudio) {
+      const res = L.syncAudioOffset(master.samples, master.sr, cam.scratchAudio, cam.scratchSr, { maxLagSec: 60 });
+      if (!res.silent) {
+        pushUndo();
+        cam.offsetSec = res.offsetSec;
+        cam.syncConfidence = res.label;
+        cam.syncMethod = 'audio';
+        renderCameraImportCards();
+        if (state.step === 'edit') { renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); }
+        toast('Audio-synced ' + cam.name + ': ' + (res.offsetSec >= 0 ? '+' : '') + res.offsetSec.toFixed(2) + 's (' + res.label + ')');
+        return Object.assign({ method: 'audio' }, res);
+      }
+    }
+    // Automatic Visual Sync fallback for cameras with no/silent audio!
+    return await visualSyncCamera(cam);
   }
 
   async function syncAllCameras() {
     if (state.cameras.length === 0 || state.tracks.length === 0) return [];
     stopPlayback();
     pushUndo();
-    toast('Analyzing camera scratch audio for waveform sync…');
+    toast('Auto-syncing ' + state.cameras.length + ' camera(s)…');
     const master = getMasterMonoForSync();
     const results = [];
+    let audioCount = 0, visualCount = 0;
 
     for (const cam of state.cameras) {
       try {
-        await ensureCameraScratchAudio(cam);
-        const res = L.syncAudioOffset(master.samples, master.sr, cam.scratchAudio, cam.scratchSr, { maxLagSec: 60 });
-        cam.offsetSec = res.offsetSec;
-        cam.syncConfidence = res.label;
-        results.push({ id: cam.id, name: cam.name, offsetSec: res.offsetSec, label: res.label, confidence: res.confidence });
+        const audioInfo = await ensureCameraScratchAudio(cam);
+        if (audioInfo.hasAudio && cam.scratchAudio) {
+          const res = L.syncAudioOffset(master.samples, master.sr, cam.scratchAudio, cam.scratchSr, { maxLagSec: 60 });
+          if (!res.silent) {
+            cam.offsetSec = res.offsetSec;
+            cam.syncConfidence = res.label;
+            cam.syncMethod = 'audio';
+            audioCount++;
+            results.push({ id: cam.id, name: cam.name, offsetSec: res.offsetSec, label: res.label, confidence: res.confidence, method: 'audio' });
+            continue;
+          }
+        }
+        // No audio or silent audio -> automatically run Visual Sync!
+        const vres = await visualSyncCamera(cam, { skipRender: true, skipUndo: true, quiet: true });
+        visualCount++;
+        results.push({ id: cam.id, name: cam.name, offsetSec: vres.offsetSec, label: vres.label, confidence: vres.confidence, method: vres.method });
       } catch (err) {
         console.warn('Sync failed for ' + cam.name, err);
         cam.syncConfidence = 'Low';
@@ -911,10 +1167,94 @@
     renderCameraImportCards();
     if (state.step === 'edit') {
       renderMultiviewTiles();
+      renderVideoTracks();
       updateMulticamMonitors(true);
     }
-    toast('Synced ' + results.length + ' camera(s) to master audio!');
+    const parts = [];
+    if (audioCount > 0) parts.push(audioCount + ' audio');
+    if (visualCount > 0) parts.push(visualCount + ' visual (no audio)');
+    toast('Synced ' + results.length + ' camera(s)' + (parts.length ? ' (' + parts.join(', ') + ')' : '') + '!');
     return results;
+  }
+
+  // Match Playhead Modal (1-click manual visual lock for silent/tricky cameras)
+  let matchModalCam = null;
+  let matchPreviewVid = null;
+  function openMatchPlayheadModal(cam) {
+    if (!cam) return;
+    stopPlayback();
+    matchModalCam = cam;
+    const modal = $('matchSyncModal');
+    if (!modal) return;
+    $('matchSyncTitle').textContent = '🎯 Match Playhead — ' + cam.name;
+    const slider = $('matchCamSlider');
+    const maxD = Math.max(0.1, (cam.duration || 60) - 0.04);
+    slider.max = maxD.toFixed(2);
+    const initCamT = L.clamp(cam.videoEl.currentTime || 0, 0, maxD);
+    slider.value = initCamT.toFixed(2);
+    $('matchCamTimeInput').value = initCamT.toFixed(2);
+    $('matchMasterTimeInput').value = (state.playheadSrc || 0).toFixed(2);
+
+    if (matchPreviewVid) { matchPreviewVid.pause(); matchPreviewVid.removeAttribute('src'); matchPreviewVid.load(); }
+    matchPreviewVid = document.createElement('video');
+    matchPreviewVid.muted = true;
+    matchPreviewVid.playsInline = true;
+    matchPreviewVid.preload = 'auto';
+    matchPreviewVid.src = cam.url;
+
+    const drawPreviewAt = (sec) => {
+      const t = L.clamp(Number(sec) || 0, 0, maxD);
+      slider.value = t.toFixed(2);
+      $('matchCamTimeInput').value = t.toFixed(2);
+      updateMatchComputed();
+      if (!matchPreviewVid) return;
+      const paint = () => {
+        const cv = $('matchSyncCanvas');
+        if (!cv || !matchPreviewVid) return;
+        const cctx = cv.getContext('2d');
+        cctx.fillStyle = '#090a10';
+        cctx.fillRect(0, 0, cv.width, cv.height);
+        if (matchPreviewVid.readyState >= 2) cctx.drawImage(matchPreviewVid, 0, 0, cv.width, cv.height);
+      };
+      matchPreviewVid.onseeked = paint;
+      if (matchPreviewVid.readyState >= 1) {
+        try { matchPreviewVid.currentTime = t; } catch {}
+      } else {
+        matchPreviewVid.onloadedmetadata = () => { try { matchPreviewVid.currentTime = t; } catch {} };
+      }
+    };
+
+    const updateMatchComputed = () => {
+      const mT = parseFloat($('matchMasterTimeInput').value) || 0;
+      const cT = parseFloat($('matchCamTimeInput').value) || 0;
+      const off = L.computeMatchPlayheadOffset(mT, cT);
+      $('matchComputedOffset').textContent = 'Offset: ' + (off >= 0 ? '+' : '') + off.toFixed(2) + 's';
+    };
+
+    slider.oninput = () => drawPreviewAt(parseFloat(slider.value));
+    $('matchCamTimeInput').onchange = () => drawPreviewAt(parseFloat($('matchCamTimeInput').value));
+    $('matchCamPrevF').onclick = () => drawPreviewAt((parseFloat($('matchCamTimeInput').value) || 0) - 0.04);
+    $('matchCamNextF').onclick = () => drawPreviewAt((parseFloat($('matchCamTimeInput').value) || 0) + 0.04);
+    $('matchMasterTimeInput').oninput = updateMatchComputed;
+    $('matchUsePlayheadBtn').onclick = () => { $('matchMasterTimeInput').value = (state.playheadSrc || 0).toFixed(2); updateMatchComputed(); };
+
+    const closeModal = () => {
+      modal.hidden = true;
+      matchModalCam = null;
+      if (matchPreviewVid) { matchPreviewVid.pause(); matchPreviewVid.removeAttribute('src'); matchPreviewVid.load(); matchPreviewVid = null; }
+    };
+    $('matchSyncCloseBtn').onclick = closeModal;
+    $('matchSyncCancelBtn').onclick = closeModal;
+    $('matchSyncLockBtn').onclick = () => {
+      const mT = parseFloat($('matchMasterTimeInput').value) || 0;
+      const cT = parseFloat($('matchCamTimeInput').value) || 0;
+      const off = matchPlayheadSync(matchModalCam, mT, cT);
+      toast('🎯 Locked ' + matchModalCam.name + ' sync to ' + (off >= 0 ? '+' : '') + off.toFixed(2) + 's');
+      closeModal();
+    };
+
+    modal.hidden = false;
+    drawPreviewAt(initCamT);
   }
 
   function playSyncCheck(cam) {
@@ -1056,8 +1396,11 @@
           e.stopPropagation();
           pushUndo();
           cam.offsetSec = Math.round((cam.offsetSec + deltaSec) * 1000) / 1000;
+          cam.syncConfidence = 'Manual';
+          cam.syncMethod = 'manual';
           offLbl.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
           renderCameraImportCards();
+          renderVideoTracks();
           updateMulticamMonitors(true);
         };
         return b;
@@ -1083,7 +1426,9 @@
             pushUndo();
             cam.offsetSec = Math.round(val * 1000) / 1000;
             cam.syncConfidence = 'Manual';
+            cam.syncMethod = 'manual';
             renderCameraImportCards();
+            renderVideoTracks();
             updateMulticamMonitors(true);
           }
           offLbl.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
@@ -1107,8 +1452,10 @@
         pushUndo();
         cam.offsetSec = 0;
         cam.syncConfidence = null;
+        cam.syncMethod = null;
         offLbl.textContent = '+0.00s';
         renderCameraImportCards();
+        renderVideoTracks();
         updateMulticamMonitors(true);
       };
       const chkBtn = document.createElement('button');
@@ -1116,12 +1463,23 @@
       chkBtn.title = 'Listen to Cam + Master together for 3s to check sync by ear';
       chkBtn.onclick = e => { e.stopPropagation(); playSyncCheck(cam); };
 
+      const visBtn = document.createElement('button');
+      visBtn.textContent = '👁';
+      visBtn.title = 'Visual Sync (works even with no original camera audio)';
+      visBtn.onclick = e => { e.stopPropagation(); visualSyncCamera(cam); };
+      const matchBtn = document.createElement('button');
+      matchBtn.textContent = '🎯';
+      matchBtn.title = 'Match Playhead: lock a visual frame to the current audio playhead';
+      matchBtn.onclick = e => { e.stopPropagation(); openMatchPlayheadModal(cam); };
+
       nudge.append(
         mkBtn('-100', -0.1, 'Nudge -100 ms'),
-        mkBtn('-1f', -1 / 24, 'Nudge -1 frame'),
+        mkBtn('-1f', -0.04, 'Nudge -1 frame (-40 ms)'),
         offLbl,
-        mkBtn('+1f', 1 / 24, 'Nudge +1 frame'),
+        mkBtn('+1f', 0.04, 'Nudge +1 frame (+40 ms)'),
         mkBtn('+100', 0.1, 'Nudge +100 ms'),
+        visBtn,
+        matchBtn,
         rstBtn,
         chkBtn
       );
@@ -1138,16 +1496,35 @@
 
     for (const cam of state.cameras) {
       const targetT = L.clamp(srcT - cam.offsetSec, 0, Math.max(0, cam.duration - 0.02));
+      const inRange = srcT >= cam.offsetSec && srcT <= cam.offsetSec + cam.duration;
       if (state.playing) {
-        if (cam.videoEl.paused && srcT >= cam.offsetSec && srcT <= cam.offsetSec + cam.duration) {
-          cam.videoEl.currentTime = targetT;
-          cam.videoEl.playbackRate = state.playbackRate;
-          cam.videoEl.play().catch(() => {});
-        } else if (Math.abs(cam.videoEl.currentTime - targetT) > 0.18) {
-          cam.videoEl.currentTime = targetT;
+        if (inRange) {
+          if (cam.videoEl.paused) {
+            cam.videoEl.currentTime = targetT;
+            cam.videoEl.playbackRate = state.playbackRate;
+            cam.videoEl.play().catch(() => {});
+          } else {
+            const err = cam.videoEl.currentTime - targetT;
+            if (Math.abs(err) > 0.10) {
+              cam.videoEl.currentTime = targetT;
+              cam.videoEl.playbackRate = state.playbackRate;
+            } else if (Math.abs(err) > 0.025) {
+              // Smooth micro-nudge (±3%) absorbs <video>.play() startup latency without stutter
+              cam.videoEl.playbackRate = L.clamp(state.playbackRate * (err > 0 ? 0.97 : 1.03), 0.5, 2.0);
+            } else if (cam.videoEl.playbackRate !== state.playbackRate) {
+              cam.videoEl.playbackRate = state.playbackRate;
+            }
+          }
+        } else {
+          if (!cam.videoEl.paused) cam.videoEl.pause();
+          // Pre-seek cameras within 0.5s of entering range so frame 0 is decoded and instant
+          if (srcT < cam.offsetSec && (cam.offsetSec - srcT) <= 0.5 && cam.videoEl.currentTime > 0.03) {
+            try { cam.videoEl.currentTime = 0; } catch {}
+          }
         }
       } else {
         if (!cam.videoEl.paused) cam.videoEl.pause();
+        if (cam.videoEl.playbackRate !== state.playbackRate) cam.videoEl.playbackRate = state.playbackRate;
         if (forceSeek && Math.abs(cam.videoEl.currentTime - targetT) > 0.015) {
           try { cam.videoEl.currentTime = targetT; } catch {}
         }
@@ -3405,22 +3782,41 @@
       eyeBtn.title = cam.hidden ? 'Show video track' : 'Hide video track';
       eyeBtn.onclick = () => { pushUndo(); cam.hidden = !cam.hidden; renderVideoTracks(); updateMulticamMonitors(false); };
 
+      const nudL = document.createElement('button');
+      nudL.className = 'trk-btn';
+      nudL.textContent = '-1f';
+      nudL.title = 'Nudge -1 frame (-40 ms)';
+      nudL.onclick = () => nudgeCameraOffset(cam, -0.04);
+
+      const nudR = document.createElement('button');
+      nudR.className = 'trk-btn';
+      nudR.textContent = '+1f';
+      nudR.title = 'Nudge +1 frame (+40 ms)';
+      nudR.onclick = () => nudgeCameraOffset(cam, 0.04);
+
       const syncBtn = document.createElement('button');
       syncBtn.className = 'trk-btn';
-      syncBtn.textContent = '↺ Sync';
-      syncBtn.title = 'Re-sync this camera to master audio';
+      syncBtn.textContent = '↺';
+      syncBtn.title = 'Smart Re-Sync (Audio Sync if available, else Visual Sync)';
       syncBtn.onclick = async () => {
-        try {
-          const m = getMasterMonoForSync();
-          if (!cam.scratchAudio) await extractCameraScratchAudio(cam);
-          const res = L.syncAudioOffset(m.samples, m.sr, cam.scratchAudio, cam.scratchSr);
-          pushUndo();
-          cam.offsetSec = res.offsetSec;
-          cam.syncConfidence = res.label;
-          renderCameraImportCards(); renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true);
-          toast('Re-synced ' + cam.name + ': ' + (res.offsetSec >= 0 ? '+' : '') + res.offsetSec.toFixed(2) + 's (' + res.label + ')');
-        } catch (err) { toast('Re-sync failed: ' + err.message); }
+        try { await syncSingleCameraSmart(cam); }
+        catch (err) { toast('Re-sync failed: ' + err.message); }
       };
+
+      const visBtn = document.createElement('button');
+      visBtn.className = 'trk-btn';
+      visBtn.textContent = '👁Sync';
+      visBtn.title = 'Visual Sync (works even with no original camera audio)';
+      visBtn.onclick = async () => {
+        try { await visualSyncCamera(cam); }
+        catch (err) { toast('Visual Sync failed: ' + err.message); }
+      };
+
+      const matchBtn = document.createElement('button');
+      matchBtn.className = 'trk-btn';
+      matchBtn.textContent = '🎯';
+      matchBtn.title = 'Match Playhead: lock a camera frame to the audio playhead';
+      matchBtn.onclick = () => openMatchPlayheadModal(cam);
 
       const rmBtn = document.createElement('button');
       rmBtn.className = 'trk-btn danger';
@@ -3428,7 +3824,7 @@
       rmBtn.title = 'Remove video track';
       rmBtn.onclick = () => removeCamera(cam.id);
 
-      ctrls.append(eyeBtn, syncBtn, rmBtn);
+      ctrls.append(eyeBtn, nudL, nudR, syncBtn, visBtn, matchBtn, rmBtn);
       head.append(titleRow, ctrls);
 
       const lane = document.createElement('div');
@@ -4191,7 +4587,7 @@
         workspaceMode: state.workspaceMode,
         cameras: state.cameras.map(c => ({
           id: c.id, name: c.name, width: c.width, height: c.height, duration: c.duration,
-          offsetSec: c.offsetSec, syncConfidence: c.syncConfidence, trueDemoOffsetSec: c.trueDemoOffsetSec,
+          offsetSec: c.offsetSec, syncConfidence: c.syncConfidence, syncMethod: c.syncMethod || null, hasAudio: c.hasAudio !== false, trueDemoOffsetSec: c.trueDemoOffsetSec,
           trimIn: c.trimIn || 0, trimOut: c.trimOut || 0, fadeIn: c.fadeIn || 0, fadeOut: c.fadeOut || 0, hidden: !!c.hidden
         })),
         cameraCuts: state.cameraCuts,
@@ -4214,6 +4610,10 @@
       },
       loadMulticamDemo,
       syncAllCameras,
+      visualSyncCamera: (camId) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return visualSyncCamera(c); },
+      nudgeCameraOffset: (camId, delta) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return nudgeCameraOffset(c, delta); },
+      matchPlayheadSync: (camId, mT, cT) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return matchPlayheadSync(c, mT, cT); },
+      openMatchPlayheadModal: (camId) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return openMatchPlayheadModal(c); },
       runAutoSwitch,
       switchCamera: recordCameraSwitch,
       transcript: () => state.transcript,

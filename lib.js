@@ -928,8 +928,230 @@
    * Positive offsetSec => camera started AFTER master.
    * Negative offsetSec => camera started BEFORE master.
    */
+  function isAudioSilent(samples, thresholdDb) {
+    const thresh = thresholdDb != null ? thresholdDb : -65;
+    if (!samples || samples.length === 0) return { silent: true, rmsDb: -120, peakDb: -120 };
+    const m = computeRmsAndPeakDb(samples);
+    return {
+      silent: !Number.isFinite(m.rmsDb) || m.rmsDb < thresh,
+      rmsDb: Math.round(m.rmsDb * 10) / 10,
+      peakDb: Math.round(m.peakDb * 10) / 10
+    };
+  }
+
+  function detectEnvelopeSpikes(env, envRate, zThreshold) {
+    const zMin = zThreshold != null ? zThreshold : 4.0;
+    if (!env || env.length < 5) return [];
+    let sum = 0, sumSq = 0;
+    for (let i = 0; i < env.length; i++) { sum += env[i]; sumSq += env[i] * env[i]; }
+    const mean = sum / env.length;
+    const std = Math.sqrt(Math.max(1e-12, sumSq / env.length - mean * mean));
+    const spikes = [];
+    const minGap = Math.max(1, Math.round(envRate * 0.4));
+    for (let i = 1; i < env.length - 1; i++) {
+      const z = (env[i] - mean) / std;
+      if (z >= zMin && env[i] >= env[i - 1] && env[i] >= env[i + 1]) {
+        const prev = spikes[spikes.length - 1];
+        if (prev && (i - prev.index) < minGap) {
+          if (z > prev.z) spikes[spikes.length - 1] = { index: i, timeSec: i / envRate, z };
+        } else {
+          spikes.push({ index: i, timeSec: i / envRate, z });
+        }
+      }
+    }
+    return spikes;
+  }
+
+  /**
+   * Shared overlap-weighted envelope cross-correlation (used by both Audio Sync & Visual Sync).
+   * Convention: offsetSec = masterTime when camTime == 0  (camTime = masterTime - offsetSec).
+   */
+  function computeEnvelopeOffset(masterEnv, camEnv, envRate, opts) {
+    opts = opts || {};
+    envRate = envRate || 8;
+    const maxLagSec = opts.maxLagSec != null ? opts.maxLagSec : 60;
+    if (!masterEnv || !camEnv || masterEnv.length < 3 || camEnv.length < 3) {
+      return { offsetSec: 0, confidence: 0, rawScore: 0, ratio: 1, label: 'Low', spikeMatched: false };
+    }
+
+    // Zero-mean copies so baseline level doesn't bias correlation
+    const mEnv = new Float32Array(masterEnv.length);
+    const cEnv = new Float32Array(camEnv.length);
+    let mMean = 0, cMean = 0;
+    for (let i = 0; i < masterEnv.length; i++) mMean += masterEnv[i];
+    for (let i = 0; i < camEnv.length; i++) cMean += camEnv[i];
+    mMean /= masterEnv.length;
+    cMean /= camEnv.length;
+    for (let i = 0; i < masterEnv.length; i++) mEnv[i] = masterEnv[i] - mMean;
+    for (let i = 0; i < camEnv.length; i++) cEnv[i] = camEnv[i] - cMean;
+
+    const shorterBins = Math.min(mEnv.length, cEnv.length);
+    const minOverlapSec = opts.minOverlapSec != null ? opts.minOverlapSec : 1.0;
+    const minOverlap = Math.max(
+      Math.max(3, Math.floor(envRate * minOverlapSec)),
+      Math.min(Math.floor(shorterBins * 0.5), Math.floor(envRate * 15.0))
+    );
+    const maxLagBins = Math.min(
+      Math.round(maxLagSec * envRate),
+      Math.max(0, Math.max(mEnv.length, cEnv.length) - minOverlap)
+    );
+
+    let bestLag = 0, bestScore = -1, bestRaw = 0, secondBest = -1;
+    const scores = new Float32Array(2 * maxLagBins + 1);
+
+    for (let lag = -maxLagBins; lag <= maxLagBins; lag++) {
+      const cStart = Math.max(0, -lag);
+      const cEnd = Math.min(cEnv.length, mEnv.length - lag);
+      const overlap = cEnd - cStart;
+      if (overlap < minOverlap) continue;
+      let dot = 0, eM = 0, eC = 0;
+      for (let i = cStart; i < cEnd; i++) {
+        const mv = mEnv[i + lag];
+        const cv = cEnv[i];
+        dot += mv * cv;
+        eM += mv * mv;
+        eC += cv * cv;
+      }
+      const denom = Math.sqrt(eM * eC);
+      const rawR = denom > 1e-9 ? (dot / denom) : 0;
+      const covWeight = Math.sqrt(overlap / Math.max(1, shorterBins));
+      const r = rawR * (0.4 + 0.6 * covWeight);
+      scores[lag + maxLagBins] = r;
+      if (r > bestScore) { bestScore = r; bestLag = lag; bestRaw = rawR; }
+    }
+
+    const guardBins = Math.max(1, Math.round((opts.guardSec != null ? opts.guardSec : 0.35) * envRate));
+    for (let lag = -maxLagBins; lag <= maxLagBins; lag++) {
+      if (Math.abs(lag - bestLag) < guardBins) continue;
+      const r = scores[lag + maxLagBins];
+      if (r > secondBest) secondBest = r;
+    }
+
+    // Sub-bin parabolic interpolation around bestLag
+    let subLag = 0;
+    const bIdx = bestLag + maxLagBins;
+    if (bIdx > 0 && bIdx < scores.length - 1) {
+      const rP = scores[bIdx - 1], rC = scores[bIdx], rN = scores[bIdx + 1];
+      const denP = rP - 2 * rC + rN;
+      if (Math.abs(denP) > 1e-9) subLag = clamp(0.5 * (rP - rN) / denP, -0.5, 0.5);
+    }
+
+    let offsetSec = (bestLag + subLag) / envRate;
+    let spikeMatched = false;
+
+    // Optional flash/clap spike confirmation & snap
+    const mSpikes = opts.masterSpikes || [];
+    const cSpikes = opts.camSpikes || [];
+    if (mSpikes.length > 0 && cSpikes.length > 0) {
+      // Find the strongest matching pair within maxLagSec
+      let bestSpikePair = null;
+      let bestPairScore = -1;
+      for (const ms of mSpikes) {
+        for (const cs of cSpikes) {
+          const candOff = ms.timeSec - cs.timeSec;
+          if (Math.abs(candOff) > maxLagSec) continue;
+          const candLag = clamp(Math.round(candOff * envRate), -maxLagBins, maxLagBins);
+          const envSupport = scores[candLag + maxLagBins] || 0;
+          const pairScore = Math.min(ms.z, cs.z) * 0.2 + Math.max(0, envSupport);
+          if (pairScore > bestPairScore) {
+            bestPairScore = pairScore;
+            bestSpikePair = { candOff, envSupport, ms, cs };
+          }
+        }
+      }
+      if (bestSpikePair && (bestSpikePair.envSupport >= 0.15 || (bestSpikePair.ms.z >= 5.0 && bestSpikePair.cs.z >= 5.0))) {
+        offsetSec = bestSpikePair.candOff;
+        spikeMatched = true;
+        bestScore = Math.max(bestScore, Math.min(0.95, 0.55 + bestSpikePair.envSupport * 0.4));
+      }
+    }
+
+    const ratio = secondBest > 0.05 ? (bestScore / secondBest) : (bestScore > 0.22 ? 2.5 : 1.0);
+    const confidence = clamp(bestScore, 0, 1);
+    const highThr = opts.highThreshold != null ? opts.highThreshold : 0.45;
+    const medThr = opts.mediumThreshold != null ? opts.mediumThreshold : 0.22;
+    const label = (spikeMatched && bestScore >= 0.5) || (bestScore >= highThr && ratio >= 1.25) ? 'High'
+      : (bestScore >= medThr ? 'Medium' : 'Low');
+
+    return {
+      offsetSec: Math.round(offsetSec * 1000) / 1000,
+      confidence: Math.round(confidence * 100) / 100,
+      rawScore: Math.round(Math.max(0, bestRaw) * 100) / 100,
+      ratio: Math.round(ratio * 100) / 100,
+      label,
+      spikeMatched
+    };
+  }
+
+  function computeVisualSyncOffset(masterSamples, masterSr, visualMotionEnv, visualFps, opts) {
+    opts = opts || {};
+    const fps = visualFps || 8;
+    const maxSec = opts.maxAnalysisSec != null ? opts.maxAnalysisSec : 90;
+    const maxMasterSamples = Math.min(masterSamples.length, Math.round(masterSr * maxSec));
+    const mSlice = masterSamples.subarray(0, maxMasterSamples);
+
+    // Master audio activity envelope at visualFps (mildly smoothed to match lip/head motion cadence)
+    const mEnvRaw = computeAudioEnvelope(mSlice, masterSr, fps);
+    const mEnv = new Float32Array(mEnvRaw.length);
+    for (let i = 0; i < mEnvRaw.length; i++) {
+      const a = mEnvRaw[Math.max(0, i - 1)];
+      const b = mEnvRaw[i];
+      const c = mEnvRaw[Math.min(mEnvRaw.length - 1, i + 1)];
+      mEnv[i] = 0.25 * a + 0.5 * b + 0.25 * c;
+    }
+
+    // Lightly smooth visual motion envelope too
+    const vRaw = visualMotionEnv || new Float32Array(0);
+    const vEnv = new Float32Array(vRaw.length);
+    for (let i = 0; i < vRaw.length; i++) {
+      const a = vRaw[Math.max(0, i - 1)];
+      const b = vRaw[i];
+      const c = vRaw[Math.min(vRaw.length - 1, i + 1)];
+      vEnv[i] = 0.25 * a + 0.5 * b + 0.25 * c;
+    }
+
+    // Detect sharp audio claps/transients and visual flash/clap impulses
+    const mSpikes = detectEnvelopeSpikes(mEnvRaw, fps, 4.2);
+    const vSpikeSource = opts.visualFlashEnv && opts.visualFlashEnv.length === vRaw.length ? opts.visualFlashEnv : vRaw;
+    const cSpikes = detectEnvelopeSpikes(vSpikeSource, fps, 4.2);
+
+    const res = computeEnvelopeOffset(mEnv, vEnv, fps, {
+      maxLagSec: opts.maxLagSec != null ? opts.maxLagSec : 60,
+      minOverlapSec: 2.0,
+      guardSec: 0.5,
+      highThreshold: 0.35,
+      mediumThreshold: 0.18,
+      masterSpikes: mSpikes,
+      camSpikes: cSpikes
+    });
+
+    return {
+      offsetSec: res.offsetSec,
+      confidence: res.confidence,
+      rawScore: res.rawScore,
+      label: res.label,
+      method: res.spikeMatched ? 'visual-spike' : 'visual',
+      spikeMatched: res.spikeMatched
+    };
+  }
+
+  function computeMatchPlayheadOffset(masterMarkSec, camMarkSec) {
+    return Math.round(((Number(masterMarkSec) || 0) - (Number(camMarkSec) || 0)) * 1000) / 1000;
+  }
+
   function syncAudioOffset(masterSamples, masterSr, camSamples, camSr, opts) {
     opts = opts || {};
+    const silenceCheck = isAudioSilent(camSamples, opts.silenceThresholdDb != null ? opts.silenceThresholdDb : -65);
+    if (silenceCheck.silent) {
+      return {
+        offsetSec: 0,
+        confidence: 0,
+        fineScore: 0,
+        label: 'No Audio',
+        silent: true,
+        rmsDb: silenceCheck.rmsDb
+      };
+    }
     const envRate = 200; // 5 ms resolution
     const maxLagSec = opts.maxLagSec != null ? opts.maxLagSec : 60;
 
@@ -2642,6 +2864,7 @@
         showWave: !!c.showWave,
         fit: c.fit || 'cover', width: c.width || 0, height: c.height || 0,
         duration: c.duration || 0, syncConfidence: c.syncConfidence || null,
+        hasAudio: c.hasAudio !== false, syncMethod: c.syncMethod || null,
         color: c.color
       })),
       cameraCuts: (state.cameraCuts || []).map(cc => ({
@@ -2743,6 +2966,8 @@
         height: Number(c.height) || 0,
         duration: Number(c.duration) || 0,
         syncConfidence: c.syncConfidence || null,
+        hasAudio: c.hasAudio !== false,
+        syncMethod: c.syncMethod || null,
         color: c.color || CAM_COLORS[idx % CAM_COLORS.length]
       })) : [],
       cameraCuts: Array.isArray(obj.cameraCuts) ? obj.cameraCuts.map(cc => ({
@@ -2949,7 +3174,12 @@
     measureLufs,
     applyCleanLimiter,
     processMastering,
+    isAudioSilent,
+    detectEnvelopeSpikes,
     computeAudioEnvelope,
+    computeEnvelopeOffset,
+    computeVisualSyncOffset,
+    computeMatchPlayheadOffset,
     syncAudioOffset,
     normalizeCameraCuts,
     getCameraAtTime,
