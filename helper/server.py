@@ -296,6 +296,14 @@ def _recognized_output_location(real):
     return any(any(w in part for w in OUTPUT_FOLDER_WORDS) for part in parts)
 
 
+REQUEST_FOLDER = threading.local()
+
+
+def _inside_request_folder(real):
+    f = getattr(REQUEST_FOLDER, "folder", None)
+    return bool(f) and _inside(real, f) and real != f
+
+
 def check_output_path(raw, overwrite=False, default_ext=".mp4"):
     if raw is None or str(raw).strip() == "":
         raise HttpError(400, "Missing outputPath")
@@ -311,7 +319,7 @@ def check_output_path(raw, overwrite=False, default_ext=".mp4"):
     if os.path.lexists(real):
         if not overwrite:
             raise HttpError(409, "The output file already exists (pass overwrite: true to replace it)", exists=True)
-        if not os.path.isfile(real) or not _recognized_output_location(real):
+        if not os.path.isfile(real) or not (_recognized_output_location(real) or _inside_request_folder(real)):
             raise HttpError(403, "Refusing to overwrite: existing files are only replaced inside an output, export, render, cache or project folder")
     return real
 
@@ -862,12 +870,14 @@ class HelperHandler(BaseHTTPRequestHandler):
         if not has_tool("ffmpeg"):
             return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
         body = self._read_json_body()
+        REQUEST_FOLDER.folder = None
         plan = body.get("editPlan") or {}
         if not isinstance(plan, dict):
             raise HttpError(400, "editPlan must be an object")
         folder = None
         if str(body.get("folderPath") or "").strip():
             folder = check_local_path(body.get("folderPath"), "folderPath", must_exist="dir")
+            REQUEST_FOLDER.folder = folder
 
         def pick(plan_key, body_key, what, exts):
             if folder and plan.get(plan_key):
@@ -881,6 +891,15 @@ class HelperHandler(BaseHTTPRequestHandler):
 
         audio_file = pick("audioFile", "audioPath", "master audio", MEDIA_READ_EXT)
         video_file = pick("videoFile", "videoPath", "video", VIDEO_EXT)
+        if not audio_file and folder:
+            # Podcast Studio sends only the folder: use the master mix in it (never a camera file).
+            audio_exts = (".wav", ".mp3", ".m4a", ".flac")
+            cands = [os.path.join(folder, f) for f in sorted(os.listdir(folder))
+                     if not f.startswith(".") and f.lower().endswith(audio_exts) and os.path.isfile(os.path.join(folder, f))]
+            pref = [c for c in cands if any(w in os.path.basename(c).lower() for w in ("stereo", "master", "mix", "podcast"))]
+            pickc = (pref or cands)
+            if pickc:
+                audio_file = check_media_input(pickc[0], "master audio", MEDIA_READ_EXT)
         if not audio_file:
             return self._send_json(400, {"ok": False, "error": "Master audio file not found on disk"})
         if not _has_audio(audio_file):
@@ -900,11 +919,11 @@ class HelperHandler(BaseHTTPRequestHandler):
         ceiling_db = float(plan.get("ceilingDb", -1.0))
         highpass80 = plan.get("highPass80", True) is not False
 
-        # Frame rate: keep the source video's real rate unless the plan asks for one explicitly.
-        if plan.get("fps"):
+        # Frame rate: with a source video, keep its real rate; audio-only renders use the plan fps (default 25).
+        if video_file:
+            fps = probe_fps(video_file) or (str(plan.get("fps")) if plan.get("fps") else "25")
+        elif plan.get("fps"):
             fps = str(plan.get("fps"))
-        elif video_file:
-            fps = probe_fps(video_file) or "25"
         else:
             fps = "25"
 
