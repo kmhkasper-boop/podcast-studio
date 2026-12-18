@@ -2722,6 +2722,209 @@
     }
   }
 
+  // =========================================================================
+  // v3.1: Smart Load, Whole-Folder Drag-and-Drop & DaVinci Resolve Export
+  // =========================================================================
+  function loadImageFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('Invalid image: ' + file.name));
+        img.src = reader.result;
+      };
+      reader.onerror = () => reject(new Error('Could not read image: ' + file.name));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function applySmartLoadedText(text, filename) {
+    const parsed = L.detectAndParseJsonOrTextFile(text, filename);
+    if (parsed.kind === 'project') {
+      if (state.tracks.length > 0) {
+        pushUndo();
+        applyLoadedProject(parsed.project);
+        toast('Loaded project "' + (parsed.project.title || filename) + '"');
+      } else {
+        pendingProjectSettings = parsed.project;
+        toast('Project queued — import audio file(s) to apply');
+      }
+      return parsed;
+    }
+    if (parsed.kind === 'preset') {
+      const p = parsed.preset;
+      const custom = loadAllPresets().filter(x => !x.builtin && x.name !== p.name);
+      custom.push(p);
+      saveCustomPresets(custom);
+      applyPreset(p);
+      renderPresetsUI();
+      toast("Show Preset '" + p.name + "' loaded & applied!");
+      return parsed;
+    }
+    if (parsed.kind === 'transcript') {
+      pushUndo();
+      state.transcript = parsed.transcript;
+      state.trSelection = null;
+      refreshCaptionCues();
+      $('transcriptPanel').hidden = false;
+      renderTranscriptPanel();
+      toast('Imported ' + state.transcript.words.length + ' transcript words from ' + (filename || 'file'));
+      return parsed;
+    }
+    return parsed;
+  }
+
+  function readDirectoryEntryRecursive(entry, prefix) {
+    return new Promise(resolve => {
+      if (!entry) return resolve([]);
+      if (entry.isFile) {
+        entry.file(f => {
+          try { Object.defineProperty(f, 'relativePath', { value: (prefix || '') + f.name }); } catch {}
+          resolve([f]);
+        }, () => resolve([]));
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const allEntries = [];
+        const readBatch = () => {
+          reader.readEntries(entries => {
+            if (!entries || entries.length === 0) {
+              Promise.all(allEntries.map(ent => readDirectoryEntryRecursive(ent, (prefix || '') + entry.name + '/')))
+                .then(nested => resolve(nested.flat()));
+            } else {
+              allEntries.push(...entries);
+              readBatch();
+            }
+          }, () => resolve([]));
+        };
+        readBatch();
+      } else {
+        resolve([]);
+      }
+    });
+  }
+
+  async function extractFilesFromDataTransfer(dt) {
+    if (!dt) return [];
+    const items = dt.items ? Array.from(dt.items) : [];
+    const entries = items.map(it => (it.webkitGetAsEntry ? it.webkitGetAsEntry() : null)).filter(Boolean);
+    if (entries.length > 0 && entries.some(e => e.isDirectory)) {
+      const nested = await Promise.all(entries.map(e => readDirectoryEntryRecursive(e, '')));
+      return nested.flat();
+    }
+    return Array.from(dt.files || []);
+  }
+
+  async function handleEpisodeBatch(rawFiles) {
+    const files = Array.from(rawFiles || []);
+    if (files.length === 0) return null;
+
+    if (files.length === 1 && /\.(json|srt|vtt)$/i.test(files[0].name)) {
+      try {
+        applySmartLoadedText(await files[0].text(), files[0].name);
+      } catch (err) {
+        toast('Load failed: ' + err.message);
+      }
+      return null;
+    }
+
+    const cls = L.classifyEpisodeFiles(files);
+    const summary = [];
+    let presetHasLogo = false;
+
+    if (cls.audio.length > 0) {
+      await handleAudioFiles(cls.audio);
+      const isPoly = state.tracks.length > 2;
+      summary.push(isPoly ? (state.tracks.length + '-track Audio') : (cls.audio.length + ' Audio'));
+      if (cls.skippedStereoAudio.length > 0) {
+        summary.push('(skipped StereoOnly mix)');
+      }
+    }
+
+    if (cls.cameras.length > 0) {
+      await handleCameraFiles(cls.cameras);
+      summary.push(cls.cameras.length + ' Camera' + (cls.cameras.length === 1 ? '' : 's'));
+    }
+
+    if (cls.project) {
+      try {
+        const proj = L.deserializeProject(await cls.project.text());
+        if (state.tracks.length > 0) applyLoadedProject(proj);
+        else pendingProjectSettings = proj;
+        summary.push('Project');
+      } catch (err) { toast('Project skipped: ' + err.message); }
+    }
+    if (cls.preset) {
+      try {
+        const p = L.deserializePreset(await cls.preset.text());
+        const custom = loadAllPresets().filter(x => !x.builtin && x.name !== p.name);
+        custom.push(p);
+        saveCustomPresets(custom);
+        presetHasLogo = !!p.logoDataUrl;
+        applyPreset(p);
+        renderPresetsUI();
+        summary.push("Show Preset '" + p.name + "'");
+      } catch (err) { toast('Preset skipped: ' + err.message); }
+    }
+
+    if (cls.transcript) {
+      try {
+        state.transcript = L.parseTranscriptText(await cls.transcript.text());
+        state.trSelection = null;
+        refreshCaptionCues();
+        $('transcriptPanel').hidden = false;
+        renderTranscriptPanel();
+        summary.push('Dutch Transcript (' + state.transcript.words.length + ' words)');
+      } catch (err) { toast('Transcript skipped: ' + err.message); }
+    }
+
+    if (cls.logoImage && !presetHasLogo) {
+      try {
+        state.visual.logoImage = await loadImageFileAsDataUrl(cls.logoImage);
+        $('logoClearBtn').hidden = false;
+        summary.push('Logo');
+      } catch {}
+    }
+    if (cls.bgImage) {
+      try {
+        state.visual.bgImage = await loadImageFileAsDataUrl(cls.bgImage);
+        $('bgClearBtn').hidden = false;
+        summary.push('Background');
+      } catch {}
+    }
+
+    if (summary.length > 0) {
+      toast('Episode folder loaded: ' + summary.join(' · '));
+      if (cls.audio.length > 0 && cls.cameras.length > 0) {
+        $('syncAllBtnStep1').classList.add('primary');
+      }
+      if (state.step === 'export') renderExportPreview();
+    } else {
+      toast('No supported podcast media found in dropped files.');
+    }
+    return cls;
+  }
+
+  function exportResolveOtioFile() {
+    if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
+    const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
+    const otio = L.exportResolveOtio(state, { includeCameraStack });
+    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    triggerDownload(new Blob([otio], { type: 'application/json;charset=utf-8' }), safeName + '.otio');
+    toast('Downloaded ' + safeName + '.otio for DaVinci Resolve!');
+    return otio;
+  }
+
+  function exportResolveFcpxmlFile() {
+    if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
+    const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
+    const xml = L.exportResolveFcpxml(state, { includeCameraStack });
+    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    triggerDownload(new Blob([xml], { type: 'application/xml;charset=utf-8' }), safeName + '.fcpxml');
+    toast('Downloaded ' + safeName + '.fcpxml for DaVinci Resolve!');
+    return xml;
+  }
+
   function init() {
     $('titleInput').oninput = e => { state.title = e.target.value; $('exportTitleInput').value = state.title; if (state.step === 'export') renderExportPreview(); };
     $('exportTitleInput').oninput = e => { state.title = e.target.value; $('titleInput').value = state.title; renderExportPreview(); };
@@ -2737,10 +2940,10 @@
       const f = e.target.files[0]; e.target.value = '';
       if (!f) return;
       try {
-        const proj = L.deserializeProject(await f.text());
-        if (state.tracks.length > 0) { pushUndo(); applyLoadedProject(proj); toast('Loaded project from ' + f.name); }
-        else { pendingProjectSettings = proj; toast('Project queued — import audio file(s) to apply'); }
-      } catch (err) { toast('Could not load project: ' + err.message); }
+        applySmartLoadedText(await f.text(), f.name);
+      } catch (err) {
+        toast('Could not load file: ' + err.message);
+      }
     };
 
     $('helpBtn').onclick = () => { $('helpModal').hidden = false; };
@@ -2748,23 +2951,54 @@
     $('helpModal').onclick = e => { if (e.target === $('helpModal')) $('helpModal').hidden = true; };
 
     // Step 1: Audio & Camera Dropzones
+    const fdz = $('folderDropZone');
+    fdz.onclick = e => { if (e.target !== $('chooseFolderBtn')) $('folderFileInput').click(); };
+    fdz.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('folderFileInput').click(); } };
+    fdz.ondragover = e => { e.preventDefault(); fdz.classList.add('dragover'); };
+    fdz.ondragleave = () => fdz.classList.remove('dragover');
+    fdz.ondrop = async e => { e.preventDefault(); e.stopPropagation(); fdz.classList.remove('dragover'); document.body.classList.remove('dragover-body'); handleEpisodeBatch(await extractFilesFromDataTransfer(e.dataTransfer)); };
+    $('chooseFolderBtn').onclick = e => { e.stopPropagation(); $('folderFileInput').click(); };
+    $('folderFileInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleEpisodeBatch(files); };
+
     const dz = $('dropZone');
     dz.onclick = () => $('audioFileInput').click();
     dz.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('audioFileInput').click(); } };
     dz.ondragover = e => { e.preventDefault(); dz.classList.add('dragover'); };
     dz.ondragleave = () => dz.classList.remove('dragover');
-    dz.ondrop = e => { e.preventDefault(); dz.classList.remove('dragover'); handleFiles(e.dataTransfer.files); };
+    dz.ondrop = async e => { e.preventDefault(); e.stopPropagation(); dz.classList.remove('dragover'); document.body.classList.remove('dragover-body'); handleEpisodeBatch(await extractFilesFromDataTransfer(e.dataTransfer)); };
     $('chooseFilesBtn').onclick = () => $('audioFileInput').click();
-    $('audioFileInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleFiles(files); };
+    $('audioFileInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleAudioFiles(files); };
 
     const cdz = $('camDropZone');
     cdz.onclick = () => $('camFileInput').click();
     cdz.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('camFileInput').click(); } };
     cdz.ondragover = e => { e.preventDefault(); cdz.classList.add('dragover'); };
     cdz.ondragleave = () => cdz.classList.remove('dragover');
-    cdz.ondrop = e => { e.preventDefault(); cdz.classList.remove('dragover'); handleCameraFiles(e.dataTransfer.files); };
+    cdz.ondrop = async e => { e.preventDefault(); e.stopPropagation(); cdz.classList.remove('dragover'); document.body.classList.remove('dragover-body'); handleEpisodeBatch(await extractFilesFromDataTransfer(e.dataTransfer)); };
     $('chooseCamsBtn').onclick = () => $('camFileInput').click();
     $('camFileInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleCameraFiles(files); };
+
+    let winDragDepth = 0;
+    window.addEventListener('dragenter', e => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+        winDragDepth++;
+        document.body.classList.add('dragover-body');
+      }
+    });
+    window.addEventListener('dragover', e => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault();
+    });
+    window.addEventListener('dragleave', () => {
+      winDragDepth = Math.max(0, winDragDepth - 1);
+      if (winDragDepth === 0) document.body.classList.remove('dragover-body');
+    });
+    window.addEventListener('drop', async e => {
+      if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      e.preventDefault();
+      winDragDepth = 0;
+      document.body.classList.remove('dragover-body');
+      handleEpisodeBatch(await extractFilesFromDataTransfer(e.dataTransfer));
+    });
 
     $('loadDemoBtn').onclick = loadDemoEpisode;
     $('loadMulticamDemoBtn').onclick = loadMulticamDemo;
@@ -2953,6 +3187,8 @@
     $('exportBurnChk').onchange = e => { state.captions.burnIn = e.target.checked; syncCaptionControls(); renderExportPreview(); };
     $('exportSrtBtn').onclick = exportSrtFile;
     $('exportVttBtn').onclick = exportVttFile;
+    $('exportOtioBtn').onclick = exportResolveOtioFile;
+    $('exportFcpxmlBtn').onclick = exportResolveFcpxmlFile;
 
     $('asTabMulti').onclick = () => setAutoSwitchTab('multi');
     $('asTabStereo').onclick = () => setAutoSwitchTab('stereo');
@@ -3008,7 +3244,7 @@
     window.__podcastStudio = {
       getState: () => ({
         step: state.step, title: state.title, duration: state.duration, sampleRate: state.sampleRate,
-        sourceInfo: state.sourceInfo, mastering: state.mastering, exportMode: state.exportMode,
+        sourceInfo: state.sourceInfo, mastering: state.mastering, exportMode: state.exportMode, activePresetName: state.activePresetName,
         tracks: state.tracks.map(t => ({
           id: t.id, name: t.name, muted: t.muted, solo: t.solo, hidden: t.hidden,
           isSilent: t.isSilent, isMainMix: t.isMainMix, gainDb: t.gainDb, autoLevel: t.autoLevel, regions: t.regions
@@ -3051,6 +3287,10 @@
       applyPreset,
       loadAllPresets,
       checkHelperHealth,
+      applySmartLoadedText,
+      handleEpisodeBatch,
+      exportResolveOtio: () => exportResolveOtioFile(),
+      exportResolveFcpxml: () => exportResolveFcpxmlFile(),
       exportMp4,
       exportWav
     };

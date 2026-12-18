@@ -15,7 +15,7 @@ function test(name, fn) {
   }
 }
 
-console.log('Running Podcast Studio v2.0 lib.js unit tests...');
+console.log('Running Podcast Studio v3.1 lib.js unit tests...');
 
 // 1. PolyWAV parsing
 test('16-ch 24-bit RØDECaster Pro II PolyWAV parse + silent auto-hide + Main Mix auto-mute', () => {
@@ -328,6 +328,118 @@ test('Show Preset serialize/deserialize + v1/v2/v3 project schema compatibility'
   assert.strictEqual(backV3.captions.style, 'bold');
   assert.strictEqual(backV3.transcript.words.length, L.generateDemoTranscript().words.length);
   assert.strictEqual(backV3.activePresetName, 'My Dutch Show');
+});
+
+test('classifyEpisodeFiles picks RØDECaster PolyWAV over StereoOnly, natural-sorts cameras, and classifies preset/transcript/images', () => {
+  const fakeFiles = [
+    { name: '.DS_Store' },
+    { name: '._Koffie.wav' },
+    { name: 'Cam3_Wide_iPhone_720p30.mp4' },
+    { name: 'Cam1_Bram_SonyFX3_1080p25.mp4' },
+    { name: 'Cam2_Noor_Canon_1080p24.mp4' },
+    { name: 'Koffie-en-Kabels_StereoOnly.wav' },
+    { name: 'Koffie-en-Kabels_RODECaster_16ch.wav' },
+    { name: 'Koffie-en-Kabels_Transcript_NL.srt' },
+    { name: 'Koffie-en-Kabels_Transcript_NL.json' },
+    { name: 'Koffie-en-Kabels.podcast-preset.json' },
+    { name: 'Koffie-en-Kabels_Logo.png' },
+    { name: 'Koffie-en-Kabels_Background.png' }
+  ];
+  const cls = L.classifyEpisodeFiles(fakeFiles);
+  assert.strictEqual(cls.audio.length, 1);
+  assert.strictEqual(cls.audio[0].name, 'Koffie-en-Kabels_RODECaster_16ch.wav');
+  assert.strictEqual(cls.skippedStereoAudio.length, 1);
+  assert.deepStrictEqual(cls.cameras.map(c => c.name), [
+    'Cam1_Bram_SonyFX3_1080p25.mp4',
+    'Cam2_Noor_Canon_1080p24.mp4',
+    'Cam3_Wide_iPhone_720p30.mp4'
+  ]);
+  assert.strictEqual(cls.preset.name, 'Koffie-en-Kabels.podcast-preset.json');
+  assert.strictEqual(cls.transcript.name, 'Koffie-en-Kabels_Transcript_NL.json');
+  assert.strictEqual(cls.logoImage.name, 'Koffie-en-Kabels_Logo.png');
+  assert.strictEqual(cls.bgImage.name, 'Koffie-en-Kabels_Background.png');
+});
+
+test('Smart Load auto-detects .podcast.json, flat/wrapped presets, real Koffie-en-Kabels preset, and .srt/.json transcripts', () => {
+  const fs = require('fs');
+  const realPresetRaw = fs.readFileSync('/workspace/podcast-studio/showcase/koffie-en-kabels/Koffie-en-Kabels.podcast-preset.json', 'utf8');
+  const pReal = L.detectAndParseJsonOrTextFile(realPresetRaw, 'Koffie-en-Kabels.podcast-preset.json');
+  assert.strictEqual(pReal.kind, 'preset');
+  assert.strictEqual(pReal.preset.name, 'Koffie & Kabels');
+  assert.ok(pReal.preset.logoDataUrl && pReal.preset.logoDataUrl.startsWith('data:image/png'));
+
+  const flatNoSchema = JSON.stringify({ name: 'Flat Legacy', mastering: { masterMode: 'limiter', truePeakCeilingDb: -1.0 }, visual: { resolution: 1080 } });
+  const pFlat = L.detectAndParseJsonOrTextFile(flatNoSchema, 'legacy.podcast-preset.json');
+  assert.strictEqual(pFlat.kind, 'preset');
+  assert.strictEqual(pFlat.preset.name, 'Flat Legacy');
+
+  const wrapped = JSON.stringify({ schema: L.PRESET_SCHEMA, preset: { name: 'Wrapped Show', visual: { resolution: 720 } } });
+  const pWrap = L.deserializePreset(wrapped);
+  assert.strictEqual(pWrap.name, 'Wrapped Show');
+  assert.strictEqual(pWrap.visual.resolution, 720);
+
+  const projJson = L.serializeProject({ title: 'Ep 1', tracks: [], cuts: [], duration: 10 });
+  const pProj = L.detectAndParseJsonOrTextFile(projJson, 'Ep1.podcast.json');
+  assert.strictEqual(pProj.kind, 'project');
+  assert.strictEqual(pProj.project.title, 'Ep 1');
+
+  const srtRes = L.detectAndParseJsonOrTextFile('1\n00:00:00,500 --> 00:00:02,000\nWelkom bij de show\n', 'subs.srt');
+  assert.strictEqual(srtRes.kind, 'transcript');
+  assert.ok(srtRes.transcript.words.length >= 4);
+});
+
+test('exportResolveOtio & exportResolveFcpxml produce valid timelines with exact ripple cuts, sync offsets, camera stack & markers', () => {
+  const mockState = {
+    title: 'Koffie & Kabels Ep 1',
+    duration: 20.0,
+    sampleRate: 48000,
+    sourceFileName: 'Koffie-en-Kabels_RODECaster_16ch.wav',
+    visual: { resolution: 1080, multicamFps: 25 },
+    mastering: { masterMode: 'limiter', truePeakCeilingDb: -1.0, highPass80: true },
+    cuts: [{ id: 'c1', start: 8.0, end: 10.0 }],
+    splits: [{ id: 's1', time: 12.0, label: 'Chapter 2' }],
+    cameras: [
+      { id: 'cam1', name: 'Cam 1 Bram', filename: 'Cam1_Bram.mp4', duration: 22.0, offsetSec: 1.2 },
+      { id: 'cam2', name: 'Cam 2 Noor', filename: 'Cam2_Noor.mp4', duration: 22.0, offsetSec: -0.8 },
+      { id: 'cam3', name: 'Cam 3 Wide', filename: 'Cam3_Wide.mp4', duration: 22.0, offsetSec: 0.0 }
+    ],
+    cameraCuts: [
+      { id: 'cc1', start: 0.0, camId: 'cam1' },
+      { id: 'cc2', start: 6.0, camId: 'cam2' },
+      { id: 'cc3', start: 14.0, camId: 'cam3' }
+    ],
+    tracks: [
+      { id: 't1', name: 'Mic 1 Bram', hidden: false, muted: false, sourceFile: 'Koffie-en-Kabels_RODECaster_16ch.wav', regions: [{ id: 'r1', start: 4.0, end: 5.0, mode: 'mute' }] },
+      { id: 't2', name: 'Mic 2 Noor', hidden: false, muted: false, sourceFile: 'Koffie-en-Kabels_RODECaster_16ch.wav', regions: [] }
+    ],
+    transcript: L.generateDemoTranscript()
+  };
+
+  const otioStr = L.exportResolveOtio(mockState, { includeCameraStack: true });
+  const otio = JSON.parse(otioStr);
+  assert.strictEqual(otio.OTIO_SCHEMA, 'Timeline.1');
+  assert.strictEqual(otio.global_start_time.value, 90000);
+  const vTracks = otio.tracks.children.filter(t => t.kind === 'Video');
+  const aTracks = otio.tracks.children.filter(t => t.kind === 'Audio');
+  assert.strictEqual(vTracks.length, 4);
+  assert.strictEqual(vTracks[0].enabled, true);
+  assert.strictEqual(vTracks[1].enabled, false);
+  assert.strictEqual(aTracks.length, 2);
+  const v1TotalFrames = vTracks[0].children.reduce((s, c) => s + c.source_range.duration.value, 0);
+  assert.strictEqual(v1TotalFrames, 450);
+  const cam2Clip = vTracks[0].children.find(c => c.metadata.camId === 'cam2');
+  assert.strictEqual(cam2Clip.source_range.start_time.value, 170);
+  assert.ok(vTracks[0].markers.some(m => m.color === 'YELLOW'));
+  assert.ok(vTracks[0].markers.some(m => m.color === 'BLUE'));
+  assert.ok(aTracks[0].children[0].markers.some(m => m.color === 'ORANGE'));
+
+  const xml = L.exportResolveFcpxml(mockState, { includeCameraStack: true });
+  assert.ok(xml.includes('<fcpxml version="1.10">'));
+  assert.ok(xml.includes('FFVideoFormat1080p25'));
+  assert.ok(xml.includes('duration="450/25s"'));
+  assert.ok(xml.includes('lane="1"') && xml.includes('enabled="0"'));
+  assert.ok(xml.includes('role="dialogue"'));
+  assert.ok(xml.includes('<marker '));
 });
 
 console.log('\nAll ' + passed + ' unit tests passed!');

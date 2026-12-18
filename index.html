@@ -1,4 +1,16 @@
-<!doctype html>
+
+
+          <div class="card resolve-card">
+            <h3>🎬 DaVinci Resolve Timeline</h3>
+            <div class="form-row">
+              <label class="chk"><input type="checkbox" id="resolveStackChk" checked> Include synced camera stack (V2–V6) for Resolve fine-tuning</label>
+            </div>
+            <div class="export-btns">
+              <button id="exportOtioBtn" class="primary">🎬 Export Resolve .otio (Recommended)</button>
+              <button id="exportFcpxmlBtn">📄 Export Resolve .fcpxml</button>
+            </div>
+            <p class="muted tiny">In DaVinci Resolve: import your source media folder into the Media Pool, then <strong>File → Import → Timeline</strong> and select the <code>.otio</code> or <code>.fcpxml</code> file. Includes all ripple cuts, camera sync offsets, switched V1 cuts, V2–V6 camera stack, and Dutch caption markers.</p>
+          </div><!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -29,8 +41,8 @@
     <button id="presetsBtn" title="Reusable Show Presets (logo, Clean Limiter, captions, cameras)">⭐ Presets</button>
     <button id="helperBtn" class="helper-pill" title="Optional Local Helper (ffmpeg proxies, Dutch Whisper STT, 4K render)">⚙ Local Helper (Optional)</button>
     <button id="saveProjBtn" title="Save edits &amp; settings (.podcast.json)" disabled>💾 Save</button>
-    <button id="loadProjBtn" title="Load a saved .podcast.json project">📂 Load</button>
-    <input id="loadProjInput" type="file" accept=".json,.podcast.json" hidden>
+    <button id="loadProjBtn" title="Smart Load: .podcast.json project, .podcast-preset.json Show Preset, or .srt/.vtt/.json transcript">📂 Load</button>
+    <input id="loadProjInput" type="file" accept=".json,.podcast.json,.podcast-preset.json,.srt,.vtt" hidden>
     <button id="helpBtn" title="Volunteer Quick-Start Guide &amp; Shortcuts">? Help</button>
   </header>
 
@@ -41,6 +53,18 @@
         <div class="import-hero">
           <h1>Edit audio &amp; multicam podcasts cleanly in your browser</h1>
           <p class="muted">Drop a <strong>RØDECaster Pro II PolyWAV</strong> (14, 16, or 20 ch), multiple mic WAVs, or stereo audio — and optionally add up to <strong>5 camera angles</strong>. Includes Clean Limiter, Dutch text-based editing, stereo auto-switch, and show presets.</p>
+        </div>
+
+        <div id="folderDropZone" class="folder-drop-zone" tabindex="0" role="button" aria-label="Drop an entire episode folder or mixed files here">
+          <div class="folder-drop-left">
+            <span class="folder-drop-icon">📁</span>
+            <div>
+              <div class="folder-drop-title">Drop Entire Episode Folder (Auto-Sorts Everything!)</div>
+              <div class="muted">Drop a whole folder or mixed files anywhere on this page — auto-detects RØDECaster multitrack WAV, up to 5 cameras, Dutch transcript, Show Preset, logo &amp; background.</div>
+            </div>
+          </div>
+          <button id="chooseFolderBtn" class="primary" type="button">📂 Choose Episode Folder</button>
+          <input id="folderFileInput" type="file" webkitdirectory directory multiple hidden>
         </div>
 
         <div class="import-grid">

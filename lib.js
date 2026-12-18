@@ -1715,11 +1715,22 @@
     }, null, 2);
   }
 
+  function isPresetLikeObject(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    if (obj.schema === PRESET_SCHEMA) return true;
+    if (typeof obj.schema === 'string' && obj.schema.startsWith('podcast-studio-v')) return false;
+    if (obj.preset && typeof obj.preset === 'object') return isPresetLikeObject(obj.preset);
+    const hasPresetKey = !!(obj.mastering || obj.visual || obj.captions || obj.logoDataUrl || Array.isArray(obj.cameraNames));
+    const looksLikeProject = Array.isArray(obj.tracks) || Array.isArray(obj.cuts) || Array.isArray(obj.cameras);
+    return hasPresetKey && !looksLikeProject;
+  }
+
   function deserializePreset(text) {
-    const obj = typeof text === 'string' ? JSON.parse(text) : text;
-    if (!obj || obj.schema !== PRESET_SCHEMA) {
+    const raw = typeof text === 'string' ? JSON.parse(text) : text;
+    if (!isPresetLikeObject(raw)) {
       throw new Error('Not a valid Podcast Studio Show Preset file.');
     }
+    const obj = (raw.preset && typeof raw.preset === 'object' && !raw.mastering && !raw.visual) ? raw.preset : raw;
     return {
       id: obj.id || uid('preset'),
       builtin: false,
@@ -1731,22 +1742,483 @@
       cameraFit: obj.cameraFit || 'cover',
       micToCam: obj.micToCam || {},
       speakerToCam: obj.speakerToCam || {},
-      activePresetName: String(obj.activePresetName || ''),
-      transcript: obj.transcript && Array.isArray(obj.transcript.words) ? obj.transcript : { language: 'nl', words: [] },
-      captions: {
-        style: obj.captions?.style || 'studio',
-        burnIn: !!obj.captions?.burnIn
-      },
-      speakerToCam: obj.speakerToCam || {},
-      activePresetName: String(obj.activePresetName || ''),
-      transcript: obj.transcript && Array.isArray(obj.transcript.words) ? obj.transcript : { language: 'nl', words: [] },
-      captions: {
-        style: obj.captions?.style || 'studio',
-        burnIn: !!obj.captions?.burnIn
-      },
-      speakerToCam: obj.speakerToCam || {},
       logoDataUrl: obj.logoDataUrl || null
     };
+  }
+
+  /**
+   * Smart Load auto-detection for .podcast.json projects, .podcast-preset.json presets,
+   * and .srt / .vtt / Whisper .json transcripts.
+   */
+  function detectAndParseJsonOrTextFile(text, filename) {
+    const name = String(filename || '').toLowerCase();
+    const trimmed = String(text || '').trim();
+    if (!trimmed) throw new Error('File is empty.');
+
+    if (name.endsWith('.srt') || name.endsWith('.vtt') || trimmed.startsWith('WEBVTT') || /^\d+\r?\n\d{2}:\d{2}:\d{2}/.test(trimmed)) {
+      return { kind: 'transcript', transcript: parseTranscriptText(trimmed) };
+    }
+
+    let obj = null;
+    try { obj = JSON.parse(trimmed); } catch {
+      throw new Error('Could not parse file as JSON, SRT, or VTT.');
+    }
+
+    if (obj && typeof obj.schema === 'string' && (obj.schema === 'podcast-studio-v3' || obj.schema === 'podcast-studio-v2' || obj.schema === 'podcast-studio-v1')) {
+      return { kind: 'project', project: deserializeProject(obj) };
+    }
+    if (isPresetLikeObject(obj) || name.endsWith('.podcast-preset.json') || name.includes('preset')) {
+      try { return { kind: 'preset', preset: deserializePreset(obj) }; } catch {}
+    }
+    if (obj && (Array.isArray(obj.words) || Array.isArray(obj.segments))) {
+      return { kind: 'transcript', transcript: parseTranscriptText(obj) };
+    }
+    throw new Error('Unrecognized file. Expected a .podcast.json project, .podcast-preset.json preset, or .srt/.vtt/.json transcript.');
+  }
+
+  // =========================================================================
+  // 8e. Phase 4.1 (v3.1): Smart Whole-Folder Episode Classifier
+  // =========================================================================
+  function classifyEpisodeFiles(files) {
+    const list = Array.from(files || []).filter(f => {
+      const n = String(f && f.name || '');
+      const rel = String((f && (f.webkitRelativePath || f.relativePath)) || n);
+      if (!n || n.startsWith('.') || n.startsWith('._')) return false;
+      if (rel.includes('__MACOSX/') || rel.includes('/.')) return false;
+      return true;
+    });
+
+    const audioAll = [];
+    const cameras = [];
+    let project = null;
+    let preset = null;
+    const transcripts = [];
+    let logoImage = null;
+    let bgImage = null;
+    const other = [];
+
+    const audioExts = /\.(wav|mp3|m4a|flac|ogg)$/i;
+    const videoExts = /\.(mp4|mov|webm|m4v)$/i;
+    const imgExts = /\.(png|jpe?g|webp)$/i;
+
+    for (const f of list) {
+      const n = f.name;
+      const lower = n.toLowerCase();
+      if (lower.endsWith('.podcast-preset.json') || (lower.endsWith('.json') && lower.includes('preset'))) {
+        if (!preset) preset = f;
+      } else if (lower.endsWith('.podcast.json')) {
+        if (!project) project = f;
+      } else if (lower.endsWith('.srt') || lower.endsWith('.vtt') || (lower.endsWith('.json') && (lower.includes('transcript') || lower.includes('caption') || lower.includes('whisper')))) {
+        transcripts.push(f);
+      } else if (audioExts.test(lower)) {
+        audioAll.push(f);
+      } else if (videoExts.test(lower)) {
+        cameras.push(f);
+      } else if (imgExts.test(lower)) {
+        if (/(logo|badge|icon)/i.test(lower) && !logoImage) logoImage = f;
+        else if (/(bg|background|cover|card)/i.test(lower) && !bgImage) bgImage = f;
+        else other.push(f);
+      } else {
+        other.push(f);
+      }
+    }
+
+    cameras.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+    let audio = audioAll.slice();
+    let skippedStereoAudio = [];
+    const isMulti = f => /(rodecaster|poly|14ch|16ch|20ch|multitrack)/i.test(f.name);
+    const isStereoOnly = f => /(stereoonly|stereo[-_\s]?only|stereo[-_\s]?mix|mixdown)/i.test(f.name);
+    const multiFiles = audioAll.filter(isMulti);
+    const stereoFiles = audioAll.filter(f => !isMulti(f) && isStereoOnly(f));
+    if (multiFiles.length > 0 && stereoFiles.length > 0) {
+      audio = audioAll.filter(f => !stereoFiles.includes(f));
+      skippedStereoAudio = stereoFiles;
+    }
+
+    transcripts.sort((a, b) => {
+      const score = x => x.name.toLowerCase().endsWith('.json') ? 0 : (x.name.toLowerCase().endsWith('.srt') ? 1 : 2);
+      return score(a) - score(b);
+    });
+
+    return {
+      audio,
+      skippedStereoAudio,
+      cameras: cameras.slice(0, 5),
+      project,
+      preset,
+      transcript: transcripts[0] || null,
+      logoImage,
+      bgImage,
+      other
+    };
+  }
+
+  // =========================================================================
+  // 8f. Phase 4.1 (v3.1): DaVinci Resolve Timeline Exporters (.otio & .fcpxml)
+  // =========================================================================
+  function xmlEscape(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
+
+  function resolveFps(state, opts) {
+    const raw = Number(opts?.fps || state?.visual?.multicamFps || 25);
+    return (raw === 24 || raw === 25 || raw === 30) ? raw : 25;
+  }
+
+  function otioRT(frames, fps) {
+    return { OTIO_SCHEMA: 'RationalTime.1', value: Math.round(frames), rate: fps };
+  }
+
+  function otioTR(startFrames, durFrames, fps) {
+    return {
+      OTIO_SCHEMA: 'TimeRange.1',
+      start_time: otioRT(startFrames, fps),
+      duration: otioRT(Math.max(1, durFrames), fps)
+    };
+  }
+
+  function exportResolveOtio(state, opts) {
+    opts = opts || {};
+    const fps = resolveFps(state, opts);
+    const includeCameraStack = opts.includeCameraStack !== false;
+    const duration = Math.max(0.1, Number(state.duration || 0));
+    const cuts = normalizeCuts(state.cuts || [], duration);
+    const cameras = Array.isArray(state.cameras) ? state.cameras : [];
+    const camById = Object.fromEntries(cameras.map(c => [c.id, c]));
+    const fallbackCamId = cameras[0] ? cameras[0].id : null;
+    const { segments: keptAudioSegs, outputDuration } = computeKeptSegments(duration, cuts);
+    const cues = buildCaptionCues(state.transcript?.words || [], cuts, duration);
+
+    const v1Markers = [];
+    for (const cue of cues) {
+      const fStart = Math.round(cue.start * fps);
+      const fDur = Math.max(1, Math.round((cue.end - cue.start) * fps));
+      v1Markers.push({
+        OTIO_SCHEMA: 'Marker.1',
+        name: cue.text,
+        color: 'YELLOW',
+        marked_range: otioTR(fStart, fDur, fps),
+        metadata: { podcastStudioType: 'caption', language: state.transcript?.language || 'nl' }
+      });
+    }
+    for (const sp of (state.splits || [])) {
+      const outT = mapSourceToOutput(sp.time, keptAudioSegs);
+      if (outT == null) continue;
+      v1Markers.push({
+        OTIO_SCHEMA: 'Marker.1',
+        name: sp.label || 'Split',
+        color: 'BLUE',
+        marked_range: otioTR(Math.round(outT * fps), 1, fps),
+        metadata: { podcastStudioType: 'split' }
+      });
+    }
+
+    const tracks = [];
+
+    if (cameras.length > 0) {
+      const { segments: camSegs } = getEffectiveCameraSegments(duration, cuts, state.cameraCuts || [], fallbackCamId);
+      const v1Children = [];
+      for (const seg of camSegs) {
+        const cam = camById[seg.camId] || cameras[0];
+        const durFrames = Math.max(1, Math.round(seg.duration * fps));
+        const srcStartSec = Math.max(0, seg.sourceStart - (Number(cam.offsetSec) || 0));
+        const srcStartFrames = Math.round(srcStartSec * fps);
+        const availFrames = Math.max(srcStartFrames + durFrames, Math.round((cam.duration || duration) * fps));
+        v1Children.push({
+          OTIO_SCHEMA: 'Clip.1',
+          name: cam.name || cam.filename || 'Camera',
+          source_range: otioTR(srcStartFrames, durFrames, fps),
+          media_reference: {
+            OTIO_SCHEMA: 'ExternalReference.1',
+            target_url: cam.filename || (cam.name + '.mp4'),
+            available_range: otioTR(0, availFrames, fps),
+            metadata: { offsetSec: Number(cam.offsetSec) || 0 }
+          },
+          effects: [],
+          markers: [],
+          metadata: { camId: cam.id, outStart: seg.outStart, outEnd: seg.outEnd }
+        });
+      }
+      tracks.push({
+        OTIO_SCHEMA: 'Track.1',
+        name: 'V1 — Multicam Cut',
+        kind: 'Video',
+        enabled: true,
+        children: v1Children,
+        effects: [],
+        markers: v1Markers,
+        metadata: {}
+      });
+
+      if (includeCameraStack) {
+        cameras.forEach((cam, idx) => {
+          const stackChildren = [];
+          for (const seg of keptAudioSegs) {
+            const durFrames = Math.max(1, Math.round(seg.duration * fps));
+            const srcStartSec = Math.max(0, seg.sourceStart - (Number(cam.offsetSec) || 0));
+            const srcStartFrames = Math.round(srcStartSec * fps);
+            const availFrames = Math.max(srcStartFrames + durFrames, Math.round((cam.duration || duration) * fps));
+            stackChildren.push({
+              OTIO_SCHEMA: 'Clip.1',
+              name: cam.name || ('Cam ' + (idx + 1)),
+              source_range: otioTR(srcStartFrames, durFrames, fps),
+              media_reference: {
+                OTIO_SCHEMA: 'ExternalReference.1',
+                target_url: cam.filename || (cam.name + '.mp4'),
+                available_range: otioTR(0, availFrames, fps),
+                metadata: { offsetSec: Number(cam.offsetSec) || 0 }
+              },
+              effects: [],
+              markers: [],
+              metadata: { camId: cam.id, stackLayer: idx + 2 }
+            });
+          }
+          tracks.push({
+            OTIO_SCHEMA: 'Track.1',
+            name: 'V' + (idx + 2) + ' — ' + (cam.name || ('Cam ' + (idx + 1))),
+            kind: 'Video',
+            enabled: false,
+            children: stackChildren,
+            effects: [],
+            markers: [],
+            metadata: { role: 'camera-stack' }
+          });
+        });
+      }
+    } else {
+      tracks.push({
+        OTIO_SCHEMA: 'Track.1',
+        name: 'V1 — Podcast Visual',
+        kind: 'Video',
+        enabled: true,
+        children: [{
+          OTIO_SCHEMA: 'Gap.1',
+          name: 'Visual Card',
+          source_range: otioTR(0, Math.max(1, Math.round(outputDuration * fps)), fps),
+          effects: [],
+          markers: [],
+          metadata: {}
+        }],
+        effects: [],
+        markers: v1Markers,
+        metadata: {}
+      });
+    }
+
+    const activeAudioTracks = (state.tracks || []).filter(t => !t.hidden && !t.muted);
+    const audioTracksToExport = activeAudioTracks.length > 0 ? activeAudioTracks : [{ id: 'a1', name: 'Master Audio', sourceFile: state.sourceFileName || 'master.wav', regions: [] }];
+    audioTracksToExport.forEach((trk, idx) => {
+      const targetUrl = trk.sourceFile || state.sourceFileName || (trk.name + '.wav');
+      const availFrames = Math.max(1, Math.round(duration * fps));
+      const aChildren = [];
+      for (const seg of keptAudioSegs) {
+        const sFrames = Math.round(seg.sourceStart * fps);
+        const dFrames = Math.max(1, Math.round(seg.duration * fps));
+        const clipMarkers = [];
+        for (const reg of (trk.regions || [])) {
+          const r0 = Math.max(seg.sourceStart, reg.start);
+          const r1 = Math.min(seg.sourceEnd, reg.end);
+          if (r1 > r0 + 0.01) {
+            clipMarkers.push({
+              OTIO_SCHEMA: 'Marker.1',
+              name: (reg.mode === 'duck' ? 'Duck -18 dB' : 'Mute') + ' (' + trk.name + ')',
+              color: 'ORANGE',
+              marked_range: otioTR(Math.round(r0 * fps), Math.max(1, Math.round((r1 - r0) * fps)), fps),
+              metadata: { mode: reg.mode || 'mute' }
+            });
+          }
+        }
+        aChildren.push({
+          OTIO_SCHEMA: 'Clip.1',
+          name: trk.name || ('Audio ' + (idx + 1)),
+          source_range: otioTR(sFrames, dFrames, fps),
+          media_reference: {
+            OTIO_SCHEMA: 'ExternalReference.1',
+            target_url: targetUrl,
+            available_range: otioTR(0, availFrames, fps),
+            metadata: { channelIndex: trk.channelIndex ?? idx }
+          },
+          effects: [],
+          markers: clipMarkers,
+          metadata: { trackId: trk.id, gainDb: Number(trk.gainDb) || 0 }
+        });
+      }
+      tracks.push({
+        OTIO_SCHEMA: 'Track.1',
+        name: 'A' + (idx + 1) + ' — ' + (trk.name || ('Audio ' + (idx + 1))),
+        kind: 'Audio',
+        enabled: true,
+        children: aChildren,
+        effects: [],
+        markers: [],
+        metadata: {}
+      });
+    });
+
+    const timeline = {
+      OTIO_SCHEMA: 'Timeline.1',
+      name: String(state.title || 'Podcast Studio Timeline'),
+      global_start_time: otioRT(3600 * fps, fps),
+      tracks: {
+        OTIO_SCHEMA: 'Stack.1',
+        name: 'tracks',
+        children: tracks,
+        effects: [],
+        markers: [],
+        metadata: {}
+      },
+      metadata: {
+        generator: 'Podcast Studio v3.1',
+        fps,
+        resolution: Number(state.visual?.resolution || 1080),
+        mastering: state.mastering || { masterMode: 'limiter', truePeakCeilingDb: -1.0, highPass80: true }
+      }
+    };
+    return JSON.stringify(timeline, null, 2);
+  }
+
+  function exportResolveFcpxml(state, opts) {
+    opts = opts || {};
+    const fps = resolveFps(state, opts);
+    const includeCameraStack = opts.includeCameraStack !== false;
+    const duration = Math.max(0.1, Number(state.duration || 0));
+    const resH = Number(state.visual?.resolution || 1080);
+    const resW = resH === 2160 ? 3840 : (resH === 720 ? 1280 : 1920);
+    const cuts = normalizeCuts(state.cuts || [], duration);
+    const cameras = Array.isArray(state.cameras) ? state.cameras : [];
+    const camById = Object.fromEntries(cameras.map(c => [c.id, c]));
+    const fallbackCamId = cameras[0] ? cameras[0].id : null;
+    const { segments: keptAudioSegs, outputDuration } = computeKeptSegments(duration, cuts);
+    const cues = buildCaptionCues(state.transcript?.words || [], cuts, duration);
+
+    const fStr = sec => Math.max(0, Math.round(sec * fps)) + '/' + fps + 's';
+    const dStr = sec => Math.max(1, Math.round(sec * fps)) + '/' + fps + 's';
+    const tcStartFrames = 3600 * fps;
+    const tcStr = sec => (tcStartFrames + Math.round(sec * fps)) + '/' + fps + 's';
+
+    const assetsXml = [];
+    const camAssetRef = {};
+    let nextId = 2;
+    for (const cam of cameras) {
+      const rid = 'r' + (nextId++);
+      camAssetRef[cam.id] = rid;
+      const fn = cam.filename || (cam.name + '.mp4');
+      assetsXml.push(
+        '    <asset id="' + rid + '" name="' + xmlEscape(cam.name || fn) + '" src="file://./' + xmlEscape(encodeURIComponent(fn)) + '" start="0s" duration="' + dStr(cam.duration || duration) + '" hasVideo="1" hasAudio="1" format="r1"/>'
+      );
+    }
+
+    const activeAudioTracks = (state.tracks || []).filter(t => !t.hidden && !t.muted);
+    const audioTracksToExport = activeAudioTracks.length > 0 ? activeAudioTracks : [{ id: 'a1', name: 'Master Audio', sourceFile: state.sourceFileName || 'master.wav', regions: [] }];
+    const audioAssetByFile = {};
+    for (const trk of audioTracksToExport) {
+      const fn = trk.sourceFile || state.sourceFileName || (trk.name + '.wav');
+      if (!audioAssetByFile[fn]) {
+        const rid = 'r' + (nextId++);
+        audioAssetByFile[fn] = rid;
+        assetsXml.push(
+          '    <asset id="' + rid + '" name="' + xmlEscape(fn) + '" src="file://./' + xmlEscape(encodeURIComponent(fn)) + '" start="0s" duration="' + dStr(duration) + '" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="2" audioRate="' + (state.sampleRate || 48000) + '"/>'
+        );
+      }
+    }
+
+    const spineItems = [];
+    if (cameras.length > 0) {
+      const { segments: camSegs } = getEffectiveCameraSegments(duration, cuts, state.cameraCuts || [], fallbackCamId);
+      camSegs.forEach((seg, idx) => {
+        const cam = camById[seg.camId] || cameras[0];
+        const rid = camAssetRef[cam.id];
+        const srcStartSec = Math.max(0, seg.sourceStart - (Number(cam.offsetSec) || 0));
+        const nested = [];
+
+        for (const cue of cues) {
+          if (cue.start >= seg.outStart - 1e-3 && cue.start < seg.outEnd - 1e-3) {
+            const relStart = srcStartSec + (cue.start - seg.outStart);
+            nested.push('            <marker start="' + fStr(relStart) + '" duration="' + dStr(cue.end - cue.start) + '" value="' + xmlEscape(cue.text) + '"/>');
+          }
+        }
+
+        if (idx === 0) {
+          if (includeCameraStack) {
+            cameras.forEach((scam, sIdx) => {
+              const srid = camAssetRef[scam.id];
+              for (const kseg of keptAudioSegs) {
+                const sStart = Math.max(0, kseg.sourceStart - (Number(scam.offsetSec) || 0));
+                nested.push(
+                  '            <asset-clip ref="' + srid + '" lane="' + (sIdx + 1) + '" offset="' + fStr(srcStartSec + kseg.outStart) + '" name="' + xmlEscape(scam.name || ('Cam ' + (sIdx + 1))) + '" start="' + fStr(sStart) + '" duration="' + dStr(kseg.duration) + '" enabled="0"/>'
+                );
+              }
+            });
+          }
+          audioTracksToExport.forEach((trk, aIdx) => {
+            const fn = trk.sourceFile || state.sourceFileName || (trk.name + '.wav');
+            const arid = audioAssetByFile[fn];
+            for (const kseg of keptAudioSegs) {
+              nested.push(
+                '            <asset-clip ref="' + arid + '" lane="' + (-(aIdx + 1)) + '" role="dialogue" offset="' + fStr(srcStartSec + kseg.outStart) + '" name="' + xmlEscape(trk.name || ('Audio ' + (aIdx + 1))) + '" start="' + fStr(kseg.sourceStart) + '" duration="' + dStr(kseg.duration) + '"/>'
+              );
+            }
+          });
+        }
+
+        if (nested.length > 0) {
+          spineItems.push(
+            '          <asset-clip ref="' + rid + '" offset="' + tcStr(seg.outStart) + '" name="' + xmlEscape(cam.name || 'Camera') + '" start="' + fStr(srcStartSec) + '" duration="' + dStr(seg.duration) + '">\n' + nested.join('\n') + '\n          </asset-clip>'
+          );
+        } else {
+          spineItems.push(
+            '          <asset-clip ref="' + rid + '" offset="' + tcStr(seg.outStart) + '" name="' + xmlEscape(cam.name || 'Camera') + '" start="' + fStr(srcStartSec) + '" duration="' + dStr(seg.duration) + '"/>'
+          );
+        }
+      });
+    } else {
+      const nested = [];
+      for (const cue of cues) {
+        nested.push('            <marker start="' + fStr(cue.start) + '" duration="' + dStr(cue.end - cue.start) + '" value="' + xmlEscape(cue.text) + '"/>');
+      }
+      audioTracksToExport.forEach((trk, aIdx) => {
+        const fn = trk.sourceFile || state.sourceFileName || (trk.name + '.wav');
+        const arid = audioAssetByFile[fn];
+        for (const kseg of keptAudioSegs) {
+          nested.push(
+            '            <asset-clip ref="' + arid + '" lane="' + (-(aIdx + 1)) + '" role="dialogue" offset="' + fStr(kseg.outStart) + '" name="' + xmlEscape(trk.name || ('Audio ' + (aIdx + 1))) + '" start="' + fStr(kseg.sourceStart) + '" duration="' + dStr(kseg.duration) + '"/>'
+          );
+        }
+      });
+      spineItems.push(
+        '          <gap name="Podcast Timeline" offset="' + tcStr(0) + '" start="0s" duration="' + dStr(outputDuration) + '">\n' + nested.join('\n') + '\n          </gap>'
+      );
+    }
+
+    const title = xmlEscape(state.title || 'Podcast Studio Timeline');
+    return [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE fcpxml>',
+      '<fcpxml version="1.10">',
+      '  <resources>',
+      '    <format id="r1" name="FFVideoFormat' + resH + 'p' + fps + '" frameDuration="1/' + fps + 's" width="' + resW + '" height="' + resH + '"/>',
+      ...assetsXml,
+      '  </resources>',
+      '  <library>',
+      '    <event name="' + title + '">',
+      '      <project name="' + title + '">',
+      '        <sequence format="r1" tcStart="' + tcStartFrames + '/' + fps + 's" tcFormat="NDF" duration="' + dStr(outputDuration) + '" audioLayout="stereo" audioRate="' + ((state.sampleRate || 48000) >= 48000 ? '48k' : '44.1k') + '">',
+      '          <spine>',
+      ...spineItems,
+      '          </spine>',
+      '        </sequence>',
+      '      </project>',
+      '    </event>',
+      '  </library>',
+      '</fcpxml>',
+      ''
+    ].join('\n');
   }
 
   // =========================================================================
@@ -1926,6 +2398,10 @@
     BUILTIN_PRESETS,
     serializePreset,
     deserializePreset,
+    detectAndParseJsonOrTextFile,
+    classifyEpisodeFiles,
+    exportResolveOtio,
+    exportResolveFcpxml,
     serializeProject,
     deserializeProject
   };
