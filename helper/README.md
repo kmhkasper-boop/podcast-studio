@@ -1,14 +1,30 @@
-# Podcast Studio Helper (v3.0 — Optional Local Companion)
+# Podcast Studio Helper (v4.1.0 — Optional Local Companion)
 
-Adds fast local **ffmpeg** 720p CFR video proxies, native **1080p/4K MP4** rendering (using the same transparent **Clean Limiter** — no loudnorm distortion), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/).
+Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
-Everything stays 100% local on `http://127.0.0.1:8789`.
+Everything stays 100% local on `http://127.0.0.1:8789`. Nothing is uploaded.
 
 ## Quick Install (macOS — Apple Silicon Native)
 1. Unzip `Podcast-Studio-Helper-Mac.zip`.
 2. Double-click `install.command` (or run `./install.sh` in Terminal).
 3. It copies **Podcast Studio Helper.app** into `/Applications`, configures a `RunAtLoad: false` LaunchAgent (`com.lucascasca.podcaststudiohelper`) so macOS never kills the server when the launcher exits, and opens Podcast Studio in your browser.
 4. Look for the green **Helper: Connected** pill in Podcast Studio's top bar!
+
+## Helper Token (v4.1 — paste once)
+Local-file features (proxies/renders from disk, Storyboard Studio **Make Previews**) need a secret token, so that other websites can't use the helper.
+The token lives in `~/Library/Application Support/PodcastStudioHelper/token` (readable only by you).
+
+- Show it: `cat ~/Library/Application\ Support/PodcastStudioHelper/token`
+- Or double-click `copy-token.command` (the installer also copies it to the clipboard).
+- Paste it once into Storyboard Studio → **☰ → 🎬 Make Previews…** (saved in that browser).
+
+## Security (v4.1)
+- Only `https://kmhkasper-boop.github.io` and pages on `http://localhost` / `http://127.0.0.1` may talk to the helper (exact match; `Origin: null` is refused).
+- Requests that change things or read local files need the `X-Helper-Token` header and `Content-Type: application/json`.
+- Local paths must be inside your home folder (not `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/Library/Keychains`) or on `/Volumes`. Renders only write `.mp4`/`.mov`/`.wav` and never overwrite an existing file unless asked, and only inside an output/export/render/cache/project folder.
+
+## Storyboard Studio previews
+Storyboard Studio → **🎬 Make Previews** calls `POST /api/storyboard-previews` with `{ "folderPath": "/Volumes/T7/…/Project", "width": 640 }` and polls `GET /api/job/<jobId>`. For every video in the folder it writes `<clip folder>/_previews/<name>.preview.mp4` (640 px wide, H.264, no sound), skipping previews that are already newer than their clip.
 
 ## Optional: Enable Local Dutch Speech-to-Text
 On Apple Silicon Macs (recommended, ~13× real-time):

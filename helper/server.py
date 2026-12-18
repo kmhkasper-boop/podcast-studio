@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
-"""Podcast Studio v3.0 — Optional Local Helper (127.0.0.1:8789)
+"""Podcast Studio / Storyboard Studio — Optional Local Helper v4.1.0 (127.0.0.1:8789)
 Pure Python stdlib + ffmpeg/ffprobe subprocesses + optional local Whisper (mlx-whisper / faster-whisper / whisper CLI).
 Provides:
-  GET  /api/health      - Health, arch, ffmpeg availability, detected Dutch STT backends
-  POST /api/proxy       - Convert heavy/VFR camera video to lightweight 720p CFR H.264 proxy MP4
-  POST /api/transcribe  - Local Dutch (nl) speech-to-text with word-level timestamps
-  POST /api/render      - Fast native 720p/1080p/4K MP4 render via ffmpeg with Clean Limiter (no loudnorm distortion!)
+  GET  /api/health               - Health (unauthenticated, never returns the token)
+  POST /api/proxy                - Convert uploaded heavy/VFR camera video to lightweight 720p CFR H.264 proxy MP4
+  POST /api/transcribe           - Local Dutch (nl) speech-to-text with word-level timestamps
+  POST /api/render               - Fast native 720p/1080p/4K MP4 render via ffmpeg with Clean Limiter
+  POST /api/proxy-local          - 720p proxies from local folder paths (token required, source fps preserved)
+  POST /api/render-local         - Native render straight from local files (token required, source fps preserved)
+  POST /api/storyboard-previews  - Storyboard Studio: background job making <clip dir>/_previews/<stem>.preview.mp4
+  GET  /api/job/<id>             - Progress of a background job (token required)
+  GET  /api/proxy-file?name=...  - Download a cached proxy (token required)
+
+Security (v4.1.0):
+  * exact-origin CORS allowlist (https://kmhkasper-boop.github.io, http://localhost[:port], http://127.0.0.1[:port])
+  * JSON endpoints require Content-Type: application/json
+  * local-filesystem endpoints require the per-install secret in the X-Helper-Token header
+  * every local path is resolved with realpath and must stay inside $HOME (minus sensitive dot-dirs) or /Volumes
 """
-import argparse, json, math, os, platform, shutil, subprocess, sys, tempfile, traceback
+import argparse, hmac, json, math, os, platform, secrets, shutil, stat, subprocess, sys, tempfile, threading, time, traceback, uuid
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.0.0"
-ALLOWED_ORIGINS = (
-    "https://kmhkasper-boop.github.io",
-    "http://127.0.0.1",
-    "http://localhost",
-)
-
+VERSION = "4.1.0"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -151,32 +156,327 @@ def video_enc_args(crf=22, bitrate="8M"):
         return ["-c:v", "h264_videotoolbox", "-b:v", bitrate, "-pix_fmt", "yuv420p"]
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
 
+
+# ---------------------------------------------------------------- security
+
+PAGES_ORIGIN = "https://kmhkasper-boop.github.io"
+LOCAL_HOSTS = ("localhost", "127.0.0.1")
+MEDIA_READ_EXT = (".mp4", ".mov", ".mkv", ".mxf", ".webm", ".m4v", ".avi", ".wav", ".mp3", ".m4a", ".flac")
+VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm", ".mxf", ".avi")
+OUTPUT_EXT = (".mp4", ".wav", ".mov")
+SENSITIVE_HOME_DIRS = (".ssh", ".gnupg", ".aws", ".config", ".kube", os.path.join("Library", "Keychains"))
+OUTPUT_FOLDER_WORDS = ("output", "export", "render", "cache", "proxies", "_previews", "podcast studio", "storyboard", "project")
+
+TOKEN = None  # set in main()
+
+
+class HttpError(Exception):
+    def __init__(self, code, msg, **extra):
+        super().__init__(msg)
+        self.code = code
+        self.msg = msg
+        self.extra = extra
+
+
+def origin_allowed(origin):
+    """Strict exact-origin check. Returns True only for the allowlisted origins."""
+    if not origin or origin == "null":
+        return False
+    try:
+        u = urlparse(origin)
+        port = u.port
+    except ValueError:
+        return False
+    if u.path or u.params or u.query or u.fragment or u.username or u.password:
+        return False
+    host = (u.hostname or "").lower()
+    if origin.lower() != f"{u.scheme}://{host}" + (f":{port}" if port is not None else ""):
+        return False  # odd spellings (trailing dot, userinfo, ...) are rejected
+    if u.scheme == "https" and host == "kmhkasper-boop.github.io" and port in (None, 443):
+        return True
+    if u.scheme == "http" and host in LOCAL_HOSTS:
+        return True
+    return False
+
+
+def host_header_ok(host_header):
+    """Guard against DNS rebinding: the Host header must name localhost / 127.0.0.1."""
+    if not host_header:
+        return False
+    h = host_header.strip().lower()
+    if h.startswith("["):
+        return False
+    name = h.rsplit(":", 1)[0] if ":" in h else h
+    return name in LOCAL_HOSTS
+
+
+def token_file_path():
+    env = os.environ.get("PODCAST_HELPER_TOKEN_FILE")
+    if env:
+        return os.path.expanduser(env)
+    return os.path.expanduser("~/Library/Application Support/PodcastStudioHelper/token")
+
+
+def load_or_create_token():
+    path = token_file_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+        if len(tok) >= 32:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return tok
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tok = secrets.token_urlsafe(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(tok + "\n")
+    os.chmod(path, 0o600)
+    return tok
+
+
+def allowed_roots():
+    env = os.environ.get("PODCAST_HELPER_ALLOWED_ROOTS")
+    if env:
+        roots = [os.path.realpath(os.path.expanduser(r)) for r in env.split(os.pathsep) if r.strip()]
+    else:
+        roots = [os.path.realpath(os.path.expanduser("~")), "/Volumes"]
+    return roots
+
+
+def _inside(path, root):
+    root = root.rstrip(os.sep) or os.sep
+    return path == root or path.startswith(root + os.sep) if root != os.sep else True
+
+
+def check_local_path(raw, what="path", must_exist=None):
+    """Resolve a client-supplied local path and make sure it stays inside an allowed root."""
+    if raw is None or str(raw).strip() == "":
+        raise HttpError(400, f"Missing {what}")
+    p = os.path.expanduser(str(raw).strip())
+    if "\x00" in p:
+        raise HttpError(400, f"Invalid {what}")
+    if not os.path.isabs(p):
+        raise HttpError(400, f"{what} must be an absolute path")
+    real = os.path.realpath(p)
+    roots = allowed_roots()
+    if not any(_inside(real, r) for r in roots):
+        raise HttpError(403, f"{what} is outside the allowed folders ($HOME and /Volumes)")
+    home = os.path.realpath(os.path.expanduser("~"))
+    for d in SENSITIVE_HOME_DIRS:
+        sens = os.path.join(home, d)
+        if _inside(real, sens) or _inside(real, os.path.realpath(sens)):
+            raise HttpError(403, f"{what} is inside a protected folder")
+    tok_dir = os.path.realpath(os.path.dirname(token_file_path()))
+    if _inside(real, tok_dir) and not os.environ.get("PODCAST_HELPER_ALLOW_TOKEN_DIR"):
+        raise HttpError(403, f"{what} is inside the helper's private folder")
+    if must_exist == "file" and not os.path.isfile(real):
+        raise HttpError(400, f"{what} not found: {raw}")
+    if must_exist == "dir" and not os.path.isdir(real):
+        raise HttpError(400, f"{what} is not a folder: {raw}")
+    return real
+
+
+def check_media_input(raw, what="file", exts=MEDIA_READ_EXT):
+    real = check_local_path(raw, what, must_exist="file")
+    if not real.lower().endswith(tuple(exts)):
+        raise HttpError(403, f"{what} is not a recognized video/audio file")
+    return real
+
+
+def _recognized_output_location(real):
+    cache = os.path.realpath(get_proxy_cache_dir())
+    if _inside(real, cache):
+        return True
+    parts = [x.lower() for x in os.path.dirname(real).split(os.sep) if x]
+    return any(any(w in part for w in OUTPUT_FOLDER_WORDS) for part in parts)
+
+
+def check_output_path(raw, overwrite=False, default_ext=".mp4"):
+    if raw is None or str(raw).strip() == "":
+        raise HttpError(400, "Missing outputPath")
+    p = os.path.expanduser(str(raw).strip())
+    if not p.lower().endswith(OUTPUT_EXT):
+        raise HttpError(403, "outputPath must end in .mp4, .mov or .wav")
+    real = check_local_path(p, "outputPath")
+    if os.path.isdir(real):
+        raise HttpError(400, "outputPath is a folder")
+    parent = os.path.dirname(real)
+    if not os.path.isdir(parent):
+        raise HttpError(400, "The output folder does not exist")
+    if os.path.lexists(real):
+        if not overwrite:
+            raise HttpError(409, "The output file already exists (pass overwrite: true to replace it)", exists=True)
+        if not os.path.isfile(real) or not _recognized_output_location(real):
+            raise HttpError(403, "Refusing to overwrite: existing files are only replaced inside an output, export, render, cache or project folder")
+    return real
+
+
+def probe_fps(path):
+    """Return the source video frame rate as an ffmpeg-friendly string (e.g. '25/1', '24000/1001'), or None."""
+    try:
+        out = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "json", path
+        ], text=True, stderr=subprocess.DEVNULL)
+        streams = json.loads(out).get("streams") or []
+        if not streams:
+            return None
+        for key in ("avg_frame_rate", "r_frame_rate"):
+            val = str(streams[0].get(key) or "")
+            if "/" in val:
+                n, d = val.split("/", 1)
+                try:
+                    if float(n) > 0 and float(d) > 0 and 1.0 <= float(n) / float(d) <= 240.0:
+                        return val
+                except ValueError:
+                    pass
+    except Exception:
+        pass
+    return None
+
+
+def fps_float(fr):
+    try:
+        n, d = fr.split("/")
+        return float(n) / float(d)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- Storyboard Studio preview jobs
+
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+
+def _preview_encoder_args():
+    if has_videotoolbox():
+        return ["-c:v", "h264_videotoolbox", "-b:v", "1500k", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p"]
+
+
+def find_storyboard_videos(folder):
+    root = os.path.realpath(folder)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        keep = []
+        for d in sorted(dirnames):
+            full = os.path.join(dirpath, d)
+            if d.startswith(".") or d == "_previews" or d.endswith(".app") or d == "node_modules":
+                continue
+            if os.path.islink(full):
+                continue  # never follow symlinked folders
+            keep.append(d)
+        dirnames[:] = keep
+        for fn in sorted(filenames):
+            if fn.startswith("."):
+                continue
+            if not fn.lower().endswith(VIDEO_EXT) or fn.lower().endswith(".preview.mp4") or fn.lower().endswith(".tmp.mp4"):
+                continue
+            full = os.path.join(dirpath, fn)
+            if os.path.islink(full):
+                rp = os.path.realpath(full)
+                if not _inside(rp, root):
+                    continue
+            if os.path.isfile(full):
+                found.append(full)
+    return found
+
+
+def run_storyboard_job(job_id, folder, width, force):
+    job = JOBS[job_id]
+    try:
+        clips = find_storyboard_videos(folder)
+        with JOBS_LOCK:
+            job["total"] = len(clips)
+        for src in clips:
+            rel = os.path.relpath(src, folder)
+            with JOBS_LOCK:
+                job["currentFile"] = rel
+            d = os.path.dirname(src)
+            stem = os.path.splitext(os.path.basename(src))[0]
+            pdir = os.path.join(d, "_previews")
+            out = os.path.join(pdir, stem + ".preview.mp4")
+            try:
+                if os.path.islink(pdir) and not _inside(os.path.realpath(pdir), os.path.realpath(folder)):
+                    raise RuntimeError("_previews is a symlink outside the project folder")
+                if not force and os.path.isfile(out) and os.path.getmtime(out) >= os.path.getmtime(src):
+                    with JOBS_LOCK:
+                        job["skipped"] += 1
+                        job["done"] += 1
+                    continue
+                os.makedirs(pdir, exist_ok=True)
+                tmp = os.path.join(pdir, stem + ".preview.tmp.mp4")
+                cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src,
+                       "-vf", f"scale='min({int(width)},iw)':-2", "-an",
+                       *_preview_encoder_args(), "-movflags", "+faststart", "-f", "mp4", tmp]
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                if r.returncode != 0 or not os.path.isfile(tmp):
+                    raise RuntimeError((r.stderr or "ffmpeg failed").strip()[-300:])
+                os.replace(tmp, out)
+                with JOBS_LOCK:
+                    job["created"] += 1
+            except Exception as e:
+                try:
+                    if os.path.exists(os.path.join(pdir, stem + ".preview.tmp.mp4")):
+                        os.remove(os.path.join(pdir, stem + ".preview.tmp.mp4"))
+                except OSError:
+                    pass
+                with JOBS_LOCK:
+                    job["errors"].append({"file": rel, "error": str(e)})
+            finally:
+                with JOBS_LOCK:
+                    if job["done"] < job["total"] and (job["created"] + job["skipped"] + len(job["errors"])) > job["done"]:
+                        job["done"] += 1
+        with JOBS_LOCK:
+            job["status"] = "done"
+            job["currentFile"] = None
+    except Exception as e:
+        with JOBS_LOCK:
+            job["status"] = "error"
+            job["error"] = str(e)
+            job["currentFile"] = None
+
+
 class HelperHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    server_version = "PodcastStudioHelper/" + VERSION
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[helper] %s\n" % (fmt % args))
 
-    def _cors_origin(self):
-        origin = self.headers.get("Origin", "")
-        if any(origin.startswith(p) for p in ALLOWED_ORIGINS) or origin == "null":
-            return origin
-        return "*"
+    # ---- CORS / responses
+    def _origin(self):
+        return self.headers.get("Origin")
 
     def _send_cors(self):
-        self.send_header("Access-Control-Allow-Origin", self._cors_origin())
+        origin = self._origin()
+        if origin is not None and origin_allowed(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Helper-Token")
         self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("X-Content-Type-Options", "nosniff")
 
     def _send_json(self, code, obj):
         body = json.dumps(obj).encode("utf-8")
         self.send_response(code)
         self._send_cors()
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _send_file(self, path, mime, filename):
         size = os.path.getsize(path)
@@ -193,18 +493,77 @@ class HelperHandler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
 
+    def _drain(self):
+        """Discard an unread request body so the connection can be reused."""
+        try:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            n = 0
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            self.close_connection = True
+            return
+        while n > 0:
+            chunk = self.rfile.read(min(n, 65536))
+            if not chunk:
+                break
+            n -= len(chunk)
+
+    def _reject(self, code, msg):
+        if self.command == "POST" and not getattr(self, "_body_read", False):
+            self._drain()
+        self._send_json(code, {"ok": False, "error": msg})
+
+    def _check_host_and_origin(self, strict):
+        if not host_header_ok(self.headers.get("Host")):
+            self._reject(403, "Forbidden host")
+            return False
+        origin = self._origin()
+        if origin is not None and not origin_allowed(origin):
+            if strict:
+                self._reject(403, "Origin not allowed")
+                return False
+        return True
+
+    def _check_token(self):
+        got = self.headers.get("X-Helper-Token", "") or ""
+        if not TOKEN or not hmac.compare_digest(got.encode("utf-8"), TOKEN.encode("utf-8")):
+            self._reject(401, "Missing or wrong helper token (X-Helper-Token)")
+            return False
+        return True
+
+    def _check_json_ct(self):
+        ct = (self.headers.get("Content-Type", "") or "").split(";")[0].strip().lower()
+        if ct != "application/json":
+            self._reject(415, "Content-Type must be application/json")
+            return False
+        return True
+
+    # ---- routing
     def do_OPTIONS(self):
+        if not host_header_ok(self.headers.get("Host")):
+            return self._send_json(403, {"ok": False, "error": "Forbidden host"})
+        origin = self._origin()
+        if origin is None or not origin_allowed(origin):
+            return self._send_json(403, {"ok": False, "error": "Origin not allowed"})
         self.send_response(204)
         self._send_cors()
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    PROTECTED_GET = ("/api/proxy-file",)
+
     def do_GET(self):
         path = urlparse(self.path).path
+        is_job = path.startswith("/api/job/")
+        protected = path in self.PROTECTED_GET or is_job
+        if not self._check_host_and_origin(strict=protected):
+            return
         if path == "/api/health":
             self._send_json(200, {
                 "ok": True,
                 "version": VERSION,
+                "encoder": "h264_videotoolbox" if has_videotoolbox() else "libx264",
+                "authRequired": True,
                 "arch": platform.machine(),
                 "platform": platform.system(),
                 "ffmpeg": has_tool("ffmpeg"),
@@ -213,34 +572,71 @@ class HelperHandler(BaseHTTPRequestHandler):
                 "defaultLanguage": "nl",
                 "videoToolbox": has_videotoolbox(),
                 "localFolderMode": True,
+                "storyboardPreviews": True,
             })
+            return
+        if protected and not self._check_token():
             return
         if path == "/api/proxy-file":
             qs = parse_qs(urlparse(self.path).query)
             name = os.path.basename((qs.get("name") or [""])[0])
-            if not name or ".." in name:
+            if not name or ".." in name or not name.lower().endswith(".mp4"):
                 return self._send_json(400, {"ok": False, "error": "Invalid proxy name"})
             p = os.path.join(get_proxy_cache_dir(), name)
             if not os.path.isfile(p):
                 return self._send_json(404, {"ok": False, "error": "Proxy not found"})
             return self._send_file(p, "video/mp4", name)
+        if is_job:
+            job_id = path[len("/api/job/"):]
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+                snap = dict(job) if job else None
+                if snap is not None:
+                    snap["errors"] = list(job["errors"])
+            if snap is None:
+                return self._send_json(404, {"ok": False, "error": "Unknown job"})
+            snap["ok"] = True
+            return self._send_json(200, snap)
         self._send_json(404, {"ok": False, "error": "Not found"})
+
+    JSON_POSTS = ("/api/proxy-local", "/api/render-local", "/api/storyboard-previews")
+    UPLOAD_POSTS = ("/api/proxy", "/api/transcribe", "/api/render")
 
     def do_POST(self):
         path = urlparse(self.path).path
+        self._body_read = False
+        if path not in self.JSON_POSTS and path not in self.UPLOAD_POSTS:
+            # still enforce origin on unknown paths
+            if not self._check_host_and_origin(strict=True):
+                return
+            self._drain()
+            return self._send_json(404, {"ok": False, "error": "Not found"})
+        if not self._check_host_and_origin(strict=True):
+            return
         try:
-            if path == "/api/proxy":
+            if path in self.JSON_POSTS:
+                if not self._check_json_ct():
+                    return
+                if not self._check_token():
+                    return
+                if path == "/api/proxy-local":
+                    self._handle_proxy_local()
+                elif path == "/api/render-local":
+                    self._handle_render_local()
+                else:
+                    self._handle_storyboard_previews()
+            elif path == "/api/proxy":
                 self._handle_proxy()
             elif path == "/api/transcribe":
                 self._handle_transcribe()
             elif path == "/api/render":
                 self._handle_render()
-            elif path == "/api/proxy-local":
-                self._handle_proxy_local()
-            elif path == "/api/render-local":
-                self._handle_render_local()
-            else:
-                self._send_json(404, {"ok": False, "error": "Not found"})
+        except HttpError as e:
+            if not getattr(self, "_body_read", False):
+                self._drain()
+            self._send_json(e.code, {"ok": False, "error": e.msg, **e.extra})
+        except subprocess.CalledProcessError as e:
+            self._send_json(500, {"ok": False, "error": f"ffmpeg failed (exit {e.returncode})"})
         except Exception as e:
             traceback.print_exc()
             self._send_json(500, {"ok": False, "error": str(e)})
@@ -393,30 +789,44 @@ class HelperHandler(BaseHTTPRequestHandler):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     def _read_json_body(self):
+        self._body_read = True
         n = int(self.headers.get("Content-Length", "0") or "0")
+        if n > 8 * 1024 * 1024:
+            raise HttpError(413, "Request too large")
         raw = self.rfile.read(n) if n > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise HttpError(400, "Invalid JSON body")
+        if not isinstance(body, dict):
+            raise HttpError(400, "JSON body must be an object")
+        return body
 
     def _handle_proxy_local(self):
         if not has_tool("ffmpeg"):
             return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
         body = self._read_json_body()
-        folder = os.path.expanduser(str(body.get("folderPath") or "")).strip()
-        files = body.get("files") or []
-        single = os.path.expanduser(str(body.get("filePath") or "")).strip()
         targets = []
-        if single and os.path.isfile(single):
-            targets.append(single)
-        elif folder and os.path.isdir(folder):
+        single = str(body.get("filePath") or "").strip()
+        folder_raw = str(body.get("folderPath") or "").strip()
+        files = body.get("files") or []
+        if single:
+            targets.append(check_media_input(single, "filePath", VIDEO_EXT))
+        elif folder_raw:
+            folder = check_local_path(folder_raw, "folderPath", must_exist="dir")
             if files:
                 for fn in files:
-                    p = os.path.join(folder, os.path.basename(fn))
+                    fn = str(fn)
+                    if fn != os.path.basename(fn) or fn in (".", ".."):
+                        raise HttpError(403, "files must be plain file names inside folderPath")
+                    p = os.path.join(folder, fn)
                     if os.path.isfile(p):
-                        targets.append(p)
+                        targets.append(check_media_input(p, "file", VIDEO_EXT))
             else:
                 for fn in sorted(os.listdir(folder)):
-                    if fn.lower().endswith((".mp4", ".mov", ".m4v", ".webm")):
-                        targets.append(os.path.join(folder, fn))
+                    p = os.path.join(folder, fn)
+                    if not fn.startswith(".") and fn.lower().endswith(VIDEO_EXT) and os.path.isfile(p):
+                        targets.append(check_media_input(p, "file", VIDEO_EXT))
         if not targets:
             return self._send_json(400, {"ok": False, "error": "No valid local video files found"})
 
@@ -426,11 +836,16 @@ class HelperHandler(BaseHTTPRequestHandler):
             base = os.path.splitext(os.path.basename(src))[0]
             proxy_name = f"{base}_720p_proxy.mp4"
             out_path = os.path.join(cache_dir, proxy_name)
+            fps = probe_fps(src)
+            has_audio = _has_audio(src)
             cmd = [
-                "ffmpeg", "-y", "-v", "error", "-i", src,
-                "-vf", "scale=-2:720", "-r", "30",
+                "ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src,
+                "-map", "0:v:0", *(["-map", "0:a:0"] if has_audio else []),
+                "-vf", "scale=-2:720",
+                *(["-r", fps] if fps else []),  # keep the source frame rate (24 / 23.976 / 25 / 29.97 / ...)
                 *video_enc_args(crf=23, bitrate="4M"),
-                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                *(["-c:a", "aac", "-b:a", "128k"] if has_audio else ["-an"]),
+                "-movflags", "+faststart",
                 out_path,
             ]
             subprocess.check_call(cmd)
@@ -438,6 +853,7 @@ class HelperHandler(BaseHTTPRequestHandler):
                 "source": os.path.basename(src),
                 "proxyName": proxy_name,
                 "proxyUrl": f"/api/proxy-file?name={quote(proxy_name)}",
+                "fps": fps,
                 "bytes": os.path.getsize(out_path),
             })
         self._send_json(200, {"ok": True, "cacheDir": cache_dir, "proxies": out_items})
@@ -446,20 +862,51 @@ class HelperHandler(BaseHTTPRequestHandler):
         if not has_tool("ffmpeg"):
             return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
         body = self._read_json_body()
-        folder = os.path.expanduser(str(body.get("folderPath") or "")).strip()
         plan = body.get("editPlan") or {}
-        audio_file = os.path.join(folder, os.path.basename(plan.get("audioFile", ""))) if folder and plan.get("audioFile") else os.path.expanduser(str(body.get("audioPath") or ""))
-        video_file = os.path.join(folder, os.path.basename(plan.get("videoFile", ""))) if folder and plan.get("videoFile") else os.path.expanduser(str(body.get("videoPath") or ""))
-        out_path = os.path.expanduser(str(body.get("outputPath") or "")).strip() or os.path.join(folder or tempfile.gettempdir(), "Podcast-Studio-Export.mp4")
+        if not isinstance(plan, dict):
+            raise HttpError(400, "editPlan must be an object")
+        folder = None
+        if str(body.get("folderPath") or "").strip():
+            folder = check_local_path(body.get("folderPath"), "folderPath", must_exist="dir")
 
-        if not audio_file or not os.path.isfile(audio_file):
+        def pick(plan_key, body_key, what, exts):
+            if folder and plan.get(plan_key):
+                name = str(plan.get(plan_key))
+                if name != os.path.basename(name):
+                    raise HttpError(403, f"{plan_key} must be a plain file name inside folderPath")
+                return check_media_input(os.path.join(folder, name), what, exts)
+            if str(body.get(body_key) or "").strip():
+                return check_media_input(body.get(body_key), what, exts)
+            return None
+
+        audio_file = pick("audioFile", "audioPath", "master audio", MEDIA_READ_EXT)
+        video_file = pick("videoFile", "videoPath", "video", VIDEO_EXT)
+        if not audio_file:
             return self._send_json(400, {"ok": False, "error": "Master audio file not found on disk"})
+        if not _has_audio(audio_file):
+            return self._send_json(400, {"ok": False, "error": "The master audio file has no audio stream"})
+
+        out_raw = str(body.get("outputPath") or "").strip()
+        if not out_raw:
+            out_raw = os.path.join(folder or tempfile.gettempdir(), "Podcast-Studio-Export.mp4")
+        overwrite = body.get("overwrite") is True
+        out_path = check_output_path(out_raw, overwrite=overwrite)
+        if out_path in (audio_file, video_file):
+            raise HttpError(403, "outputPath must not be one of the source files")
+        wav_out = out_path.lower().endswith(".wav")
 
         res_h = int(plan.get("resolution", 1080))
         W, H = (3840, 2160) if res_h >= 2160 else ((1920, 1080) if res_h >= 1080 else (1280, 720))
-        fps = int(plan.get("fps", 25))
         ceiling_db = float(plan.get("ceilingDb", -1.0))
         highpass80 = plan.get("highPass80", True) is not False
+
+        # Frame rate: keep the source video's real rate unless the plan asks for one explicitly.
+        if plan.get("fps"):
+            fps = str(plan.get("fps"))
+        elif video_file:
+            fps = probe_fps(video_file) or "25"
+        else:
+            fps = "25"
 
         # Clean Transparent Limiter — NEVER mixes camera scratch audio!
         afilters = []
@@ -469,38 +916,93 @@ class HelperHandler(BaseHTTPRequestHandler):
         afilters.append(f"alimiter=limit={lim_lin:.5f}:attack=5:release=150:level=false")
         af_chain = ",".join(afilters)
 
-        inputs = []
-        if video_file and os.path.isfile(video_file):
-            inputs += ["-i", video_file, "-i", audio_file]
-            v_map = "[0:v]"
-            vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={fps},format=yuv420p"
-            a_map = "1:a"
+        if video_file:
+            inputs = ["-i", video_file, "-i", audio_file]
+            vchain = f"[0:v:0]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={fps},format=yuv420p[vout]"
         else:
             dur = max(0.5, float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", audio_file], text=True).strip() or "1.0"))
-            inputs += ["-f", "lavfi", "-i", f"color=c=#181826:s={W}x{H}:r={fps}:d={dur:.3f}", "-i", audio_file]
-            v_map = "0:v"
-            vf = "format=yuv420p"
-            a_map = "1:a"
+            inputs = ["-f", "lavfi", "-i", f"color=c=#181826:s={W}x{H}:r={fps}:d={dur:.3f}", "-i", audio_file]
+            vchain = "[0:v:0]format=yuv420p[vout]"
 
-        cmd = [
-            "ffmpeg", "-y", "-v", "error", *inputs,
-            "-map", v_map, "-map", a_map,
-            "-vf", vf, "-af", af_chain,
-            *video_enc_args(crf=19, bitrate="18M" if res_h >= 2160 else "10M"),
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-            "-shortest", "-movflags", "+faststart",
-            out_path,
-        ]
-        subprocess.check_call(cmd)
-        self._send_json(200, {"ok": True, "outputPath": out_path, "bytes": os.path.getsize(out_path)})
+        ext = os.path.splitext(out_path)[1]
+        tmp_out = os.path.join(os.path.dirname(out_path), f".{os.path.basename(out_path)}.{uuid.uuid4().hex[:8]}.part{ext}")
+        if wav_out:
+            cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", audio_file, "-map", "0:a:0", "-af", af_chain,
+                   "-c:a", "pcm_s24le", "-ar", "48000", tmp_out]
+        else:
+            cmd = [
+                "ffmpeg", "-nostdin", "-y", "-v", "error", *inputs,
+                "-filter_complex", vchain,
+                "-map", "[vout]", "-map", "1:a:0",  # picture from the video, sound ONLY from the master audio
+                "-af", af_chain,
+                *video_enc_args(crf=19, bitrate="18M" if res_h >= 2160 else "10M"),
+                "-c:a", "aac" if ext.lower() != ".mov" else "aac", "-b:a", "192k", "-ar", "48000",
+                "-shortest", "-movflags", "+faststart",
+                tmp_out,
+            ]
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if r.returncode != 0:
+                raise HttpError(500, f"ffmpeg failed (exit {r.returncode}): {(r.stderr or '').strip()[-400:]}")
+            os.replace(tmp_out, out_path)
+        finally:
+            if os.path.exists(tmp_out):
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
+        self._send_json(200, {"ok": True, "outputPath": out_path, "fps": fps, "bytes": os.path.getsize(out_path)})
+
+    def _handle_storyboard_previews(self):
+        if not has_tool("ffmpeg"):
+            return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
+        body = self._read_json_body()
+        folder = check_local_path(body.get("folderPath"), "folderPath", must_exist="dir")
+        try:
+            width = int(body.get("width", 640) or 640)
+        except (TypeError, ValueError):
+            width = 640
+        width = max(160, min(1920, width))
+        force = body.get("force") is True
+        clips = find_storyboard_videos(folder)
+        job_id = uuid.uuid4().hex
+        with JOBS_LOCK:
+            # forget old finished jobs
+            old = [k for k, j in JOBS.items() if j["status"] != "running" and time.time() - j.get("finishedAt", time.time()) > 3600]
+            for k in old:
+                JOBS.pop(k, None)
+            JOBS[job_id] = {"jobId": job_id, "status": "running", "done": 0, "total": len(clips), "skipped": 0,
+                            "created": 0, "errors": [], "currentFile": None, "folderPath": folder, "startedAt": time.time()}
+        t = threading.Thread(target=_job_wrapper, args=(job_id, folder, width, force), daemon=True)
+        t.start()
+        self._send_json(202, {"ok": True, "jobId": job_id, "total": len(clips)})
+
+
+def _job_wrapper(job_id, folder, width, force):
+    run_storyboard_job(job_id, folder, width, force)
+    with JOBS_LOCK:
+        JOBS[job_id]["finishedAt"] = time.time()
+
+
+def _has_audio(path):
+    try:
+        out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+                                       "-of", "csv=p=0", path], text=True, stderr=subprocess.DEVNULL)
+        return bool(out.strip())
+    except Exception:
+        return False
+
 
 def main():
+    global TOKEN
     ap = argparse.ArgumentParser(description="Podcast Studio Local Helper")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8789)
     args = ap.parse_args()
+    TOKEN = load_or_create_token()
     srv = ThreadingHTTPServer((args.host, args.port), HelperHandler)
     sys.stderr.write(f"[helper] Podcast Studio Helper v{VERSION} listening on http://{args.host}:{args.port} (ffmpeg={has_tool('ffmpeg')}, stt={detect_stt_backends()})\n")
+    sys.stderr.write(f"[helper] Helper token for Storyboard Studio / Podcast Studio is stored in: {token_file_path()}\n")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
