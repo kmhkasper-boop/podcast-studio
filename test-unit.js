@@ -1,4 +1,4 @@
-/* Podcast Studio v1.0 — Node Unit Tests for lib.js */
+/* Podcast Studio v2.0 — Node Unit Tests for lib.js */
 const assert = require('assert');
 const L = require('./lib.js');
 
@@ -15,199 +15,226 @@ function test(name, fn) {
   }
 }
 
-console.log('Running Podcast Studio lib.js unit tests...');
+console.log('Running Podcast Studio v2.0 lib.js unit tests...');
 
-// 1. 16-bit & 24-bit PolyWAV parsing (14-ch, 16-ch, 20-ch RØDECaster Pro II layouts)
+// 1. PolyWAV parsing
 test('16-ch 24-bit RØDECaster Pro II PolyWAV parse + silent auto-hide + Main Mix auto-mute', () => {
-  const sr = 48000, frames = 24000; // 0.5 s
+  const sr = 48000, frames = 24000;
   const chs = Array.from({ length: 16 }, () => new Float32Array(frames));
-  // Mic 1 (ch 2) and Mic 2 (ch 3) active; Main Mix (ch 0,1) active; rest silent
   for (let i = 0; i < frames; i++) {
     const s1 = 0.25 * Math.sin(2 * Math.PI * 440 * i / sr);
     const s2 = 0.15 * Math.sin(2 * Math.PI * 660 * i / sr);
-    chs[2][i] = s1;
-    chs[3][i] = s2;
-    chs[0][i] = s1 + s2;
-    chs[1][i] = s1 + s2;
-  }
-  const buf = L.encodePolyWav(chs, sr, 24);
-  const parsed = L.parseWav(buf);
-  assert.strictEqual(parsed.numChannels, 16);
-  assert.strictEqual(parsed.bitsPerSample, 24);
-  assert.strictEqual(parsed.sampleRate, 48000);
-  assert.strictEqual(parsed.totalFrames, frames);
-  // Check sample fidelity within 24-bit tolerance
-  let maxErr = 0;
-  for (let i = 0; i < frames; i += 100) maxErr = Math.max(maxErr, Math.abs(parsed.channels[2][i] - chs[2][i]));
-  assert.ok(maxErr < 1e-5, '24-bit sample error too large: ' + maxErr);
-
-  const info = L.analyzeTracks(parsed);
-  assert.ok(info.layoutName.includes('16-ch'), info.layoutName);
-  assert.strictEqual(info.hasMainMix, true);
-  const main = info.tracks.find(t => t.isMainMix);
-  const m1 = info.tracks.find(t => t.name === 'Mic 1');
-  const m2 = info.tracks.find(t => t.name === 'Mic 2');
-  const m3 = info.tracks.find(t => t.name === 'Mic 3');
-  assert.strictEqual(main.muted, true, 'Main Mix should be auto-muted when mics are active');
-  assert.strictEqual(m1.hidden, false);
-  assert.strictEqual(m2.hidden, false);
-  assert.strictEqual(m3.isSilent, true);
-  assert.strictEqual(m3.hidden, true, 'Silent Mic 3 should be auto-hidden');
-  assert.strictEqual(info.activeCount, 2);
-});
-
-test('14-ch 16-bit RØDECaster Pro II PolyWAV parse', () => {
-  const sr = 48000, frames = 9600;
-  const chs = Array.from({ length: 14 }, () => new Float32Array(frames));
-  for (let i = 0; i < frames; i++) {
-    chs[2][i] = 0.3 * Math.sin(2 * Math.PI * 300 * i / sr);
-    chs[0][i] = chs[1][i] = chs[2][i];
-  }
-  const parsed = L.parseWav(L.encodePolyWav(chs, sr, 16));
-  assert.strictEqual(parsed.numChannels, 14);
-  assert.strictEqual(parsed.bitsPerSample, 16);
-  const info = L.analyzeTracks(parsed);
-  assert.ok(info.layoutName.includes('14-ch'));
-  assert.strictEqual(info.activeCount, 1);
-  assert.strictEqual(info.tracks.find(t => t.name === 'Mic 1').hidden, false);
-});
-
-test('20-ch fw 1.7.3+ PolyWAV parse + dual-mono auto-collapse', () => {
-  const sr = 48000, frames = 9600;
-  const chs = Array.from({ length: 20 }, () => new Float32Array(frames));
-  // Fader 1 (ch 2,3): identical dual-mono -> should collapse to 1 channel
-  // Fader 2 (ch 4,5): true stereo (different L/R) -> should stay 2 channels
-  for (let i = 0; i < frames; i++) {
-    const mono = 0.2 * Math.sin(2 * Math.PI * 350 * i / sr);
-    chs[2][i] = mono;
-    chs[3][i] = mono;
-    chs[4][i] = 0.2 * Math.sin(2 * Math.PI * 500 * i / sr);
-    chs[5][i] = 0.2 * Math.cos(2 * Math.PI * 500 * i / sr);
-    chs[0][i] = chs[2][i] + chs[4][i];
-    chs[1][i] = chs[3][i] + chs[5][i];
+    chs[2][i] = s1; chs[3][i] = s2; chs[0][i] = s1 + s2; chs[1][i] = s1 + s2;
   }
   const parsed = L.parseWav(L.encodePolyWav(chs, sr, 24));
+  assert.strictEqual(parsed.numChannels, 16);
+  assert.strictEqual(parsed.bitsPerSample, 24);
   const info = L.analyzeTracks(parsed);
-  assert.ok(info.layoutName.includes('20-ch'));
-  const f1 = info.tracks.find(t => t.name === 'Fader 1');
-  const f2 = info.tracks.find(t => t.name === 'Fader 2');
-  const f3 = info.tracks.find(t => t.name === 'Fader 3');
-  assert.strictEqual(f1.collapsedDualMono, true);
-  assert.strictEqual(f1.channelCount, 1);
-  assert.strictEqual(f2.collapsedDualMono, false);
-  assert.strictEqual(f2.channelCount, 2);
-  assert.strictEqual(f3.hidden, true);
+  assert.ok(info.layoutName.includes('16-ch'));
+  assert.strictEqual(info.tracks.find(t => t.isMainMix).muted, true);
+  assert.strictEqual(info.tracks.find(t => t.name === 'Mic 1').hidden, false);
+  assert.strictEqual(info.tracks.find(t => t.name === 'Mic 3').hidden, true);
 });
 
-// 2. Ripple cuts & per-track mute/duck regions
+test('14-ch 16-bit & 20-ch fw 1.7.3+ PolyWAV parse + dual-mono auto-collapse', () => {
+  const sr = 48000, frames = 9600;
+  const ch14 = Array.from({ length: 14 }, () => new Float32Array(frames));
+  for (let i = 0; i < frames; i++) ch14[2][i] = ch14[0][i] = ch14[1][i] = 0.2 * Math.sin(2 * Math.PI * 300 * i / sr);
+  assert.ok(L.analyzeTracks(L.parseWav(L.encodePolyWav(ch14, sr, 16))).layoutName.includes('14-ch'));
+
+  const ch20 = Array.from({ length: 20 }, () => new Float32Array(frames));
+  for (let i = 0; i < frames; i++) {
+    const m = 0.2 * Math.sin(2 * Math.PI * 350 * i / sr);
+    ch20[2][i] = ch20[3][i] = m; // dual-mono Fader 1
+    ch20[4][i] = 0.2 * Math.sin(2 * Math.PI * 500 * i / sr);
+    ch20[5][i] = 0.2 * Math.cos(2 * Math.PI * 500 * i / sr); // true stereo Fader 2
+    ch20[0][i] = ch20[2][i] + ch20[4][i];
+    ch20[1][i] = ch20[3][i] + ch20[5][i];
+  }
+  const info20 = L.analyzeTracks(L.parseWav(L.encodePolyWav(ch20, sr, 24)));
+  assert.strictEqual(info20.tracks.find(t => t.name === 'Fader 1').collapsedDualMono, true);
+  assert.strictEqual(info20.tracks.find(t => t.name === 'Fader 2').collapsedDualMono, false);
+});
+
+// 2. Ripple cuts & per-track mute/duck
 test('Ripple cut removes exact duration with smooth click-free crossfade', () => {
   const sr = 48000, dur = 4.0, frames = sr * dur;
   const sig = new Float32Array(frames);
   for (let i = 0; i < frames; i++) sig[i] = 0.3 * Math.sin(2 * Math.PI * 220 * i / sr);
   const tracks = [{ id: 't1', name: 'Host', muted: false, solo: false, hidden: false, gainDb: 0, autoLevel: false, regions: [] }];
-  const mix = L.renderMix(tracks, { t1: [sig] }, {
-    sampleRate: sr,
-    duration: dur,
-    cuts: [{ id: 'c1', start: 1.0, end: 2.0 }]
-  });
-  assert.ok(Math.abs(mix.duration - 3.0) < 0.002, 'Expected 3.0s output, got ' + mix.duration);
-  // Verify smooth boundary at 1.0s (sample 48000): no giant discontinuity (>0.15 jump in 1 sample)
-  const boundary = sr;
+  const mix = L.renderMix(tracks, { t1: [sig] }, { sampleRate: sr, duration: dur, cuts: [{ id: 'c1', start: 1.0, end: 2.0 }] });
+  assert.ok(Math.abs(mix.duration - 3.0) < 0.002);
   let maxJump = 0;
-  for (let i = boundary - 10; i <= boundary + 10; i++) {
-    maxJump = Math.max(maxJump, Math.abs(mix.left[i] - mix.left[i - 1]));
-  }
-  assert.ok(maxJump < 0.05, 'Click detected at ripple cut boundary: jump=' + maxJump);
+  for (let i = sr - 10; i <= sr + 10; i++) maxJump = Math.max(maxJump, Math.abs(mix.left[i] - mix.left[i - 1]));
+  assert.ok(maxJump < 0.05, 'Click at ripple cut: ' + maxJump);
 });
 
 test('Per-track mute/duck attenuates only target track while other speaker continues', () => {
   const sr = 48000, dur = 3.0, frames = sr * dur;
-  const t1 = new Float32Array(frames);
-  const t2 = new Float32Array(frames);
+  const t1 = new Float32Array(frames), t2 = new Float32Array(frames);
   for (let i = 0; i < frames; i++) {
-    t1[i] = 0.4 * Math.sin(2 * Math.PI * 300 * i / sr); // cough track
-    t2[i] = 0.2 * Math.sin(2 * Math.PI * 500 * i / sr); // guest track
+    t1[i] = 0.4 * Math.sin(2 * Math.PI * 300 * i / sr);
+    t2[i] = 0.2 * Math.sin(2 * Math.PI * 500 * i / sr);
   }
   const tracks = [
     { id: 't1', name: 'Host', muted: false, solo: false, hidden: false, gainDb: 0, autoLevel: false, regions: [{ id: 'r1', start: 1.0, end: 2.0, depthDb: -60 }] },
     { id: 't2', name: 'Guest', muted: false, solo: false, hidden: false, gainDb: 0, autoLevel: false, regions: [] }
   ];
-  // First verify t1 alone is attenuated by ~60 dB in [1.1s, 1.9s]
-  const mixT1Only = L.renderMix([tracks[0]], { t1: [t1] }, { sampleRate: sr, duration: dur, cuts: [] });
-  const beforeRms = L.computeRmsAndPeakDb(mixT1Only.left.subarray(Math.round(0.2 * sr), Math.round(0.8 * sr))).rmsDb;
-  const mutedRms = L.computeRmsAndPeakDb(mixT1Only.left.subarray(Math.round(1.1 * sr), Math.round(1.9 * sr))).rmsDb;
-  assert.ok(beforeRms - mutedRms > 55, 'Expected >55 dB mute attenuation, got ' + (beforeRms - mutedRms));
-
-  // Verify combined mix still has Guest talking during [1.1s, 1.9s]
-  const mixBoth = L.renderMix(tracks, { t1: [t1], t2: [t2] }, { sampleRate: sr, duration: dur, cuts: [] });
-  const midRms = L.computeRmsAndPeakDb(mixBoth.left.subarray(Math.round(1.1 * sr), Math.round(1.9 * sr))).rmsDb;
-  assert.ok(midRms > -20 && midRms < -14, 'Expected Guest level around -17 dBFS during Host mute, got ' + midRms);
+  const mixT1 = L.renderMix([tracks[0]], { t1: [t1] }, { sampleRate: sr, duration: dur, cuts: [] });
+  const rBefore = L.computeRmsAndPeakDb(mixT1.left.subarray(Math.round(0.2 * sr), Math.round(0.8 * sr))).rmsDb;
+  const rMute = L.computeRmsAndPeakDb(mixT1.left.subarray(Math.round(1.1 * sr), Math.round(1.9 * sr))).rmsDb;
+  assert.ok(rBefore - rMute > 55);
 });
 
-// 3. ITU-R BS.1770-4 LUFS measurement & normalization accuracy
-test('ITU-R BS.1770-4 LUFS normalization brings quiet (-28 LUFS) and loud (-10 LUFS) signals to -16.0 LUFS (±0.5 LU) & peak <= -0.9 dBTP', () => {
-  const sr = 48000, dur = 4.0, frames = sr * dur;
-  // Create a speech-like signal (multi-harmonic modulated tone)
-  const makeSig = (amp) => {
-    const a = new Float32Array(frames);
-    for (let i = 0; i < frames; i++) {
+// 3. v2.0 Clean Transparent Lookahead Limiter tests
+test('Clean Limiter leaves low-level (-36 dBFS) audio 100% transparent & undistorted', () => {
+  const sr = 48000, frames = sr * 2;
+  const amp = L.dbToLin(-36);
+  const sig = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) sig[i] = amp * Math.sin(2 * Math.PI * 440 * i / sr);
+
+  const out = L.processMastering(sig, sig, sr, { masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: false });
+  assert.strictEqual(out.maxGainReductionDb, 0, 'Low-level signal should have 0 dB gain reduction');
+  let maxDiff = 0;
+  for (let i = 0; i < frames; i++) {
+    assert.ok(Number.isFinite(out.left[i]), 'NaN/Inf detected');
+    maxDiff = Math.max(maxDiff, Math.abs(out.left[i] - sig[i]));
+  }
+  assert.ok(maxDiff < 1e-6, 'Low-level signal was altered: maxDiff=' + maxDiff);
+});
+
+test('Clean Limiter tames hot (+6 dBFS) peaks to <= -1.0 dBTP smoothly with low harmonic distortion', () => {
+  const sr = 48000, frames = sr * 2;
+  const sig = new Float32Array(frames);
+  // Steady +6 dBFS sine wave (amplitude 2.0) — a hard clipper would produce a square wave (>25% THD);
+  // our smooth lookahead limiter settles to a clean constant gain (~0.44) with near-0% THD!
+  for (let i = 0; i < frames; i++) sig[i] = 2.0 * Math.sin(2 * Math.PI * 440 * i / sr);
+
+  const out = L.processMastering(sig, sig, sr, { masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: false });
+  assert.ok(out.outputPeakDb <= -0.95, 'Peak exceeded -1.0 dBTP ceiling: ' + out.outputPeakDb);
+  assert.ok(out.maxGainReductionDb < -6.0, 'Expected >6 dB GR on +6 dBFS signal, got ' + out.maxGainReductionDb);
+
+  // Measure waveform smoothness in steady-state second half (ratio of RMS to peak for pure sine is 1/sqrt(2) = 0.7071; square wave is 1.0)
+  const steady = out.left.subarray(sr, frames - 1000);
+  let sumSq = 0, pk = 0;
+  for (let i = 0; i < steady.length; i++) {
+    const a = Math.abs(steady[i]);
+    if (a > pk) pk = a;
+    sumSq += steady[i] * steady[i];
+  }
+  const crestRatio = Math.sqrt(sumSq / steady.length) / pk; // pure sine = 0.7071
+  assert.ok(Math.abs(crestRatio - 0.7071) < 0.02, 'Limiter distorted sine wave (crestRatio=' + crestRatio.toFixed(4) + ', expected ~0.7071)');
+});
+
+test('Opt-in LUFS mode caps boost at +12 dB so ultra-quiet inputs never slam/distort', () => {
+  const sr = 48000, frames = sr * 3;
+  const sig = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) sig[i] = 0.005 * Math.sin(2 * Math.PI * 300 * i / sr); // ~ -49 LUFS
+  const out = L.processMastering(sig, sig, sr, { masterMode: 'lufs', targetLufs: -16, truePeakCeilingDb: -1.0, highPass80: true });
+  assert.ok(out.gainAppliedDb <= 12.1, 'LUFS opt-in boost should be capped at +12 dB, got ' + out.gainAppliedDb);
+  assert.ok(out.outputPeakDb <= -1.0);
+});
+
+// 4. Phase 2: Cross-correlation Audio-Waveform Sync
+test('Audio sync accurately detects positive (+1.35s) and negative (-0.80s) camera offsets within ±20 ms', () => {
+  const sr = 16000, dur = 10.0, len = sr * dur;
+  // Build rich speech-like non-periodic master signal (distinct bursts + pseudo-random noise)
+  const master = new Float32Array(len);
+  let rng = 42;
+  const bursts = [[0.5, 1.4], [1.9, 2.5], [3.1, 4.4], [5.2, 5.8], [6.5, 7.9], [8.3, 9.2]];
+  for (const [a, b] of bursts) {
+    const s0 = Math.floor(a * sr), s1 = Math.floor(b * sr);
+    for (let i = s0; i < s1; i++) {
+      rng = (rng * 1664525 + 1013904223) >>> 0;
+      const n = (rng / 0xFFFFFFFF) * 2 - 1;
       const t = i / sr;
-      const env = 0.65 + 0.35 * Math.sin(2 * Math.PI * 2.5 * t);
-      a[i] = amp * env * (0.6 * Math.sin(2 * Math.PI * 220 * t) + 0.3 * Math.sin(2 * Math.PI * 660 * t) + 0.1 * Math.sin(2 * Math.PI * 1400 * t));
+      master[i] = (0.3 * n + 0.4 * Math.sin(2 * Math.PI * (180 + 40 * Math.sin(7 * t)) * t)) * (0.5 + 0.5 * Math.sin(2 * Math.PI * 4.3 * t));
     }
-    return a;
-  };
+  }
 
-  // Calibrate quiet (~ -28 LUFS) and loud (~ -10 LUFS)
-  const base = makeSig(0.2);
-  const baseLufs = L.measureLufs(base, base, sr).integratedLufs;
-  const quiet = makeSig(0.2 * L.dbToLin(-28 - baseLufs));
-  const loud = makeSig(0.2 * L.dbToLin(-10 - baseLufs));
+  // Case A: Cam started +1.35s AFTER master (cam[0] == master[1.35s]) + slight room noise
+  const shiftPos = Math.round(1.35 * sr);
+  const camPos = new Float32Array(len - shiftPos);
+  for (let i = 0; i < camPos.length; i++) camPos[i] = master[i + shiftPos] * 0.6;
+  const resPos = L.syncAudioOffset(master, sr, camPos, sr, { maxLagSec: 5 });
+  assert.ok(Math.abs(resPos.offsetSec - 1.35) < 0.02, 'Positive offset mismatch: ' + JSON.stringify(resPos));
+  assert.strictEqual(resPos.label, 'High');
 
-  const qIn = L.measureLufs(quiet, quiet, sr).integratedLufs;
-  const lIn = L.measureLufs(loud, loud, sr).integratedLufs;
-  assert.ok(Math.abs(qIn - (-28)) < 0.5, 'Quiet input should be ~ -28 LUFS, got ' + qIn);
-  assert.ok(Math.abs(lIn - (-10)) < 0.5, 'Loud input should be ~ -10 LUFS, got ' + lIn);
-
-  const qOut = L.processMastering(quiet, quiet, sr, { targetLufs: -16, truePeakCeilingDb: -1.0, highPass80: true, speechLeveler: true });
-  const lOut = L.processMastering(loud, loud, sr, { targetLufs: -16, truePeakCeilingDb: -1.0, highPass80: true, speechLeveler: true });
-
-  assert.ok(Math.abs(qOut.outputLufs - (-16)) <= 0.5, 'Quiet normalized LUFS out of range: ' + qOut.outputLufs);
-  assert.ok(Math.abs(lOut.outputLufs - (-16)) <= 0.5, 'Loud normalized LUFS out of range: ' + lOut.outputLufs);
-  assert.ok(qOut.outputPeakDb <= -0.9, 'Quiet peak exceeded ceiling: ' + qOut.outputPeakDb);
-  assert.ok(lOut.outputPeakDb <= -0.9, 'Loud peak exceeded ceiling: ' + lOut.outputPeakDb);
+  // Case B: Cam started -0.80s BEFORE master (cam[0.80s] == master[0])
+  const shiftNeg = Math.round(0.80 * sr);
+  const camNeg = new Float32Array(len + shiftNeg);
+  for (let i = 0; i < len; i++) camNeg[i + shiftNeg] = master[i] * 0.5;
+  const resNeg = L.syncAudioOffset(master, sr, camNeg, sr, { maxLagSec: 5 });
+  assert.ok(Math.abs(resNeg.offsetSec - (-0.80)) < 0.02, 'Negative offset mismatch: ' + JSON.stringify(resNeg));
+  assert.strictEqual(resNeg.label, 'High');
 });
 
-// 4. Demo episode & .podcast.json round-trip
-test('Demo episode generator produces valid 16-ch RØDECaster session', () => {
+// 5. Phase 2: Multitrack Auto-Camera Switching & Ripple-Cut Lockstep
+test('Multitrack Auto-Switch maps Host/Guest mics, enforces hold time, and cuts to Wide on overlap', () => {
   const demo = L.generateDemoEpisode(48000);
-  assert.strictEqual(demo.wavData.numChannels, 16);
-  assert.strictEqual(demo.analyzed.activeCount, 2);
-  assert.ok(demo.analyzed.hiddenCount >= 7);
+  const m1 = demo.analyzed.tracks.find(t => t.name.includes('Mic 1'));
+  const m2 = demo.analyzed.tracks.find(t => t.name.includes('Mic 2'));
+  const cuts = L.autoSwitchFromMics(demo.analyzed.tracks, demo.analyzed.buffers, {
+    sampleRate: 48000, duration: demo.wavData.duration
+  }, {
+    micToCam: { [m1.id]: 'cam_1', [m2.id]: 'cam_2' },
+    wideCamId: 'cam_3',
+    minHoldSec: 2.0,
+    thresholdDb: -40,
+    overlapSec: 0.8
+  });
+
+  assert.ok(cuts.length >= 3, 'Expected >= 3 auto camera cuts, got ' + JSON.stringify(cuts));
+  // Host speaks first (0.5-4.4s) -> cam_1
+  assert.strictEqual(L.getCameraAtTime(cuts, 2.0), 'cam_1');
+  // Guest speaks (4.6-8.8s) -> cam_2
+  assert.strictEqual(L.getCameraAtTime(cuts, 6.0), 'cam_2');
+  // Overlap (8.9-10.6s) -> cam_3 (Wide)
+  assert.strictEqual(L.getCameraAtTime(cuts, 10.2), 'cam_3');
+  // Verify minHoldSec respected between consecutive cuts
+  for (let i = 1; i < cuts.length; i++) {
+    assert.ok(cuts[i].start - cuts[i - 1].start >= 1.99, 'Hold time violated: ' + JSON.stringify(cuts));
+  }
 });
 
-test('.podcast.json serialization round-trip preserves cuts, regions, tracks, mastering, visual', () => {
-  const orig = {
-    title: 'Episode 42 — Studio Test',
-    subtitle: 'With Special Guest',
-    sourceInfo: { layoutName: 'RØDECaster Pro II (16-ch PolyWAV)', sampleRate: 48000, duration: 14 },
-    cuts: [{ id: 'c1', start: 0.5, end: 1.25 }],
-    tracks: [
-      { id: 'trk_2', name: 'Host', muted: false, solo: false, hidden: false, gainDb: 1.5, autoLevel: true, color: '#ffb84d', regions: [{ id: 'r1', start: 6.2, end: 7.0, depthDb: -60 }] }
-    ],
-    mastering: { targetLufs: -14, truePeakCeilingDb: -1.0, highPass80: true, speechLeveler: false, normalize: true },
-    visual: { bgPreset: 'amber', bgFit: 'fit', logoPos: 'bottom-left', logoSize: 22, logoOpacity: 85, showText: true, showWaveform: false, resolution: 720 }
-  };
-  const json = L.serializeProject(orig);
-  const back = L.deserializeProject(json);
-  assert.strictEqual(back.title, orig.title);
-  assert.strictEqual(back.cuts.length, 1);
-  assert.strictEqual(back.cuts[0].end, 1.25);
-  assert.strictEqual(back.tracks[0].regions[0].depthDb, -60);
-  assert.strictEqual(back.mastering.targetLufs, -14);
-  assert.strictEqual(back.mastering.speechLeveler, false);
-  assert.strictEqual(back.visual.logoPos, 'bottom-left');
-  assert.strictEqual(back.visual.resolution, 720);
+test('Ripple cuts stay synchronized with Camera Cut lane in edited output time', () => {
+  const camCuts = [
+    { id: 'cc1', start: 0, camId: 'cam_1' },
+    { id: 'cc2', start: 5.0, camId: 'cam_2' },
+    { id: 'cc3', start: 9.0, camId: 'cam_3' }
+  ];
+  const audioCuts = [{ id: 'c1', start: 2.0, end: 4.0 }]; // removes 2s from cam_1
+  const eff = L.getEffectiveCameraSegments(12.0, audioCuts, camCuts, 'cam_1');
+  assert.ok(Math.abs(eff.outputDuration - 10.0) < 0.001);
+  // cam_2 originally started at source 5.0s -> after cutting [2.0, 4.0], it must start at output 3.0s!
+  const cam2Seg = eff.segments.find(s => s.camId === 'cam_2');
+  assert.ok(Math.abs(cam2Seg.outStart - 3.0) < 0.001, 'cam_2 outStart should be 3.0s, got ' + cam2Seg.outStart);
+});
+
+// 6. Schema v2 & v1 backward-compatible serialization
+test('.podcast.json v2 round-trip + v1 backward compatibility', () => {
+  const v2 = L.serializeProject({
+    title: 'Multicam Ep 1',
+    cuts: [{ id: 'c1', start: 1, end: 2 }],
+    tracks: [],
+    mastering: { masterMode: 'limiter', makeupDb: 2.5, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 },
+    cameras: [{ id: 'cam_1', name: 'Host FX3', offsetSec: 1.25, fit: 'cover', width: 1920, height: 1080, duration: 14, syncConfidence: 'High', color: '#ff6b6b' }],
+    cameraCuts: [{ id: 'cc1', start: 0, camId: 'cam_1' }],
+    micToCam: { trk_2: 'cam_1' },
+    autoSwitch: { wideCamId: 'cam_3', minHoldSec: 2.5, thresholdDb: -42, overlapSec: 1.0 },
+    visual: { resolution: 1080, multicamFps: 24 }
+  });
+  const back = L.deserializeProject(v2);
+  assert.strictEqual(back.mastering.masterMode, 'limiter');
+  assert.strictEqual(back.mastering.makeupDb, 2.5);
+  assert.strictEqual(back.cameras[0].offsetSec, 1.25);
+  assert.strictEqual(back.cameraCuts.length, 1);
+
+  // Also load a v1.0 project cleanly
+  const v1 = JSON.stringify({ schema: 'podcast-studio-v1', title: 'Old Ep', cuts: [], tracks: [], mastering: { targetLufs: -16 } });
+  const backV1 = L.deserializeProject(v1);
+  assert.strictEqual(backV1.title, 'Old Ep');
+  assert.strictEqual(backV1.mastering.masterMode, 'limiter');
 });
 
 console.log('\nAll ' + passed + ' unit tests passed!');

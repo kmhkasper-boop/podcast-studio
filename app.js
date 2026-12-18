@@ -1,4 +1,4 @@
-/* Podcast Studio v1.0 — Volunteer-Friendly Browser Podcast Editing Suite */
+/* Podcast Studio v2.0 — Clean Limiter, Multicam Sync, Live 1-5 Switching & Multicam MP4 Export */
 (function () {
   'use strict';
 
@@ -9,32 +9,43 @@
   // Application State
   // =========================================================================
   const state = {
-    step: 'import', // 'import' | 'edit' | 'export'
+    step: 'import',
     title: 'Untitled Episode',
     subtitle: '',
     sampleRate: 48000,
     duration: 0,
     sourceInfo: null,
     tracks: [],
-    buffers: {},       // trackId -> Float32Array[]
-    peaksCache: {},    // trackId -> Float32Array (waveform peaks)
-    cuts: [],          // { id, start, end } in source seconds
-    splitPoints: [],   // source seconds
+    buffers: {},
+    peaksCache: {},
+    cuts: [],          // audio ripple cuts: { id, start, end } in source seconds
+    splitPoints: [],
     activeTrackId: null,
-    selection: null,   // { start, end, trackId } in source seconds
+    selection: null,
     showUnused: false,
-    mixMode: 'multi',  // 'multi' | 'main'
+    mixMode: 'multi',
     zoom: 1,
-    playheadSrc: 0,    // source seconds
+    playheadSrc: 0,
     playing: false,
     playbackRate: 1,
     mastering: {
-      targetLufs: -16,
+      masterMode: 'limiter', // 'limiter' (default) | 'peak' | 'lufs'
+      makeupDb: 0,
       truePeakCeilingDb: -1.0,
       highPass80: true,
-      speechLeveler: true,
-      normalize: true
+      targetLufs: -16
     },
+    // Phase 2: Multicam state
+    cameras: [],       // { id, name, filename, url, videoEl, thumbUrl, width, height, duration, offsetSec, fit, color, syncConfidence, scratchAudio, scratchSr }
+    cameraCuts: [],    // { id, start, camId } in source seconds
+    micToCam: {},      // trackId -> camId
+    autoSwitch: {
+      wideCamId: '',
+      minHoldSec: 2.5,
+      thresholdDb: -42,
+      overlapSec: 1.0
+    },
+    exportMode: 'card', // 'multicam' | 'card'
     visual: {
       bgPreset: 'midnight',
       bgFit: 'cover',
@@ -46,11 +57,12 @@
       showText: true,
       showWaveform: true,
       resolution: 1080,
+      multicamFps: 24,
       wavBitDepth: 16
     }
   };
 
-  let masterCache = null; // { left, right, sampleRate, duration, segments, inputLufs, outputLufs, inputPeakDb, outputPeakDb, gainAppliedDb }
+  let masterCache = null;
   let audioCtx = null;
   let activeSource = null;
   let playStartCtxTime = 0;
@@ -58,6 +70,7 @@
   let rafId = null;
   let pendingProjectSettings = null;
   let renderDebounceTimer = null;
+  let syncCheckSources = [];
 
   const undoStack = [];
   const redoStack = [];
@@ -74,7 +87,7 @@
     el.textContent = msg;
     el.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 3400);
   }
 
   // =========================================================================
@@ -89,7 +102,9 @@
         gainDb: t.gainDb, autoLevel: t.autoLevel, regions: t.regions
       })),
       mastering: state.mastering,
-      mixMode: state.mixMode
+      mixMode: state.mixMode,
+      cameraCuts: state.cameraCuts,
+      cameraOffsets: state.cameras.map(c => ({ id: c.id, offsetSec: c.offsetSec, name: c.name, fit: c.fit }))
     });
   }
 
@@ -99,22 +114,24 @@
     state.splitPoints = s.splitPoints || [];
     state.mastering = Object.assign({}, state.mastering, s.mastering || {});
     state.mixMode = s.mixMode || 'multi';
+    state.cameraCuts = s.cameraCuts || [];
     for (const saved of (s.tracks || [])) {
       const trk = state.tracks.find(t => t.id === saved.id);
       if (trk) {
-        trk.name = saved.name;
-        trk.muted = saved.muted;
-        trk.solo = saved.solo;
-        trk.hidden = saved.hidden;
-        trk.gainDb = saved.gainDb;
-        trk.autoLevel = saved.autoLevel;
+        trk.name = saved.name; trk.muted = saved.muted; trk.solo = saved.solo;
+        trk.hidden = saved.hidden; trk.gainDb = saved.gainDb; trk.autoLevel = saved.autoLevel;
         trk.regions = saved.regions || [];
       }
+    }
+    for (const co of (s.cameraOffsets || [])) {
+      const cam = state.cameras.find(c => c.id === co.id);
+      if (cam) { cam.offsetSec = co.offsetSec; cam.name = co.name; cam.fit = co.fit; }
     }
     syncMasteringControls();
     updateUndoButtons();
     rebuildMasterCache(true);
     renderTimeline();
+    if (state.cameras.length > 0) { renderMultiviewTiles(); updateMulticamMonitors(true); }
   }
 
   function pushUndo() {
@@ -163,16 +180,24 @@
     }
 
     if (step === 'edit') {
-      requestAnimationFrame(() => { renderTimeline(); updateTimeDisplay(); });
+      requestAnimationFrame(() => {
+        renderTimeline();
+        updateTimeDisplay();
+        if (state.cameras.length > 0) {
+          renderMultiviewTiles();
+          updateMulticamMonitors(true);
+        }
+      });
     } else if (step === 'export') {
       rebuildMasterCache(true);
+      syncExportModeUI();
       updateExportSummary();
       renderExportPreview();
     }
   }
 
   // =========================================================================
-  // Audio Import (PolyWAV, Multiple Mic WAVs, Stereo/Mono, Demo Episode)
+  // Audio Import (PolyWAV, Multi-WAV, Stereo/Mono, Audio Demo)
   // =========================================================================
   function setImportBusy(busy, msg) {
     $('importProgress').hidden = !busy;
@@ -183,33 +208,21 @@
     const ctx = ensureAudioCtx();
     const audioBuf = await ctx.decodeAudioData(arrayBuffer.slice(0));
     const channels = [];
-    for (let c = 0; c < audioBuf.numberOfChannels; c++) {
-      channels.push(new Float32Array(audioBuf.getChannelData(c)));
-    }
+    for (let c = 0; c < audioBuf.numberOfChannels; c++) channels.push(new Float32Array(audioBuf.getChannelData(c)));
     return {
-      sampleRate: audioBuf.sampleRate,
-      numChannels: audioBuf.numberOfChannels,
-      bitsPerSample: 32,
-      audioFormat: 3,
-      totalFrames: audioBuf.length,
-      duration: audioBuf.duration,
-      channels,
-      isRF64: false
+      sampleRate: audioBuf.sampleRate, numChannels: audioBuf.numberOfChannels,
+      bitsPerSample: 32, audioFormat: 3, totalFrames: audioBuf.length,
+      duration: audioBuf.duration, channels, isRF64: false
     };
   }
 
   async function decodeSingleFile(file) {
     const buf = await file.arrayBuffer();
     const isWavExt = /\.wav$/i.test(file.name);
-    // Check RIFF/RF64 magic bytes
     const head = new Uint8Array(buf, 0, Math.min(12, buf.byteLength));
     const tag = String.fromCharCode(head[0] || 0, head[1] || 0, head[2] || 0, head[3] || 0);
     if (tag === 'RIFF' || tag === 'RF64' || isWavExt) {
-      try {
-        return L.parseWav(buf);
-      } catch (e) {
-        console.warn('Pure-JS WAV parser fallback to WebAudio:', e);
-      }
+      try { return L.parseWav(buf); } catch (e) { console.warn('WAV parser fallback:', e); }
     }
     return await decodeViaBrowser(buf);
   }
@@ -234,7 +247,6 @@
           $('exportTitleInput').value = state.title;
         }
       } else {
-        // Multiple individual mic WAV/audio files dropped together
         const decoded = [];
         for (const f of files) {
           setImportBusy(true, 'Decoding ' + f.name + '…');
@@ -244,8 +256,7 @@
         let maxFrames = 0;
         for (const d of decoded) maxFrames = Math.max(maxFrames, d.data.totalFrames);
         duration = maxFrames / sampleRate;
-        const tracks = [];
-        const buffers = {};
+        const tracks = [], buffers = {};
         decoded.forEach((d, idx) => {
           const chs = d.data.channels.map(ch => {
             if (ch.length === maxFrames) return ch;
@@ -256,32 +267,16 @@
           const m = L.computeRmsAndPeakDb(chs[0]);
           const id = 'trk_' + (idx + 1);
           tracks.push({
-            id,
-            name: d.name,
-            channelCount: chs.length,
-            collapsedDualMono: false,
-            isMainMix: false,
-            isSilent: m.rmsDb < -70,
-            hidden: false,
-            muted: false,
-            solo: false,
-            gainDb: 0,
-            autoLevel: true,
-            rmsDb: Math.round(m.rmsDb * 10) / 10,
-            peakDb: Math.round(m.peakDb * 10) / 10,
-            color: L.TRACK_COLORS[idx % L.TRACK_COLORS.length],
-            regions: []
+            id, name: d.name, channelCount: chs.length, collapsedDualMono: false,
+            isMainMix: false, isSilent: m.rmsDb < -70, hidden: false, muted: false, solo: false,
+            gainDb: 0, autoLevel: false, rmsDb: Math.round(m.rmsDb * 10) / 10,
+            peakDb: Math.round(m.peakDb * 10) / 10, color: L.TRACK_COLORS[idx % L.TRACK_COLORS.length], regions: []
           });
           buffers[id] = chs;
         });
         analyzed = {
-          layoutName: files.length + ' Separate Audio Tracks',
-          isMultitrack: true,
-          hasMainMix: false,
-          activeCount: tracks.length,
-          hiddenCount: 0,
-          tracks,
-          buffers
+          layoutName: files.length + ' Separate Audio Tracks', isMultitrack: true, hasMainMix: false,
+          activeCount: tracks.length, hiddenCount: 0, tracks, buffers
         };
         layoutName = analyzed.layoutName + ' · ' + (sampleRate / 1000).toFixed(1) + ' kHz';
       }
@@ -298,17 +293,18 @@
 
   function loadDemoEpisode() {
     stopPlayback();
-    setImportBusy(true, 'Generating 16-ch RØDECaster Pro II demo episode…');
+    clearAllCameras();
+    setImportBusy(true, 'Generating 16-ch RØDECaster Pro II audio demo…');
     setTimeout(() => {
       const demo = L.generateDemoEpisode(48000);
       state.title = 'Demo Episode — RØDECaster Pro II';
-      state.subtitle = 'Host & Guest (try silencing the cough at 00:06.3 on Mic 1!)';
+      state.subtitle = 'Host & Guest (Clean Limiter -1.0 dBTP)';
       $('titleInput').value = state.title;
       $('exportTitleInput').value = state.title;
       $('exportSubtitleInput').value = state.subtitle;
       loadAnalyzedSession(demo.analyzed, demo.wavData.sampleRate, demo.wavData.duration, demo.analyzed.layoutName + ' · 24-bit 48.0 kHz');
       setImportBusy(false);
-      toast('Loaded demo episode — try cutting or muting the cough at 00:06.3 on Mic 1!');
+      toast('Loaded audio demo — try cutting or muting the cough at 00:06.3 on Mic 1!');
       setStep('edit');
     }, 20);
   }
@@ -326,24 +322,15 @@
     state.showUnused = false;
     state.mixMode = 'multi';
     state.sourceInfo = {
-      layoutName,
-      sampleRate,
-      duration,
-      hasMainMix: analyzed.hasMainMix,
-      activeCount: analyzed.activeCount,
-      hiddenCount: analyzed.hiddenCount
+      layoutName, sampleRate, duration, hasMainMix: analyzed.hasMainMix,
+      activeCount: analyzed.activeCount, hiddenCount: analyzed.hiddenCount
     };
 
-    // Pick first visible non-Main-Mix track as active
     const firstActive = state.tracks.find(t => !t.hidden && !t.isMainMix) || state.tracks.find(t => !t.hidden) || state.tracks[0];
     state.activeTrackId = firstActive ? firstActive.id : null;
 
-    // Precompute waveform peaks for crisp drawing
-    for (const t of state.tracks) {
-      state.peaksCache[t.id] = L.computeWaveformPeaks(state.buffers[t.id], 2400);
-    }
+    for (const t of state.tracks) state.peaksCache[t.id] = L.computeWaveformPeaks(state.buffers[t.id], 2400);
 
-    // Apply pending project JSON if loaded beforehand
     if (pendingProjectSettings) {
       applyLoadedProject(pendingProjectSettings);
       pendingProjectSettings = null;
@@ -353,12 +340,10 @@
     redoStack.length = 0;
     updateUndoButtons();
 
-    // Enable steps & save button
     $('stepBtn2').disabled = false;
     $('stepBtn3').disabled = false;
     $('saveProjBtn').disabled = false;
 
-    // Update Import Summary card
     $('importSummary').hidden = false;
     $('summaryTitle').textContent = layoutName;
     $('summaryMeta').textContent = 'Duration: ' + L.fmtTime(duration, true) + ' · ' + analyzed.activeCount + ' active track' + (analyzed.activeCount === 1 ? '' : 's');
@@ -371,17 +356,16 @@
       notesEl.appendChild(d);
     };
     if (analyzed.hiddenCount > 0) {
-      addNote('✓ Auto-hid ' + analyzed.hiddenCount + ' silent/unused channel' + (analyzed.hiddenCount === 1 ? '' : 's') + ' (below -70 dBFS). You can reveal them anytime in Step 2.', true);
+      addNote('✓ Auto-hid ' + analyzed.hiddenCount + ' silent/unused channel' + (analyzed.hiddenCount === 1 ? '' : 's') + ' (below -70 dBFS).', true);
     }
     if (analyzed.hasMainMix && state.tracks.some(t => t.isMainMix && t.muted)) {
-      addNote('✓ Main Mix reference track was automatically muted so your audio never doubles up. Switch to "Main Mix (ref)" in Step 2 to compare.', true);
+      addNote('✓ Main Mix reference track was automatically muted so your audio never doubles up.', true);
     }
     if (state.tracks.some(t => t.collapsedDualMono)) {
       addNote('✓ Collapsed identical dual-mono fader pairs into clean mono mic tracks.', true);
     }
-    addNote('✓ Broadcast loudness leveling (-16 LUFS, -1.0 dBTP limiter) is enabled automatically.', true);
+    addNote('✓ Transparent Clean Lookahead Limiter (-1.0 dBTP) active by default for authentic, distortion-free sound.', true);
 
-    // Update Step 2 header controls
     $('mixModeWrap').hidden = !analyzed.hasMainMix;
     $('mixModeMulti').classList.add('on');
     $('mixModeMain').classList.remove('on');
@@ -392,20 +376,777 @@
     $('exportTitleInput').value = state.title;
     $('exportSubtitleInput').value = state.subtitle;
 
+    refreshAutoSwitchMicMap();
     rebuildMasterCache(true);
     if (state.step === 'edit') renderTimeline();
   }
 
   // =========================================================================
-  // Master Mix & Loudness Cache
+  // Phase 2: Camera Import, 1-Click Multicam Demo & Waveform Auto-Sync
+  // =========================================================================
+  function clearAllCameras() {
+    for (const c of state.cameras) {
+      try { c.videoEl.pause(); URL.revokeObjectURL(c.url); } catch {}
+    }
+    state.cameras = [];
+    state.cameraCuts = [];
+    state.exportMode = 'card';
+    updateMulticamVisibility();
+  }
+
+  function seekVideo(videoEl, sec) {
+    return new Promise(resolve => {
+      if (!videoEl || !isFinite(videoEl.duration) || videoEl.duration <= 0) return resolve();
+      const target = L.clamp(sec, 0, Math.max(0, videoEl.duration - 0.02));
+      if (Math.abs(videoEl.currentTime - target) < 0.008 && videoEl.readyState >= 2) return resolve();
+      let done = false;
+      const finish = () => { if (!done) { done = true; videoEl.removeEventListener('seeked', finish); resolve(); } };
+      videoEl.addEventListener('seeked', finish);
+      setTimeout(finish, 400);
+      try { videoEl.currentTime = target; } catch { finish(); }
+    });
+  }
+
+  async function addCameraFromBlob(blob, filename, opts) {
+    opts = opts || {};
+    if (state.cameras.length >= 5) { toast('Maximum 5 camera angles supported'); return null; }
+    const idx = state.cameras.length;
+    const id = 'cam_' + (idx + 1);
+    const url = URL.createObjectURL(blob);
+    const videoEl = document.createElement('video');
+    videoEl.src = url;
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.preload = 'auto';
+
+    await new Promise((resolve, reject) => {
+      videoEl.onloadeddata = () => resolve();
+      videoEl.onerror = () => reject(new Error('Could not decode video: ' + filename));
+      setTimeout(resolve, 4000);
+    });
+    await seekVideo(videoEl, Math.min(0.5, (videoEl.duration || 1) * 0.2));
+
+    // Capture thumbnail
+    const tc = document.createElement('canvas');
+    tc.width = 320; tc.height = 180;
+    const tctx = tc.getContext('2d');
+    tctx.fillStyle = '#0c0c12';
+    tctx.fillRect(0, 0, 320, 180);
+    if (videoEl.videoWidth > 0) drawVideoFit(tctx, videoEl, 320, 180, 'cover');
+    const thumbUrl = tc.toDataURL('image/jpeg', 0.8);
+
+    const cam = {
+      id,
+      name: opts.name || ('Cam ' + (idx + 1) + ' — ' + filename.replace(/\.[^.]+$/, '').slice(0, 18)),
+      filename,
+      blob,
+      url,
+      videoEl,
+      thumbUrl,
+      width: videoEl.videoWidth || 1280,
+      height: videoEl.videoHeight || 720,
+      duration: isFinite(videoEl.duration) ? videoEl.duration : 0,
+      offsetSec: opts.offsetSec || 0,
+      fit: 'cover',
+      color: L.CAM_COLORS[idx % L.CAM_COLORS.length],
+      syncConfidence: null,
+      scratchAudio: opts.scratchAudio || null,
+      scratchSr: opts.scratchSr || 0
+    };
+    state.cameras.push(cam);
+
+    if (state.cameras.length === 1) {
+      state.cameraCuts = [{ id: L.uid('cc'), start: 0, camId: cam.id }];
+      state.exportMode = 'multicam';
+    }
+    updateMulticamVisibility();
+    renderCameraImportCards();
+    refreshAutoSwitchMicMap();
+    return cam;
+  }
+
+  async function handleCameraFiles(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+    setImportBusy(true, 'Loading ' + files.length + ' camera clip(s)…');
+    try {
+      for (const f of files) {
+        if (state.cameras.length >= 5) break;
+        setImportBusy(true, 'Loading ' + f.name + '…');
+        await addCameraFromBlob(f, f.name);
+      }
+      setImportBusy(false);
+      toast('Added ' + Math.min(files.length, 5) + ' camera angle(s)');
+      if (state.step === 'edit') {
+        renderMultiviewTiles();
+        renderCamLane();
+        updateMulticamMonitors(true);
+      }
+    } catch (err) {
+      setImportBusy(false);
+      console.error(err);
+      toast('Camera import failed: ' + err.message);
+    }
+  }
+
+  function removeCamera(camId) {
+    const idx = state.cameras.findIndex(c => c.id === camId);
+    if (idx < 0) return;
+    const [removed] = state.cameras.splice(idx, 1);
+    try { removed.videoEl.pause(); URL.revokeObjectURL(removed.url); } catch {}
+    const fallback = state.cameras[0] ? state.cameras[0].id : null;
+    if (!fallback) {
+      state.cameraCuts = [];
+      state.exportMode = 'card';
+    } else {
+      state.cameraCuts = L.normalizeCameraCuts(
+        state.cameraCuts.map(cc => cc.camId === camId ? Object.assign({}, cc, { camId: fallback }) : cc),
+        state.duration, fallback
+      );
+    }
+    updateMulticamVisibility();
+    renderCameraImportCards();
+    refreshAutoSwitchMicMap();
+    if (state.step === 'edit') { renderMultiviewTiles(); renderCamLane(); updateMulticamMonitors(true); }
+  }
+
+  function updateMulticamVisibility() {
+    const hasCams = state.cameras.length > 0;
+    $('camImportSection').hidden = !hasCams;
+    $('camCountLbl').textContent = String(state.cameras.length);
+    $('multicamPanel').hidden = !hasCams;
+    $('camLaneRow').hidden = !hasCams;
+    syncExportModeUI();
+  }
+
+  function renderCameraImportCards() {
+    const grid = $('camCardsGrid');
+    grid.innerHTML = '';
+    state.cameras.forEach((cam, idx) => {
+      const card = document.createElement('div');
+      card.className = 'cam-card';
+
+      const tw = document.createElement('div');
+      tw.className = 'cam-thumb-wrap';
+      const img = document.createElement('img');
+      img.src = cam.thumbUrl;
+      img.alt = cam.name;
+      const badge = document.createElement('span');
+      badge.className = 'cam-num-badge';
+      badge.style.borderLeft = '3px solid ' + cam.color;
+      badge.textContent = 'CAM ' + (idx + 1) + ' · ' + cam.width + '×' + cam.height;
+      tw.append(img, badge);
+
+      const body = document.createElement('div');
+      body.className = 'cam-card-body';
+
+      const row1 = document.createElement('div');
+      row1.className = 'cam-card-row';
+      const nameInp = document.createElement('input');
+      nameInp.type = 'text';
+      nameInp.value = cam.name;
+      nameInp.onchange = () => { cam.name = nameInp.value.trim() || cam.name; renderMultiviewTiles(); renderCamLane(); };
+      const delBtn = document.createElement('button');
+      delBtn.className = 'danger trk-btn';
+      delBtn.textContent = '✕';
+      delBtn.title = 'Remove camera';
+      delBtn.onclick = () => removeCamera(cam.id);
+      row1.append(nameInp, delBtn);
+
+      const row2 = document.createElement('div');
+      row2.className = 'cam-card-row';
+      const fitSel = document.createElement('select');
+      fitSel.innerHTML = '<option value="cover">Cover (16:9 Fill)</option><option value="fit">Fit (Letterbox)</option>';
+      fitSel.value = cam.fit;
+      fitSel.onchange = () => { cam.fit = fitSel.value; updateMulticamMonitors(true); };
+      const syncPill = document.createElement('span');
+      syncPill.className = 'pill' + (cam.syncConfidence === 'High' ? ' ok' : '');
+      const sign = cam.offsetSec >= 0 ? '+' : '';
+      syncPill.textContent = cam.syncConfidence
+        ? ('Synced ' + sign + cam.offsetSec.toFixed(2) + 's · ' + cam.syncConfidence)
+        : ('Offset ' + sign + cam.offsetSec.toFixed(2) + 's');
+      row2.append(fitSel, syncPill);
+
+      body.append(row1, row2);
+      card.append(tw, body);
+      grid.appendChild(card);
+    });
+  }
+
+  // Synthesize a lightweight real H.264 + Opus MP4 clip in-browser for 1-Click Multicam Demo!
+  async function synthesizeDemoCameraMp4(spec, masterMono, masterSr) {
+    const W = 480, H = 270, fps = 10;
+    const totalDur = spec.duration;
+    const totalFrames = Math.ceil(totalDur * fps);
+    const vCodec = await pickVideoCodec(W, H, fps, 600_000);
+    const aConf = await pickAudioCodec(1, masterSr);
+    if (!vCodec || !aConf) throw new Error('WebCodecs required for Multicam Demo synthesis');
+
+    // Build intentionally offset scratch audio: camTime = masterTime - trueOffsetSec
+    // => masterTime = camTime + trueOffsetSec
+    const audioLen = Math.round(totalDur * masterSr);
+    const scratch = new Float32Array(audioLen);
+    const shiftSamples = Math.round(spec.trueOffsetSec * masterSr);
+    for (let i = 0; i < audioLen; i++) {
+      const mIdx = i + shiftSamples;
+      if (mIdx >= 0 && mIdx < masterMono.length) scratch[i] = masterMono[mIdx] * 0.55;
+    }
+
+    const target = new Mp4Muxer.ArrayBufferTarget();
+    const muxer = new Mp4Muxer.Muxer({
+      target,
+      video: { codec: 'avc', width: W, height: H },
+      audio: { codec: aConf.mux, numberOfChannels: 1, sampleRate: aConf.sampleRate },
+      fastStart: 'in-memory',
+      firstTimestampBehavior: 'offset'
+    });
+
+    const vEnc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: e => { throw e; } });
+    vEnc.configure({ codec: vCodec, width: W, height: H, bitrate: 600_000, framerate: fps });
+
+    const aEnc = new AudioEncoder({ output: (c, m) => muxer.addAudioChunk(c, m), error: e => { throw e; } });
+    aEnc.configure({ codec: aConf.codec, sampleRate: aConf.sampleRate, numberOfChannels: 1, bitrate: 64000 });
+
+    const step = aConf.mux === 'opus' ? 960 : 1024;
+    for (let off = 0; off < scratch.length; off += step) {
+      const n = Math.min(step, scratch.length - off);
+      const ad = new AudioData({
+        format: 'f32-planar', sampleRate: aConf.sampleRate, numberOfFrames: n, numberOfChannels: 1,
+        timestamp: Math.round((off * 1_000_000) / aConf.sampleRate), data: scratch.subarray(off, off + n)
+      });
+      aEnc.encode(ad); ad.close();
+    }
+    await aEnc.flush(); aEnc.close();
+
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d');
+    const frameUs = Math.round(1_000_000 / fps);
+
+    for (let f = 0; f < totalFrames; f++) {
+      const camT = f / fps;
+      const mT = camT + spec.trueOffsetSec;
+      // Distinct studio backdrop per camera angle!
+      const g = ctx.createLinearGradient(0, 0, W, H);
+      g.addColorStop(0, spec.bg1);
+      g.addColorStop(1, spec.bg2);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+
+      // Studio lighting glow + animated speaker silhouette(s)
+      const pulse = 0.5 + 0.5 * Math.sin(camT * 6.0);
+      ctx.fillStyle = spec.accent;
+      ctx.globalAlpha = 0.18 + 0.12 * pulse;
+      ctx.beginPath();
+      ctx.arc(W * 0.5, H * 0.45, 78 + 10 * pulse, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+
+      if (spec.kind === 'wide') {
+        // Two silhouettes (Host left, Guest right)
+        for (const [cx, col, lbl] of [[W * 0.30, '#ffb84d', 'HOST'], [W * 0.70, '#6aa8ff', 'GUEST']]) {
+          ctx.fillStyle = col;
+          ctx.beginPath(); ctx.arc(cx, H * 0.40, 26, 0, Math.PI * 2); ctx.fill();
+          ctx.beginPath(); ctx.arc(cx, H * 0.82, 46, Math.PI, 0); ctx.fill();
+          ctx.fillStyle = '#fff'; ctx.font = '700 12px sans-serif'; ctx.textAlign = 'center';
+          ctx.fillText(lbl, cx, H * 0.92);
+        }
+      } else {
+        // Single close-up silhouette
+        ctx.fillStyle = spec.accent;
+        ctx.beginPath(); ctx.arc(W * 0.5, H * 0.38, 38, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(W * 0.5, H * 0.92, 72, Math.PI, 0); ctx.fill();
+      }
+
+      // Camera label & timecode slate
+      ctx.fillStyle = 'rgba(0,0,0,0.58)';
+      ctx.fillRect(14, 14, 210, 34);
+      ctx.fillStyle = spec.accent;
+      ctx.fillRect(14, 14, 5, 34);
+      ctx.fillStyle = '#fff';
+      ctx.font = '700 14px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(spec.label, 26, 36);
+
+      ctx.fillStyle = 'rgba(255,255,255,0.75)';
+      ctx.font = '12px monospace';
+      ctx.fillText('CAM TC ' + L.fmtTime(camT, true) + ' · MASTER ' + L.fmtTime(Math.max(0, mT), true), 14, H - 14);
+
+      const vf = new VideoFrame(cv, { timestamp: Math.round((f * 1_000_000) / fps), duration: frameUs });
+      vEnc.encode(vf, { keyFrame: f % (fps * 2) === 0 });
+      vf.close();
+      if (vEnc.encodeQueueSize > 8) await new Promise(r => setTimeout(r, 4));
+    }
+
+    await vEnc.flush(); vEnc.close();
+    muxer.finalize();
+    return { blob: new Blob([target.buffer], { type: 'video/mp4' }), scratch, sr: aConf.sampleRate };
+  }
+
+  async function loadMulticamDemo() {
+    stopPlayback();
+    clearAllCameras();
+    setImportBusy(true, 'Building 16-ch RØDECaster audio + 3 offset camera MP4s…');
+    try {
+      const demo = L.generateDemoEpisode(48000);
+      state.title = 'Multicam Studio Demo — 3 Angles';
+      state.subtitle = 'RØDECaster Pro II + Host / Guest / Wide';
+      $('titleInput').value = state.title;
+      $('exportTitleInput').value = state.title;
+      $('exportSubtitleInput').value = state.subtitle;
+      loadAnalyzedSession(demo.analyzed, demo.wavData.sampleRate, demo.wavData.duration, demo.analyzed.layoutName + ' · 24-bit 48.0 kHz');
+
+      const masterMono = demo.wavData.channels[0]; // Main Mix L
+      const specs = [
+        { name: 'Cam 1 — Host', label: 'CAM 1 · HOST (FX3)', kind: 'host', bg1: '#2a1a10', bg2: '#6b3614', accent: '#ffb84d', trueOffsetSec: 1.20, duration: 13.0 },
+        { name: 'Cam 2 — Guest', label: 'CAM 2 · GUEST (CANON)', kind: 'guest', bg1: '#0d1b2a', bg2: '#1b4965', accent: '#6aa8ff', trueOffsetSec: -0.75, duration: 15.0 },
+        { name: 'Cam 3 — Wide', label: 'CAM 3 · WIDE (iPHONE)', kind: 'wide', bg1: '#1a132b', bg2: '#3f2863', accent: '#4fd18b', trueOffsetSec: 0.40, duration: 13.8 }
+      ];
+
+      for (let i = 0; i < specs.length; i++) {
+        setImportBusy(true, 'Synthesizing ' + specs[i].name + ' (' + (i + 1) + '/3)…');
+        const built = await synthesizeDemoCameraMp4(specs[i], masterMono, 48000);
+        const cam = await addCameraFromBlob(built.blob, 'demo-cam-' + (i + 1) + '.mp4', {
+          name: specs[i].name,
+          offsetSec: 0, // intentionally unsynced so user can click Auto-Sync!
+          scratchAudio: built.scratch,
+          scratchSr: built.sr
+        });
+        if (cam) cam.trueDemoOffsetSec = specs[i].trueOffsetSec;
+      }
+
+      setImportBusy(false);
+      toast('Loaded 3-Cam Demo! Click "Auto-Sync All" to align the offset cameras, then try Auto-Switch or keys 1–3.');
+      setStep('edit');
+    } catch (err) {
+      setImportBusy(false);
+      console.error(err);
+      toast('Multicam Demo failed: ' + err.message);
+    }
+  }
+
+  function getMasterMonoForSync() {
+    const main = state.tracks.find(t => t.isMainMix && state.buffers[t.id]);
+    if (main) return { samples: state.buffers[main.id][0], sr: state.sampleRate };
+    const len = Math.round(state.duration * state.sampleRate);
+    const mono = new Float32Array(len);
+    for (const t of state.tracks) {
+      if (t.hidden || t.muted || !state.buffers[t.id]) continue;
+      const ch = state.buffers[t.id][0];
+      const n = Math.min(len, ch.length);
+      for (let i = 0; i < n; i++) mono[i] += ch[i];
+    }
+    return { samples: mono, sr: state.sampleRate };
+  }
+
+  async function ensureCameraScratchAudio(cam) {
+    if (cam.scratchAudio && cam.scratchSr > 0) return;
+    if (!cam.blob) throw new Error('No video blob available for ' + cam.name);
+    const buf = await cam.blob.arrayBuffer();
+    const ctx = ensureAudioCtx();
+    const abuf = await ctx.decodeAudioData(buf.slice(0));
+    cam.scratchAudio = new Float32Array(abuf.getChannelData(0));
+    cam.scratchSr = abuf.sampleRate;
+  }
+
+  async function syncAllCameras() {
+    if (state.cameras.length === 0 || state.tracks.length === 0) return [];
+    stopPlayback();
+    pushUndo();
+    toast('Analyzing camera scratch audio for waveform sync…');
+    const master = getMasterMonoForSync();
+    const results = [];
+
+    for (const cam of state.cameras) {
+      try {
+        await ensureCameraScratchAudio(cam);
+        const res = L.syncAudioOffset(master.samples, master.sr, cam.scratchAudio, cam.scratchSr, { maxLagSec: 60 });
+        cam.offsetSec = res.offsetSec;
+        cam.syncConfidence = res.label;
+        results.push({ id: cam.id, name: cam.name, offsetSec: res.offsetSec, label: res.label, confidence: res.confidence });
+      } catch (err) {
+        console.warn('Sync failed for ' + cam.name, err);
+        cam.syncConfidence = 'Low';
+        results.push({ id: cam.id, name: cam.name, offsetSec: cam.offsetSec, label: 'Low', error: err.message });
+      }
+    }
+
+    renderCameraImportCards();
+    if (state.step === 'edit') {
+      renderMultiviewTiles();
+      updateMulticamMonitors(true);
+    }
+    toast('Synced ' + results.length + ' camera(s) to master audio!');
+    return results;
+  }
+
+  function playSyncCheck(cam) {
+    stopSyncCheck();
+    stopPlayback();
+    if (!cam.scratchAudio) {
+      ensureCameraScratchAudio(cam).then(() => playSyncCheck(cam)).catch(e => toast('Cannot decode cam audio: ' + e.message));
+      return;
+    }
+    const ctx = ensureAudioCtx();
+    const master = getMasterMonoForSync();
+    const startMaster = state.playheadSrc;
+    const startCam = startMaster - cam.offsetSec;
+    const dur = 3.0;
+
+    // Play master on Left, camera scratch on Right (or mixed mono) for 3s so echo is immediately audible
+    const mBuf = ctx.createBuffer(1, Math.min(master.samples.length, Math.round(dur * master.sr)), master.sr);
+    const mOff = Math.max(0, Math.floor(startMaster * master.sr));
+    const mSlice = master.samples.subarray(mOff, mOff + mBuf.length);
+    mBuf.getChannelData(0).set(mSlice);
+    const mSrc = ctx.createBufferSource();
+    mSrc.buffer = mBuf;
+    const mGain = ctx.createGain(); mGain.gain.value = 0.6;
+    mSrc.connect(mGain).connect(ctx.destination);
+    mSrc.start(0);
+    syncCheckSources.push(mSrc);
+
+    if (startCam >= 0 && startCam < cam.scratchAudio.length / cam.scratchSr) {
+      const cOff = Math.floor(startCam * cam.scratchSr);
+      const cLen = Math.min(cam.scratchAudio.length - cOff, Math.round(dur * cam.scratchSr));
+      if (cLen > 0) {
+        const cBuf = ctx.createBuffer(1, cLen, cam.scratchSr);
+        cBuf.getChannelData(0).set(cam.scratchAudio.subarray(cOff, cOff + cLen));
+        const cSrc = ctx.createBufferSource();
+        cSrc.buffer = cBuf;
+        const cGain = ctx.createGain(); cGain.gain.value = 0.6;
+        cSrc.connect(cGain).connect(ctx.destination);
+        cSrc.start(0);
+        syncCheckSources.push(cSrc);
+      }
+    }
+    toast('Playing Master + ' + cam.name + ' together for 3s (nudge if you hear echo)');
+  }
+
+  function stopSyncCheck() {
+    for (const s of syncCheckSources) { try { s.stop(); s.disconnect(); } catch {} }
+    syncCheckSources = [];
+  }
+
+  // =========================================================================
+  // Phase 2: Multicam Monitor, Multiview, Live 1–5 Switching & Camera Cuts Lane
+  // =========================================================================
+  function drawVideoFit(ctx, videoEl, W, H, fit) {
+    const vw = videoEl.videoWidth || W, vh = videoEl.videoHeight || H;
+    const scale = fit === 'fit' ? Math.min(W / vw, H / vh) : Math.max(W / vw, H / vh);
+    const dw = vw * scale, dh = vh * scale;
+    ctx.drawImage(videoEl, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  }
+
+  function drawMulticamFrameOnCtx(ctx, W, H, srcTime, includeOverlays) {
+    ctx.fillStyle = '#09090e';
+    ctx.fillRect(0, 0, W, H);
+    const fallback = state.cameras[0] ? state.cameras[0].id : null;
+    const activeCamId = L.getCameraAtTime(state.cameraCuts, srcTime, fallback);
+    const cam = state.cameras.find(c => c.id === activeCamId) || state.cameras[0];
+    if (!cam) return null;
+
+    const camTime = srcTime - cam.offsetSec;
+    if (camTime >= -0.05 && camTime <= cam.duration + 0.05 && cam.videoEl.readyState >= 2) {
+      drawVideoFit(ctx, cam.videoEl, W, H, cam.fit);
+    } else {
+      // Out-of-range slate
+      ctx.fillStyle = '#151520';
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#9a9ab0';
+      ctx.font = '600 ' + Math.round(H * 0.04) + 'px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(cam.name + ' — outside clip range (' + L.fmtTime(srcTime, true) + ')', W / 2, H / 2);
+    }
+
+    if (includeOverlays) drawCardOverlays(ctx, W, H, null, false);
+    return cam;
+  }
+
+  function renderMultiviewTiles() {
+    const grid = $('multiviewGrid');
+    grid.innerHTML = '';
+    const activeCamId = L.getCameraAtTime(state.cameraCuts, state.playheadSrc, state.cameras[0]?.id);
+
+    state.cameras.forEach((cam, idx) => {
+      const tile = document.createElement('div');
+      tile.className = 'mv-tile' + (cam.id === activeCamId ? ' active' : '');
+      tile.dataset.camId = cam.id;
+
+      const vw = document.createElement('div');
+      vw.className = 'mv-vid-wrap';
+      vw.onclick = () => recordCameraSwitch(cam.id);
+
+      // Attach live <video> element directly into tile
+      cam.videoEl.muted = true;
+      vw.appendChild(cam.videoEl);
+
+      const keyBadge = document.createElement('span');
+      keyBadge.className = 'mv-key';
+      keyBadge.textContent = String(idx + 1);
+      const nameLbl = document.createElement('span');
+      nameLbl.className = 'mv-name';
+      nameLbl.textContent = cam.name;
+      vw.append(keyBadge, nameLbl);
+
+      const nudge = document.createElement('div');
+      nudge.className = 'mv-nudge';
+      const mkBtn = (txt, deltaSec, tip) => {
+        const b = document.createElement('button');
+        b.textContent = txt;
+        b.title = tip;
+        b.onclick = e => {
+          e.stopPropagation();
+          pushUndo();
+          cam.offsetSec = Math.round((cam.offsetSec + deltaSec) * 1000) / 1000;
+          offLbl.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
+          renderCameraImportCards();
+          updateMulticamMonitors(true);
+        };
+        return b;
+      };
+      const offLbl = document.createElement('span');
+      offLbl.className = 'mv-offset';
+      offLbl.title = 'Sync offset (click to type ms)';
+      offLbl.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
+      const chkBtn = document.createElement('button');
+      chkBtn.textContent = '🔊';
+      chkBtn.title = 'Listen to Cam + Master together for 3s to check sync by ear';
+      chkBtn.onclick = e => { e.stopPropagation(); playSyncCheck(cam); };
+
+      nudge.append(
+        mkBtn('-100', -0.1, 'Nudge -100 ms'),
+        mkBtn('-1f', -1 / 24, 'Nudge -1 frame'),
+        offLbl,
+        mkBtn('+1f', 1 / 24, 'Nudge +1 frame'),
+        mkBtn('+100', 0.1, 'Nudge +100 ms'),
+        chkBtn
+      );
+
+      tile.append(vw, nudge);
+      grid.appendChild(tile);
+    });
+  }
+
+  function updateMulticamMonitors(forceSeek) {
+    if (state.cameras.length === 0) return;
+    const srcT = state.playheadSrc;
+    const activeCamId = L.getCameraAtTime(state.cameraCuts, srcT, state.cameras[0].id);
+
+    for (const cam of state.cameras) {
+      const targetT = L.clamp(srcT - cam.offsetSec, 0, Math.max(0, cam.duration - 0.02));
+      if (state.playing) {
+        if (cam.videoEl.paused && srcT >= cam.offsetSec && srcT <= cam.offsetSec + cam.duration) {
+          cam.videoEl.currentTime = targetT;
+          cam.videoEl.playbackRate = state.playbackRate;
+          cam.videoEl.play().catch(() => {});
+        } else if (Math.abs(cam.videoEl.currentTime - targetT) > 0.18) {
+          cam.videoEl.currentTime = targetT;
+        }
+      } else {
+        if (!cam.videoEl.paused) cam.videoEl.pause();
+        if (forceSeek && Math.abs(cam.videoEl.currentTime - targetT) > 0.015) {
+          try { cam.videoEl.currentTime = targetT; } catch {}
+        }
+      }
+    }
+
+    // Update red tally borders
+    for (const tile of document.querySelectorAll('.mv-tile')) {
+      tile.classList.toggle('active', tile.dataset.camId === activeCamId);
+    }
+
+    // Draw Program Monitor
+    const cv = $('pgmCanvas');
+    const ctx = cv.getContext('2d');
+    const activeCam = drawMulticamFrameOnCtx(ctx, cv.width, cv.height, srcT, true);
+    if (activeCam) {
+      const idx = state.cameras.indexOf(activeCam) + 1;
+      $('pgmBadge').textContent = 'PGM · CAM ' + idx + ' — ' + activeCam.name;
+    }
+  }
+
+  function recordCameraSwitch(camId) {
+    if (state.cameras.length === 0) return;
+    pushUndo();
+    state.cameraCuts = L.setCameraSwitchAtTime(state.cameraCuts, state.playheadSrc, camId, state.duration);
+    renderCamLane();
+    updateMulticamMonitors(false);
+    const idx = state.cameras.findIndex(c => c.id === camId) + 1;
+    toast('Switched to Cam ' + idx + ' at ' + L.fmtTime(state.playheadSrc, true));
+  }
+
+  function renderCamLane() {
+    if (state.cameras.length === 0) return;
+    const w = getTimelinePixelWidth();
+    const wrap = $('camLaneSegments');
+    wrap.style.width = w + 'px';
+    wrap.innerHTML = '';
+
+    const cuts = L.normalizeCameraCuts(state.cameraCuts, state.duration, state.cameras[0].id);
+    state.cameraCuts = cuts;
+    $('camCutCountPill').textContent = cuts.length + (cuts.length === 1 ? ' angle' : ' switches');
+
+    for (let i = 0; i < cuts.length; i++) {
+      const c = cuts[i];
+      const nextStart = (i + 1 < cuts.length) ? cuts[i + 1].start : state.duration;
+      const cam = state.cameras.find(x => x.id === c.camId) || state.cameras[0];
+      const camIdx = state.cameras.indexOf(cam) + 1;
+      const x0 = srcTimeToX(c.start, w);
+      const x1 = srcTimeToX(nextStart, w);
+
+      const seg = document.createElement('div');
+      seg.className = 'cam-seg';
+      seg.style.left = x0 + 'px';
+      seg.style.width = Math.max(22, x1 - x0 - 2) + 'px';
+      seg.style.background = cam.color;
+      seg.title = 'Cam ' + camIdx + ' (' + cam.name + ') · Click to cycle camera';
+
+      const lbl = document.createElement('span');
+      lbl.textContent = 'C' + camIdx + ' ' + cam.name;
+      seg.appendChild(lbl);
+
+      // Click segment to cycle to next camera
+      seg.onclick = e => {
+        if (e.target.classList.contains('seg-del') || e.target.classList.contains('cam-seg-handle')) return;
+        pushUndo();
+        const nextCam = state.cameras[(camIdx) % state.cameras.length];
+        c.camId = nextCam.id;
+        state.cameraCuts = L.normalizeCameraCuts(state.cameraCuts, state.duration, state.cameras[0].id);
+        renderCamLane();
+        updateMulticamMonitors(false);
+      };
+
+      // Delete/merge switch (for switches after index 0)
+      if (i > 0) {
+        const del = document.createElement('button');
+        del.className = 'seg-del';
+        del.textContent = '×';
+        del.title = 'Delete this camera cut';
+        del.onclick = e => {
+          e.stopPropagation();
+          pushUndo();
+          state.cameraCuts = L.normalizeCameraCuts(state.cameraCuts.filter(x => x.id !== c.id), state.duration, state.cameras[0].id);
+          renderCamLane();
+          updateMulticamMonitors(false);
+        };
+        seg.appendChild(del);
+
+        // Drag left edge handle to trim cut timing
+        const handle = document.createElement('div');
+        handle.className = 'cam-seg-handle';
+        handle.title = 'Drag to trim camera cut timing';
+        handle.onpointerdown = e => {
+          e.stopPropagation();
+          pushUndo();
+          const startX = e.clientX;
+          const origStart = c.start;
+          const minT = cuts[i - 1].start + 0.15;
+          const maxT = nextStart - 0.15;
+          const onMove = ev => {
+            const dx = ev.clientX - startX;
+            const dt = (dx / w) * state.duration;
+            c.start = Math.round(L.clamp(origStart + dt, minT, maxT) * 100) / 100;
+            renderCamLane();
+            updateMulticamMonitors(true);
+          };
+          const onUp = () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        };
+        seg.appendChild(handle);
+      }
+      wrap.appendChild(seg);
+    }
+
+    // Show audio ripple-cut overlays on top of Camera Cuts lane
+    for (const ac of state.cuts) {
+      const ov = document.createElement('div');
+      ov.className = 'cam-cut-overlay';
+      ov.style.left = srcTimeToX(ac.start, w) + 'px';
+      ov.style.width = Math.max(2, srcTimeToX(ac.end, w) - srcTimeToX(ac.start, w)) + 'px';
+      wrap.appendChild(ov);
+    }
+  }
+
+  function refreshAutoSwitchMicMap() {
+    const rows = $('micMapRows');
+    const wideSel = $('wideCamSel');
+    if (!rows || !wideSel) return;
+    rows.innerHTML = '';
+    wideSel.innerHTML = '<option value="">None</option>';
+    state.cameras.forEach((c, i) => {
+      const opt = document.createElement('option');
+      opt.value = c.id;
+      opt.textContent = 'Cam ' + (i + 1) + ' — ' + c.name;
+      wideSel.appendChild(opt);
+    });
+    if (!state.autoSwitch.wideCamId && state.cameras.length >= 3) {
+      state.autoSwitch.wideCamId = state.cameras[2].id;
+    }
+    wideSel.value = state.autoSwitch.wideCamId || '';
+
+    const activeMics = state.tracks.filter(t => !t.hidden && !t.isMainMix);
+    activeMics.forEach((trk, idx) => {
+      if (!state.micToCam[trk.id] && state.cameras[idx]) {
+        state.micToCam[trk.id] = state.cameras[idx].id;
+      }
+      const item = document.createElement('div');
+      item.className = 'mic-map-item';
+      const lbl = document.createElement('span');
+      lbl.textContent = trk.name + ' →';
+      const sel = document.createElement('select');
+      sel.innerHTML = '<option value="">Unassigned</option>';
+      state.cameras.forEach((c, ci) => {
+        const opt = document.createElement('option');
+        opt.value = c.id;
+        opt.textContent = 'Cam ' + (ci + 1) + ' (' + c.name + ')';
+        sel.appendChild(opt);
+      });
+      sel.value = state.micToCam[trk.id] || '';
+      sel.onchange = () => { state.micToCam[trk.id] = sel.value; };
+      item.append(lbl, sel);
+      rows.appendChild(item);
+    });
+  }
+
+  function runAutoSwitch() {
+    if (state.cameras.length === 0) return [];
+    pushUndo();
+    state.autoSwitch.wideCamId = $('wideCamSel').value;
+    state.autoSwitch.minHoldSec = Number($('minHoldInput').value) || 2.5;
+    state.autoSwitch.thresholdDb = Number($('threshDbInput').value) || -42;
+    state.autoSwitch.overlapSec = Number($('overlapSecInput').value) || 1.0;
+
+    const generated = L.autoSwitchFromMics(state.tracks, state.buffers, {
+      sampleRate: state.sampleRate, duration: state.duration
+    }, {
+      micToCam: state.micToCam,
+      wideCamId: state.autoSwitch.wideCamId || null,
+      minHoldSec: state.autoSwitch.minHoldSec,
+      thresholdDb: state.autoSwitch.thresholdDb,
+      overlapSec: state.autoSwitch.overlapSec
+    });
+
+    if (generated.length === 0) {
+      toast('Assign at least one active mic to a camera first');
+      return [];
+    }
+    state.cameraCuts = generated;
+    renderCamLane();
+    updateMulticamMonitors(false);
+    toast('Generated ' + generated.length + ' camera cuts from RØDECaster mics!');
+    return generated;
+  }
+
+  // =========================================================================
+  // Master Mix & Clean Limiter Cache
   // =========================================================================
   function getEffectiveTracksForMix() {
     if (state.mixMode === 'main' && state.tracks.some(t => t.isMainMix)) {
-      return state.tracks.map(t => Object.assign({}, t, {
-        hidden: !t.isMainMix,
-        muted: !t.isMainMix,
-        solo: false
-      }));
+      return state.tracks.map(t => Object.assign({}, t, { hidden: !t.isMainMix, muted: !t.isMainMix, solo: false }));
     }
     return state.tracks;
   }
@@ -416,53 +1157,42 @@
       if (state.tracks.length === 0) { masterCache = null; return; }
       const effTracks = getEffectiveTracksForMix();
       const rawMix = L.renderMix(effTracks, state.buffers, {
-        sampleRate: state.sampleRate,
-        duration: state.duration,
-        cuts: state.cuts
+        sampleRate: state.sampleRate, duration: state.duration, cuts: state.cuts
       });
       const mastered = L.processMastering(rawMix.left, rawMix.right, rawMix.sampleRate, state.mastering);
       masterCache = {
-        left: mastered.left,
-        right: mastered.right,
-        sampleRate: rawMix.sampleRate,
-        duration: rawMix.duration,
-        segments: rawMix.segments,
-        inputLufs: mastered.inputLufs,
-        outputLufs: mastered.outputLufs,
-        inputPeakDb: mastered.inputPeakDb,
-        outputPeakDb: mastered.outputPeakDb,
-        gainAppliedDb: mastered.gainAppliedDb
+        left: mastered.left, right: mastered.right,
+        sampleRate: rawMix.sampleRate, duration: rawMix.duration, segments: rawMix.segments,
+        inputLufs: mastered.inputLufs, outputLufs: mastered.outputLufs,
+        inputPeakDb: mastered.inputPeakDb, outputPeakDb: mastered.outputPeakDb,
+        gainAppliedDb: mastered.gainAppliedDb, maxGainReductionDb: mastered.maxGainReductionDb
       };
       updateLoudnessBadge();
       updateTimeDisplay();
-      if (state.step === 'export') {
-        updateExportSummary();
-        renderExportPreview();
-      }
+      if (state.step === 'export') { updateExportSummary(); renderExportPreview(); }
     };
     if (immediate) run();
     else renderDebounceTimer = setTimeout(run, 90);
   }
 
   function updateLoudnessBadge() {
-    if (!masterCache || masterCache.duration <= 0) {
-      $('lufsText').textContent = 'No audio';
-      return;
-    }
-    const inStr = masterCache.inputLufs <= -110 ? '-∞' : masterCache.inputLufs.toFixed(1);
-    const outStr = masterCache.outputLufs <= -110 ? '-∞' : masterCache.outputLufs.toFixed(1);
+    if (!masterCache || masterCache.duration <= 0) { $('lufsText').textContent = 'No audio'; return; }
     const pkStr = masterCache.outputPeakDb <= -110 ? '-∞' : masterCache.outputPeakDb.toFixed(1);
-    $('lufsText').textContent = 'Input: ' + inStr + ' LUFS  →  Output: ' + outStr + ' LUFS (' + pkStr + ' dBTP)';
+    const grStr = (masterCache.maxGainReductionDb || 0).toFixed(1);
+    const lufsStr = masterCache.outputLufs <= -110 ? '-∞' : masterCache.outputLufs.toFixed(1);
+    $('lufsText').textContent = 'Peak: ' + pkStr + ' dBTP · GR: ' + grStr + ' dB · ' + lufsStr + ' LUFS';
   }
 
   // =========================================================================
-  // Playback Engine (Plays exact mastered audio with cuts & mutes applied!)
+  // Playback Engine (Plays Clean-Limited Master + Synced Multicam Videos)
   // =========================================================================
   function stopPlayback() {
+    stopSyncCheck();
     if (activeSource) {
       try { activeSource.onended = null; activeSource.stop(); activeSource.disconnect(); } catch {}
       activeSource = null;
     }
+    for (const c of state.cameras) { try { c.videoEl.pause(); } catch {} }
     state.playing = false;
     state.playbackRate = 1;
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
@@ -499,6 +1229,7 @@
         state.playheadSrc = masterCache.segments.length ? masterCache.segments[0].sourceStart : 0;
         drawAllPlayheads();
         updateTimeDisplay();
+        updateMulticamMonitors(true);
       }
     };
 
@@ -509,25 +1240,22 @@
       state.playheadSrc = L.mapOutputToSource(curOut, masterCache.segments);
       drawAllPlayheads();
       updateTimeDisplay();
+      if (state.cameras.length > 0) updateMulticamMonitors(false);
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
   }
 
-  function togglePlay() {
-    if (state.playing) stopPlayback();
-    else startPlayback(1);
-  }
+  function togglePlay() { if (state.playing) stopPlayback(); else startPlayback(1); }
 
   function seekByOutputDelta(deltaSec) {
     if (!masterCache) return;
-    const wasPlaying = state.playing;
-    const rate = state.playbackRate;
+    const wasPlaying = state.playing, rate = state.playbackRate;
     const curOut = L.mapSourceToOutput(state.playheadSrc, masterCache.segments);
     const nextOut = L.clamp(curOut + deltaSec, 0, Math.max(0, masterCache.duration - 0.01));
     state.playheadSrc = L.mapOutputToSource(nextOut, masterCache.segments);
     if (wasPlaying) startPlayback(rate);
-    else { drawAllPlayheads(); updateTimeDisplay(); }
+    else { drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); }
   }
 
   function updateTimeDisplay() {
@@ -545,18 +1273,12 @@
     return Math.round(base * state.zoom);
   }
 
-  function srcTimeToX(sec, width) {
-    if (state.duration <= 0) return 0;
-    return (L.clamp(sec, 0, state.duration) / state.duration) * width;
-  }
-
-  function xToSrcTime(x, width) {
-    if (width <= 0 || state.duration <= 0) return 0;
-    return L.clamp((x / width) * state.duration, 0, state.duration);
-  }
+  function srcTimeToX(sec, width) { return state.duration <= 0 ? 0 : (L.clamp(sec, 0, state.duration) / state.duration) * width; }
+  function xToSrcTime(x, width) { return (width <= 0 || state.duration <= 0) ? 0 : L.clamp((x / width) * state.duration, 0, state.duration); }
 
   function syncHorizontalScroll(scrollLeft) {
     if ($('rulerScroll').scrollLeft !== scrollLeft) $('rulerScroll').scrollLeft = scrollLeft;
+    if ($('camLaneScroll') && $('camLaneScroll').scrollLeft !== scrollLeft) $('camLaneScroll').scrollLeft = scrollLeft;
     for (const el of document.querySelectorAll('.track-wave-wrap')) {
       if (el.scrollLeft !== scrollLeft) el.scrollLeft = scrollLeft;
     }
@@ -566,21 +1288,18 @@
     const container = $('tracksContainer');
     container.innerHTML = '';
     const w = getTimelinePixelWidth();
-
     drawRuler(w);
+    if (state.cameras.length > 0) renderCamLane();
 
     const visibleTracks = state.tracks.filter(t => state.showUnused || !t.hidden);
     for (const trk of visibleTracks) {
       const row = document.createElement('div');
-      row.className = 'track-row' +
-        (trk.id === state.activeTrackId ? ' selected' : '') +
-        (trk.muted ? ' muted-track' : '');
+      row.className = 'track-row' + (trk.id === state.activeTrackId ? ' selected' : '') + (trk.muted ? ' muted-track' : '');
       row.dataset.trackId = trk.id;
 
-      // Track Header
       const head = document.createElement('div');
       head.className = 'track-head';
-      head.onclick = (e) => {
+      head.onclick = e => {
         if (e.target.tagName === 'INPUT' || e.target.tagName === 'BUTTON') return;
         state.activeTrackId = trk.id;
         updateTrackSelectionClasses();
@@ -593,11 +1312,8 @@
       const top = document.createElement('div');
       top.className = 'track-top';
       const nameInp = document.createElement('input');
-      nameInp.type = 'text';
-      nameInp.className = 'track-name';
-      nameInp.value = trk.name;
-      nameInp.setAttribute('aria-label', 'Track name');
-      nameInp.onchange = () => { pushUndo(); trk.name = nameInp.value.trim() || trk.name; };
+      nameInp.type = 'text'; nameInp.className = 'track-name'; nameInp.value = trk.name;
+      nameInp.onchange = () => { pushUndo(); trk.name = nameInp.value.trim() || trk.name; refreshAutoSwitchMicMap(); };
       const tag = document.createElement('span');
       tag.className = 'track-tag';
       tag.textContent = trk.isMainMix ? 'REF' : (trk.isSilent ? 'SILENT' : (trk.channelCount === 2 ? 'ST' : 'MONO'));
@@ -605,51 +1321,26 @@
 
       const ctrls = document.createElement('div');
       ctrls.className = 'track-ctrls';
-
       const mBtn = document.createElement('button');
       mBtn.className = 'trk-btn' + (trk.muted ? ' m-on' : '');
-      mBtn.textContent = 'M';
-      mBtn.title = 'Mute track';
-      mBtn.onclick = () => {
-        pushUndo();
-        trk.muted = !trk.muted;
-        rebuildMasterCache(true);
-        renderTimeline();
-      };
+      mBtn.textContent = 'M'; mBtn.title = 'Mute track';
+      mBtn.onclick = () => { pushUndo(); trk.muted = !trk.muted; rebuildMasterCache(true); renderTimeline(); };
 
       const sBtn = document.createElement('button');
       sBtn.className = 'trk-btn' + (trk.solo ? ' s-on' : '');
-      sBtn.textContent = 'S';
-      sBtn.title = 'Solo track';
-      sBtn.onclick = () => {
-        pushUndo();
-        trk.solo = !trk.solo;
-        rebuildMasterCache(true);
-        renderTimeline();
-      };
+      sBtn.textContent = 'S'; sBtn.title = 'Solo track';
+      sBtn.onclick = () => { pushUndo(); trk.solo = !trk.solo; rebuildMasterCache(true); renderTimeline(); };
 
       const aBtn = document.createElement('button');
       aBtn.className = 'trk-btn' + (trk.autoLevel ? ' a-on' : '');
-      aBtn.textContent = 'Auto';
-      aBtn.title = 'Auto-level this speaker before mixing';
-      aBtn.onclick = () => {
-        pushUndo();
-        trk.autoLevel = !trk.autoLevel;
-        rebuildMasterCache(true);
-        renderTimeline();
-      };
-
+      aBtn.textContent = 'Auto'; aBtn.title = 'Gentle peak-safe Auto-Level for this track';
+      aBtn.onclick = () => { pushUndo(); trk.autoLevel = !trk.autoLevel; rebuildMasterCache(true); renderTimeline(); };
       ctrls.append(mBtn, sBtn, aBtn);
 
       const gainRow = document.createElement('div');
       gainRow.className = 'track-gain';
       const gainInp = document.createElement('input');
-      gainInp.type = 'range';
-      gainInp.min = '-12';
-      gainInp.max = '12';
-      gainInp.step = '0.5';
-      gainInp.value = String(trk.gainDb || 0);
-      gainInp.title = 'Track gain trim (-12 dB to +12 dB)';
+      gainInp.type = 'range'; gainInp.min = '-12'; gainInp.max = '12'; gainInp.step = '0.5'; gainInp.value = String(trk.gainDb || 0);
       const gainLbl = document.createElement('span');
       gainLbl.className = 'mono';
       gainLbl.textContent = (trk.gainDb >= 0 ? '+' : '') + Number(trk.gainDb).toFixed(1) + ' dB';
@@ -660,23 +1351,17 @@
       };
       gainInp.onchange = () => { pushUndo(); };
       gainRow.append(gainInp, gainLbl);
-
       head.append(stripe, top, ctrls, gainRow);
 
-      // Waveform Canvas Container
       const waveWrap = document.createElement('div');
       waveWrap.className = 'track-wave-wrap';
       waveWrap.onscroll = () => syncHorizontalScroll(waveWrap.scrollLeft);
-
       const cv = document.createElement('canvas');
-      cv.height = 88;
-      cv.dataset.trackId = trk.id;
+      cv.height = 84; cv.dataset.trackId = trk.id;
       waveWrap.appendChild(cv);
-
       const regChips = document.createElement('div');
       regChips.className = 'reg-chips';
       waveWrap.appendChild(regChips);
-
       attachWaveInteractions(cv, trk.id);
 
       row.append(head, waveWrap);
@@ -697,56 +1382,40 @@
 
   function drawRuler(w) {
     const cv = $('rulerCanvas');
-    const dpr = window.devicePixelRatio || 1;
-    const h = 32;
-    cv.style.width = w + 'px';
-    cv.style.height = h + 'px';
-    cv.width = Math.round(w * dpr);
-    cv.height = Math.round(h * dpr);
+    const dpr = window.devicePixelRatio || 1, h = 32;
+    cv.style.width = w + 'px'; cv.style.height = h + 'px';
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
     const ctx = cv.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    ctx.fillStyle = '#181822';
-    ctx.fillRect(0, 0, w, h);
-
+    ctx.fillStyle = '#181822'; ctx.fillRect(0, 0, w, h);
     if (state.duration <= 0) return;
 
-    // Pick clean tick interval
     const pxPerSec = w / state.duration;
     const candidates = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
     let step = 600;
     for (const c of candidates) { if (c * pxPerSec >= 75) { step = c; break; } }
 
-    ctx.strokeStyle = '#35354a';
-    ctx.fillStyle = '#9a9ab0';
+    ctx.strokeStyle = '#35354a'; ctx.fillStyle = '#9a9ab0';
     ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
     for (let t = 0; t <= state.duration; t += step) {
       const x = srcTimeToX(t, w);
-      ctx.beginPath();
-      ctx.moveTo(x, h - 10);
-      ctx.lineTo(x, h);
-      ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x, h - 10); ctx.lineTo(x, h); ctx.stroke();
       ctx.fillText(L.fmtTime(t, step < 1), x + 4, 14);
     }
 
-    // Selection overlay
     if (state.selection) {
-      const x0 = srcTimeToX(state.selection.start, w);
-      const x1 = srcTimeToX(state.selection.end, w);
+      const x0 = srcTimeToX(state.selection.start, w), x1 = srcTimeToX(state.selection.end, w);
       ctx.fillStyle = 'rgba(106,168,255,0.28)';
       ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
     }
 
-    // Split markers
-    ctx.strokeStyle = '#ffb84d';
-    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = '#ffb84d'; ctx.setLineDash([3, 3]);
     for (const sp of state.splitPoints) {
       const x = srcTimeToX(sp, w);
       ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
     }
     ctx.setLineDash([]);
 
-    // Cut chips on ruler
     const chips = $('cutChips');
     chips.innerHTML = '';
     const cutPill = $('cutCountPill');
@@ -754,15 +1423,14 @@
     cutPill.textContent = state.cuts.length + (state.cuts.length === 1 ? ' cut' : ' cuts');
 
     for (const c of state.cuts) {
-      const x0 = srcTimeToX(c.start, w);
-      const x1 = srcTimeToX(c.end, w);
+      const x0 = srcTimeToX(c.start, w), x1 = srcTimeToX(c.end, w);
       const chip = document.createElement('div');
       chip.className = 'cut-chip';
       chip.style.left = x0 + 'px';
       chip.style.width = Math.max(28, x1 - x0) + 'px';
       chip.title = 'Removed ' + (c.end - c.start).toFixed(1) + 's — click to restore';
       chip.textContent = '✂ ' + (c.end - c.start).toFixed(1) + 's ×';
-      chip.onclick = (e) => {
+      chip.onclick = e => {
         e.stopPropagation();
         pushUndo();
         state.cuts = state.cuts.filter(k => k.id !== c.id);
@@ -773,40 +1441,25 @@
       chips.appendChild(chip);
     }
 
-    // Playhead triangle
     const px = srcTimeToX(state.playheadSrc, w);
     ctx.fillStyle = '#ffb84d';
-    ctx.beginPath();
-    ctx.moveTo(px - 6, 0);
-    ctx.lineTo(px + 6, 0);
-    ctx.lineTo(px, 10);
-    ctx.closePath();
-    ctx.fill();
+    ctx.beginPath(); ctx.moveTo(px - 6, 0); ctx.lineTo(px + 6, 0); ctx.lineTo(px, 10); ctx.closePath(); ctx.fill();
   }
 
   function drawTrackCanvas(cv, regChips, trk, w) {
-    const dpr = window.devicePixelRatio || 1;
-    const h = 88;
-    cv.style.width = w + 'px';
-    cv.style.height = h + 'px';
-    cv.width = Math.round(w * dpr);
-    cv.height = Math.round(h * dpr);
+    const dpr = window.devicePixelRatio || 1, h = 84;
+    cv.style.width = w + 'px'; cv.style.height = h + 'px';
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
     const ctx = cv.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Background & centerline
-    ctx.fillStyle = '#13131b';
-    ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = '#242433';
-    ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+    ctx.fillStyle = '#13131b'; ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = '#242433'; ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
 
-    // Waveform peaks
     const peaks = state.peaksCache[trk.id];
     if (peaks && peaks.length > 0) {
-      ctx.fillStyle = trk.color;
-      ctx.globalAlpha = 0.85;
-      const mid = h / 2;
-      const maxAmp = h * 0.43;
+      ctx.fillStyle = trk.color; ctx.globalAlpha = 0.85;
+      const mid = h / 2, maxAmp = h * 0.43;
       for (let x = 0; x < w; x++) {
         const b0 = Math.floor((x / w) * peaks.length);
         const b1 = Math.max(b0 + 1, Math.floor(((x + 1) / w) * peaks.length));
@@ -818,22 +1471,18 @@
       ctx.globalAlpha = 1;
     }
 
-    // Per-track mute/duck regions
     regChips.innerHTML = '';
     for (const r of (trk.regions || [])) {
-      const x0 = srcTimeToX(r.start, w);
-      const x1 = srcTimeToX(r.end, w);
+      const x0 = srcTimeToX(r.start, w), x1 = srcTimeToX(r.end, w);
       ctx.fillStyle = r.depthDb <= -30 ? 'rgba(255, 184, 77, 0.28)' : 'rgba(182, 124, 255, 0.28)';
       ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
       ctx.strokeStyle = r.depthDb <= -30 ? '#ffb84d' : '#b67cff';
       ctx.strokeRect(x0 + 0.5, 0.5, Math.max(2, x1 - x0) - 1, h - 1);
-
       const chip = document.createElement('div');
       chip.className = 'reg-chip';
       chip.style.left = (x0 + 2) + 'px';
-      chip.title = 'Click to remove per-track ' + (r.depthDb <= -30 ? 'mute' : 'duck') + ' (' + r.depthDb + ' dB)';
       chip.textContent = '🔇 ' + r.depthDb + ' dB ×';
-      chip.onclick = (e) => {
+      chip.onclick = e => {
         e.stopPropagation();
         pushUndo();
         trk.regions = trk.regions.filter(x => x.id !== r.id);
@@ -844,43 +1493,32 @@
       regChips.appendChild(chip);
     }
 
-    // Ripple cuts overlay (red shaded across all tracks)
     for (const c of state.cuts) {
-      const x0 = srcTimeToX(c.start, w);
-      const x1 = srcTimeToX(c.end, w);
+      const x0 = srcTimeToX(c.start, w), x1 = srcTimeToX(c.end, w);
       ctx.fillStyle = 'rgba(255, 80, 80, 0.28)';
       ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
       ctx.strokeStyle = 'rgba(255, 107, 107, 0.8)';
-      ctx.beginPath();
-      ctx.moveTo(x0, 0); ctx.lineTo(x0, h);
-      ctx.moveTo(x1, 0); ctx.lineTo(x1, h);
-      ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x0, 0); ctx.lineTo(x0, h); ctx.moveTo(x1, 0); ctx.lineTo(x1, h); ctx.stroke();
     }
 
-    // Split markers
-    ctx.strokeStyle = 'rgba(255, 184, 77, 0.7)';
-    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = 'rgba(255, 184, 77, 0.7)'; ctx.setLineDash([4, 4]);
     for (const sp of state.splitPoints) {
       const x = srcTimeToX(sp, w);
       ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
     }
     ctx.setLineDash([]);
 
-    // Active selection
     if (state.selection) {
-      const x0 = srcTimeToX(state.selection.start, w);
-      const x1 = srcTimeToX(state.selection.end, w);
-      const isThisTrack = !state.selection.trackId || state.selection.trackId === trk.id;
-      ctx.fillStyle = isThisTrack ? 'rgba(106, 168, 255, 0.30)' : 'rgba(106, 168, 255, 0.12)';
+      const x0 = srcTimeToX(state.selection.start, w), x1 = srcTimeToX(state.selection.end, w);
+      const isThis = !state.selection.trackId || state.selection.trackId === trk.id;
+      ctx.fillStyle = isThis ? 'rgba(106, 168, 255, 0.30)' : 'rgba(106, 168, 255, 0.12)';
       ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
       ctx.strokeStyle = '#6aa8ff';
       ctx.strokeRect(x0 + 0.5, 0.5, Math.max(2, x1 - x0) - 1, h - 1);
     }
 
-    // Playhead
     const px = srcTimeToX(state.playheadSrc, w);
-    ctx.strokeStyle = '#ffb84d';
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#ffb84d'; ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
     ctx.lineWidth = 1;
   }
@@ -892,64 +1530,46 @@
     for (const trk of visibleTracks) {
       const row = document.querySelector('.track-row[data-track-id="' + trk.id + '"]');
       if (!row) continue;
-      const cv = row.querySelector('canvas');
-      const chips = row.querySelector('.reg-chips');
+      const cv = row.querySelector('canvas'), chips = row.querySelector('.reg-chips');
       if (cv && chips) drawTrackCanvas(cv, chips, trk, w);
     }
   }
 
-  // Drag-select & click-seek on ruler and track waveforms
   function attachWaveInteractions(cv, trackId) {
-    let dragging = false;
-    let anchorSec = 0;
-
+    let dragging = false, anchorSec = 0;
     cv.addEventListener('pointerdown', e => {
       if (e.button !== 0) return;
       const rect = cv.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const sec = xToSrcTime(x, rect.width);
+      anchorSec = xToSrcTime(e.clientX - rect.left, rect.width);
       dragging = true;
-      anchorSec = sec;
-      if (trackId) {
-        state.activeTrackId = trackId;
-        updateTrackSelectionClasses();
-      }
+      if (trackId) { state.activeTrackId = trackId; updateTrackSelectionClasses(); }
       cv.setPointerCapture(e.pointerId);
     });
-
     cv.addEventListener('pointermove', e => {
       if (!dragging) return;
       const rect = cv.getBoundingClientRect();
-      const x = L.clamp(e.clientX - rect.left, 0, rect.width);
-      const sec = xToSrcTime(x, rect.width);
+      const sec = xToSrcTime(L.clamp(e.clientX - rect.left, 0, rect.width), rect.width);
       if (Math.abs(sec - anchorSec) > 0.04) {
         state.selection = { start: Math.min(anchorSec, sec), end: Math.max(anchorSec, sec), trackId: trackId || null };
         updateSelectionButtons();
         drawAllPlayheads();
       }
     });
-
     cv.addEventListener('pointerup', e => {
       if (!dragging) return;
       dragging = false;
       const rect = cv.getBoundingClientRect();
-      const x = L.clamp(e.clientX - rect.left, 0, rect.width);
-      const sec = xToSrcTime(x, rect.width);
+      const sec = xToSrcTime(L.clamp(e.clientX - rect.left, 0, rect.width), rect.width);
       if (Math.abs(sec - anchorSec) <= 0.04) {
-        // Click -> seek playhead
         state.playheadSrc = sec;
         if (state.playing) startPlayback(state.playbackRate);
-        else { drawAllPlayheads(); updateTimeDisplay(); }
+        else { drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); }
       } else {
         state.selection = { start: Math.min(anchorSec, sec), end: Math.max(anchorSec, sec), trackId: trackId || null };
         state.playheadSrc = state.selection.start;
-        updateSelectionButtons();
-        drawAllPlayheads();
-        updateTimeDisplay();
+        updateSelectionButtons(); drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true);
       }
     });
-
-    // Double-click between split markers selects that segment!
     cv.addEventListener('dblclick', e => {
       if (state.splitPoints.length === 0) return;
       const rect = cv.getBoundingClientRect();
@@ -958,9 +1578,7 @@
       for (let i = 0; i < pts.length - 1; i++) {
         if (sec >= pts[i] && sec <= pts[i + 1]) {
           state.selection = { start: pts[i], end: pts[i + 1], trackId: trackId || null };
-          updateSelectionButtons();
-          drawAllPlayheads();
-          break;
+          updateSelectionButtons(); drawAllPlayheads(); break;
         }
       }
     });
@@ -973,9 +1591,6 @@
     $('clearSelBtn').disabled = !hasSel;
   }
 
-  // =========================================================================
-  // Editing Actions (Ripple Cut, Split Marker, Per-Track Mute/Duck)
-  // =========================================================================
   function performRippleCut() {
     if (!state.selection || state.selection.end - state.selection.start < 0.03) return;
     stopPlayback();
@@ -985,7 +1600,7 @@
     state.selection = null;
     rebuildMasterCache(true);
     renderTimeline();
-    toast('Cut out ' + (end - start).toFixed(1) + 's across all tracks');
+    toast('Cut out ' + (end - start).toFixed(1) + 's across all tracks' + (state.cameras.length ? ' & cameras' : ''));
   }
 
   function performSplitMarker() {
@@ -997,7 +1612,7 @@
       state.splitPoints.sort((a, b) => a - b);
     }
     drawAllPlayheads();
-    toast('Added split marker at ' + L.fmtTime(t, true) + ' (double-click between markers to select)');
+    toast('Added split marker at ' + L.fmtTime(t, true));
   }
 
   function performTrackMuteRegion() {
@@ -1022,7 +1637,7 @@
   }
 
   // =========================================================================
-  // Step 3: Visual Card Preview & MP4 / WAV Export
+  // Step 3: Export Preview & MP4 / Multicam MP4 / WAV Rendering
   // =========================================================================
   const BG_PRESETS = {
     midnight: ['#121324', '#2b2548', '#1b1d36'],
@@ -1032,19 +1647,28 @@
     charcoal: ['#1b1b22', '#32323d', '#141419']
   };
 
+  function syncExportModeUI() {
+    const hasCams = state.cameras.length > 0;
+    if (!hasCams) state.exportMode = 'card';
+    const isMulti = hasCams && state.exportMode === 'multicam';
+
+    $('exportModeWrap').hidden = !hasCams;
+    $('exportModeMulti').classList.toggle('on', isMulti);
+    $('exportModeCard').classList.toggle('on', !isMulti);
+    $('cardOnlyBgControls').hidden = isMulti;
+    $('showWaveWrap').hidden = isMulti;
+    $('mcFpsWrap').hidden = !isMulti;
+    $('exportPreviewTitle').textContent = isMulti ? 'Switched Multicam Preview (16:9)' : 'MP4 Video Frame Preview (16:9)';
+    $('exportMp4Btn').textContent = isMulti ? '🎥 Export Multicam MP4' : '🎬 Export MP4';
+  }
+
   function sampleAudioBars(outTime, barCount) {
     const bars = new Float32Array(barCount);
     if (!masterCache || masterCache.left.length === 0) return bars;
-    const sr = masterCache.sampleRate;
-    const Lch = masterCache.left;
-    const Rch = masterCache.right;
-    const center = Math.floor(outTime * sr);
-    const winHalf = Math.floor(sr * 0.12); // ±120 ms window around current time
-    const start = Math.max(0, center - winHalf);
-    const end = Math.min(Lch.length, center + winHalf);
-    const span = Math.max(1, end - start);
-    const step = span / barCount;
-
+    const sr = masterCache.sampleRate, Lch = masterCache.left, Rch = masterCache.right;
+    const center = Math.floor(outTime * sr), winHalf = Math.floor(sr * 0.12);
+    const start = Math.max(0, center - winHalf), end = Math.min(Lch.length, center + winHalf);
+    const step = Math.max(1, end - start) / barCount;
     for (let b = 0; b < barCount; b++) {
       const s0 = Math.floor(start + b * step);
       const s1 = Math.min(Lch.length, Math.max(s0 + 1, Math.floor(start + (b + 1) * step)));
@@ -1052,97 +1676,62 @@
       const stride = Math.max(1, Math.floor((s1 - s0) / 32));
       for (let i = s0; i < s1; i += stride) {
         const v = 0.5 * (Math.abs(Lch[i]) + Math.abs(Rch[i]));
-        sumSq += v * v;
-        cnt++;
+        sumSq += v * v; cnt++;
       }
-      const rms = Math.sqrt(sumSq / Math.max(1, cnt));
-      // Perceptual boost so speech looks lively
-      bars[b] = L.clamp(Math.pow(rms * 3.4, 0.7), 0.04, 1.0);
+      bars[b] = L.clamp(Math.pow(Math.sqrt(sumSq / Math.max(1, cnt)) * 3.4, 0.7), 0.04, 1.0);
     }
     return bars;
   }
 
-  function drawExportFrame(ctx, W, H, outTime) {
+  function drawCardOverlays(ctx, W, H, outTime, allowWaveform) {
     const v = state.visual;
-    // 1. Background
-    const gradColors = BG_PRESETS[v.bgPreset] || BG_PRESETS.midnight;
-    const g = ctx.createLinearGradient(0, 0, W, H);
-    g.addColorStop(0, gradColors[0]);
-    g.addColorStop(0.55, gradColors[1]);
-    g.addColorStop(1, gradColors[2]);
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, W, H);
-
-    if (v.bgImage && v.bgImage.naturalWidth > 0) {
-      const iw = v.bgImage.naturalWidth, ih = v.bgImage.naturalHeight;
-      const scale = v.bgFit === 'fit' ? Math.min(W / iw, H / ih) : Math.max(W / iw, H / ih);
-      const dw = iw * scale, dh = ih * scale;
-      ctx.drawImage(v.bgImage, (W - dw) / 2, (H - dh) / 2, dw, dh);
-      // Subtle readability scrim at bottom when text or waveform is enabled
-      if (v.showText || v.showWaveform) {
-        const scrim = ctx.createLinearGradient(0, H * 0.45, 0, H);
-        scrim.addColorStop(0, 'rgba(10,10,16,0.08)');
-        scrim.addColorStop(1, 'rgba(10,10,16,0.72)');
-        ctx.fillStyle = scrim;
-        ctx.fillRect(0, 0, W, H);
-      }
-    }
-
-    // 2. Logo overlay
+    // Logo overlay
     if (v.logoImage && v.logoImage.naturalWidth > 0) {
       const margin = Math.round(W * 0.04);
       const targetW = Math.round(W * (v.logoSize / 100));
-      const aspect = v.logoImage.naturalHeight / v.logoImage.naturalWidth;
-      const targetH = Math.round(targetW * aspect);
+      const targetH = Math.round(targetW * (v.logoImage.naturalHeight / v.logoImage.naturalWidth));
       let lx = margin, ly = margin;
       if (v.logoPos === 'top-right') { lx = W - targetW - margin; ly = margin; }
       else if (v.logoPos === 'bottom-left') { lx = margin; ly = H - targetH - margin; }
       else if (v.logoPos === 'bottom-right') { lx = W - targetW - margin; ly = H - targetH - margin; }
-      else if (v.logoPos === 'center') { lx = (W - targetW) / 2; ly = (H - targetH) / 2 - (v.showWaveform ? H * 0.06 : 0); }
-
+      else if (v.logoPos === 'center') { lx = (W - targetW) / 2; ly = (H - targetH) / 2 - (allowWaveform && v.showWaveform ? H * 0.06 : 0); }
       ctx.save();
       ctx.globalAlpha = L.clamp(v.logoOpacity / 100, 0.1, 1);
       ctx.drawImage(v.logoImage, lx, ly, targetW, targetH);
       ctx.restore();
     }
 
-    // 3. Episode Title & Subtitle
+    // Episode Title & Subtitle
     if (v.showText) {
       const padX = Math.round(W * 0.06);
-      const baseY = v.showWaveform ? Math.round(H * 0.72) : Math.round(H * 0.84);
+      const hasWave = allowWaveform && v.showWaveform;
+      const baseY = hasWave ? Math.round(H * 0.72) : Math.round(H * 0.88);
       ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.65)';
-      ctx.shadowBlur = Math.round(H * 0.02);
+      ctx.shadowColor = 'rgba(0,0,0,0.72)'; ctx.shadowBlur = Math.round(H * 0.02);
       ctx.fillStyle = '#ffffff';
-      ctx.font = '700 ' + Math.round(H * 0.056) + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif';
+      ctx.font = '700 ' + Math.round(H * 0.046) + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif';
       ctx.textAlign = 'left';
       ctx.fillText(state.title || 'Untitled Episode', padX, baseY, W - padX * 2);
-
       if (state.subtitle) {
-        ctx.fillStyle = 'rgba(233, 233, 241, 0.84)';
-        ctx.font = '400 ' + Math.round(H * 0.030) + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif';
-        ctx.fillText(state.subtitle, padX, baseY + Math.round(H * 0.048), W - padX * 2);
+        ctx.fillStyle = 'rgba(233, 233, 241, 0.86)';
+        ctx.font = '400 ' + Math.round(H * 0.026) + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif';
+        ctx.fillText(state.subtitle, padX, baseY + Math.round(H * 0.040), W - padX * 2);
       }
       ctx.restore();
     }
 
-    // 4. Animated Audio Waveform Bars
-    if (v.showWaveform) {
-      const barCount = 48;
-      const bars = sampleAudioBars(outTime, barCount);
-      const padX = Math.round(W * 0.06);
-      const areaW = W - padX * 2;
-      const centerY = Math.round(H * 0.88);
-      const maxBarH = Math.round(H * 0.09);
+    // Animated Audio Waveform (audio-only card mode)
+    if (allowWaveform && v.showWaveform && outTime != null) {
+      const barCount = 48, bars = sampleAudioBars(outTime, barCount);
+      const padX = Math.round(W * 0.06), areaW = W - padX * 2;
+      const centerY = Math.round(H * 0.88), maxBarH = Math.round(H * 0.09);
       const gap = Math.max(3, Math.round(areaW * 0.006));
       const barW = Math.max(4, (areaW - gap * (barCount - 1)) / barCount);
-
       ctx.save();
       for (let i = 0; i < barCount; i++) {
         const bh = Math.max(4, bars[i] * maxBarH);
         const bx = padX + i * (barW + gap);
-        const ratio = i / (barCount - 1);
-        ctx.fillStyle = ratio < 0.5 ? '#ffb84d' : '#6aa8ff';
+        ctx.fillStyle = (i / (barCount - 1)) < 0.5 ? '#ffb84d' : '#6aa8ff';
         ctx.beginPath();
         if (ctx.roundRect) ctx.roundRect(bx, centerY - bh, barW, bh * 2, barW / 2);
         else ctx.rect(bx, centerY - bh, barW, bh * 2);
@@ -1152,12 +1741,42 @@
     }
   }
 
-  function renderExportPreview() {
+  function drawExportCardFrame(ctx, W, H, outTime) {
+    const v = state.visual;
+    const gradColors = BG_PRESETS[v.bgPreset] || BG_PRESETS.midnight;
+    const g = ctx.createLinearGradient(0, 0, W, H);
+    g.addColorStop(0, gradColors[0]); g.addColorStop(0.55, gradColors[1]); g.addColorStop(1, gradColors[2]);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+    if (v.bgImage && v.bgImage.naturalWidth > 0) {
+      const iw = v.bgImage.naturalWidth, ih = v.bgImage.naturalHeight;
+      const scale = v.bgFit === 'fit' ? Math.min(W / iw, H / ih) : Math.max(W / iw, H / ih);
+      const dw = iw * scale, dh = ih * scale;
+      ctx.drawImage(v.bgImage, (W - dw) / 2, (H - dh) / 2, dw, dh);
+      if (v.showText || v.showWaveform) {
+        const scrim = ctx.createLinearGradient(0, H * 0.45, 0, H);
+        scrim.addColorStop(0, 'rgba(10,10,16,0.08)'); scrim.addColorStop(1, 'rgba(10,10,16,0.72)');
+        ctx.fillStyle = scrim; ctx.fillRect(0, 0, W, H);
+      }
+    }
+    drawCardOverlays(ctx, W, H, outTime, true);
+  }
+
+  async function renderExportPreview() {
     const cv = $('exportPreviewCanvas');
     const ctx = cv.getContext('2d');
-    const t = Number($('previewScrub').value) || 0;
-    $('previewTimeLbl').textContent = L.fmtTime(t, true);
-    drawExportFrame(ctx, cv.width, cv.height, t);
+    const outT = Number($('previewScrub').value) || 0;
+    $('previewTimeLbl').textContent = L.fmtTime(outT, true);
+
+    if (state.cameras.length > 0 && state.exportMode === 'multicam' && masterCache) {
+      const srcT = L.mapOutputToSource(outT, masterCache.segments);
+      const activeCamId = L.getCameraAtTime(state.cameraCuts, srcT, state.cameras[0].id);
+      const cam = state.cameras.find(c => c.id === activeCamId) || state.cameras[0];
+      if (cam) await seekVideo(cam.videoEl, srcT - cam.offsetSec);
+      drawMulticamFrameOnCtx(ctx, cv.width, cv.height, srcT, true);
+    } else {
+      drawExportCardFrame(ctx, cv.width, cv.height, outT);
+    }
   }
 
   function updateExportSummary() {
@@ -1167,9 +1786,10 @@
     if (Number($('previewScrub').value) > masterCache.duration) {
       $('previewScrub').value = String(Math.min(2, masterCache.duration / 2));
     }
-    $('sumInLufs').textContent = masterCache.inputLufs <= -110 ? '—' : masterCache.inputLufs.toFixed(1) + ' LUFS';
-    $('sumOutLufs').textContent = masterCache.outputLufs <= -110 ? '—' : masterCache.outputLufs.toFixed(1) + ' LUFS';
+    $('sumInPeak').textContent = masterCache.inputPeakDb <= -110 ? '—' : masterCache.inputPeakDb.toFixed(1) + ' dBTP';
     $('sumOutPeak').textContent = masterCache.outputPeakDb <= -110 ? '—' : masterCache.outputPeakDb.toFixed(1) + ' dBTP';
+    $('sumMaxGr').textContent = (masterCache.maxGainReductionDb || 0).toFixed(1) + ' dB';
+    $('sumOutLufs').textContent = masterCache.outputLufs <= -110 ? '—' : masterCache.outputLufs.toFixed(1) + ' LUFS';
     const cutSec = Math.max(0, state.duration - masterCache.duration);
     $('sumOutDur').textContent = L.fmtTime(masterCache.duration, true) + (cutSec >= 0.1 ? (' (-' + cutSec.toFixed(1) + 's)') : '');
   }
@@ -1202,18 +1822,10 @@
     const dstFrames = Math.ceil((left.length / srcSr) * dstSr);
     const offline = new OfflineAudioContext(2, dstFrames, dstSr);
     const srcBuf = offline.createBuffer(2, left.length, srcSr);
-    srcBuf.copyToChannel(left, 0);
-    srcBuf.copyToChannel(right, 1);
-    const node = offline.createBufferSource();
-    node.buffer = srcBuf;
-    node.connect(offline.destination);
-    node.start(0);
+    srcBuf.copyToChannel(left, 0); srcBuf.copyToChannel(right, 1);
+    const node = offline.createBufferSource(); node.buffer = srcBuf; node.connect(offline.destination); node.start(0);
     const rendered = await offline.startRendering();
-    return {
-      left: new Float32Array(rendered.getChannelData(0)),
-      right: new Float32Array(rendered.getChannelData(1)),
-      sampleRate: dstSr
-    };
+    return { left: new Float32Array(rendered.getChannelData(0)), right: new Float32Array(rendered.getChannelData(1)), sampleRate: dstSr };
   }
 
   let exportSignal = null;
@@ -1223,15 +1835,16 @@
     rebuildMasterCache(true);
     if (!masterCache || masterCache.duration <= 0) throw new Error('No audio to export.');
 
+    const isMulticam = state.cameras.length > 0 && (opts.mode || state.exportMode) === 'multicam';
     const preset = Number(opts.resolution || state.visual.resolution || 1080);
     const W = preset >= 1080 ? 1920 : 1280;
     const H = preset >= 1080 ? 1080 : 720;
-    const fps = opts.fps || (state.visual.showWaveform ? 15 : 2);
-    const bitrate = preset >= 1080 ? 4_500_000 : 2_500_000;
+    const fps = opts.fps || (isMulticam ? Number(state.visual.multicamFps || 24) : (state.visual.showWaveform ? 15 : 2));
+    const bitrate = preset >= 1080 ? (isMulticam ? 6_500_000 : 4_500_000) : (isMulticam ? 3_500_000 : 2_500_000);
     const total = masterCache.duration;
     const totalFrames = Math.max(1, Math.ceil(total * fps));
     const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
-    const filename = safeName + '.mp4';
+    const filename = safeName + (isMulticam ? ' (Multicam)' : '') + '.mp4';
 
     const onProgress = opts.onProgress || ((p, msg) => {
       $('exportProgWrap').hidden = false;
@@ -1241,12 +1854,11 @@
 
     exportSignal = { cancelled: false };
     const vCodec = (typeof Mp4Muxer !== 'undefined') ? await pickVideoCodec(W, H, fps, bitrate) : null;
-    if (!vCodec) throw new Error('WebCodecs H.264 video encoding is not supported in this browser (try Chrome or Edge).');
-
+    if (!vCodec) throw new Error('WebCodecs H.264 video encoding is not supported in this browser.');
     const aConf = await pickAudioCodec(2, masterCache.sampleRate);
     if (!aConf) throw new Error('WebCodecs AAC/Opus audio encoding is not supported in this browser.');
 
-    onProgress(0.03, 'Preparing normalized audio (' + masterCache.outputLufs.toFixed(1) + ' LUFS)…');
+    onProgress(0.03, 'Preparing clean-limited audio (Peak ' + masterCache.outputPeakDb.toFixed(1) + ' dBTP)…');
     const audioForEnc = await resampleStereoIfNeeded(masterCache.left, masterCache.right, masterCache.sampleRate, aConf.sampleRate);
     if (exportSignal.cancelled) return null;
 
@@ -1260,22 +1872,15 @@
     });
 
     let encErr = null;
-    const vEnc = new VideoEncoder({
-      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-      error: e => { encErr = e; }
-    });
+    const vEnc = new VideoEncoder({ output: (c, m) => muxer.addVideoChunk(c, m), error: e => { encErr = e; } });
     vEnc.configure({ codec: vCodec, width: W, height: H, bitrate, framerate: fps });
 
-    const aEnc = new AudioEncoder({
-      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-      error: e => { encErr = e; }
-    });
+    const aEnc = new AudioEncoder({ output: (c, m) => muxer.addAudioChunk(c, m), error: e => { encErr = e; } });
     aEnc.configure({ codec: aConf.codec, sampleRate: audioForEnc.sampleRate, numberOfChannels: 2, bitrate: 160000 });
 
-    // 1. Encode Audio
+    // 1. Encode Clean-Limited Audio
     onProgress(0.08, 'Encoding podcast audio…');
-    const sr = audioForEnc.sampleRate;
-    const len = audioForEnc.left.length;
+    const sr = audioForEnc.sampleRate, len = audioForEnc.left.length;
     const step = aConf.mux === 'opus' ? 960 : 1024;
     for (let off = 0; off < len; off += step) {
       if (exportSignal.cancelled || encErr) break;
@@ -1284,15 +1889,10 @@
       data.set(audioForEnc.left.subarray(off, off + n), 0);
       data.set(audioForEnc.right.subarray(off, off + n), n);
       const ad = new AudioData({
-        format: 'f32-planar',
-        sampleRate: sr,
-        numberOfFrames: n,
-        numberOfChannels: 2,
-        timestamp: Math.round((off * 1_000_000) / sr),
-        data
+        format: 'f32-planar', sampleRate: sr, numberOfFrames: n, numberOfChannels: 2,
+        timestamp: Math.round((off * 1_000_000) / sr), data
       });
-      aEnc.encode(ad);
-      ad.close();
+      aEnc.encode(ad); ad.close();
       if (aEnc.encodeQueueSize > 16) await new Promise(r => setTimeout(r, 4));
     }
     if (!exportSignal.cancelled && !encErr) await aEnc.flush();
@@ -1301,23 +1901,38 @@
     if (exportSignal.cancelled) { try { vEnc.close(); } catch {} return null; }
     if (encErr) { try { vEnc.close(); } catch {} throw encErr; }
 
-    // 2. Encode Video Frames
+    // 2. Encode Video Frames (Multicam or Audio-Only Visual Card)
     const cv = document.createElement('canvas');
     cv.width = W; cv.height = H;
     const ctx = cv.getContext('2d');
     const frameUs = Math.round(1_000_000 / fps);
     const keyInterval = Math.max(1, Math.round(fps * 2));
+    const t0Perf = performance.now();
 
     for (let f = 0; f < totalFrames; f++) {
       if (exportSignal.cancelled || encErr) break;
-      const t = f / fps;
-      drawExportFrame(ctx, W, H, t);
+      const outT = f / fps;
+      if (isMulticam) {
+        const srcT = L.mapOutputToSource(outT, masterCache.segments);
+        const activeCamId = L.getCameraAtTime(state.cameraCuts, srcT, state.cameras[0].id);
+        const cam = state.cameras.find(c => c.id === activeCamId) || state.cameras[0];
+        if (cam) await seekVideo(cam.videoEl, srcT - cam.offsetSec);
+        drawMulticamFrameOnCtx(ctx, W, H, srcT, true);
+      } else {
+        drawExportCardFrame(ctx, W, H, outT);
+      }
+
       const vf = new VideoFrame(cv, { timestamp: Math.round((f * 1_000_000) / fps), duration: frameUs });
       vEnc.encode(vf, { keyFrame: f % keyInterval === 0 });
       vf.close();
       if (vEnc.encodeQueueSize > 8) await new Promise(r => setTimeout(r, 8));
+
       if (f % 4 === 0 || f === totalFrames - 1) {
-        onProgress(0.18 + 0.80 * ((f + 1) / totalFrames), 'Rendering video ' + L.fmtTime(t) + ' / ' + L.fmtTime(total) + '…');
+        const frac = (f + 1) / totalFrames;
+        const elapsedSec = (performance.now() - t0Perf) / 1000;
+        const etaSec = frac > 0.05 ? Math.max(0, (elapsedSec / frac) - elapsedSec) : 0;
+        const etaTxt = etaSec >= 1 ? (' · ~' + Math.ceil(etaSec) + 's left') : '';
+        onProgress(0.18 + 0.80 * frac, 'Rendering ' + L.fmtTime(outT) + ' / ' + L.fmtTime(total) + etaTxt + '…');
         await new Promise(r => setTimeout(r, 0));
       }
     }
@@ -1326,14 +1941,13 @@
     if (encErr) { try { vEnc.close(); } catch {} throw encErr; }
 
     onProgress(0.99, 'Finalizing MP4…');
-    await vEnc.flush();
-    vEnc.close();
+    await vEnc.flush(); vEnc.close();
     muxer.finalize();
 
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
     if (!opts.noDownload) triggerDownload(blob, filename);
     onProgress(1, 'Done! Downloaded ' + filename);
-    return { blob, filename, width: W, height: H, fps, duration: total, videoCodec: vCodec, audioCodec: aConf.codec };
+    return { blob, filename, width: W, height: H, fps, duration: total, mode: isMulticam ? 'multicam' : 'card', videoCodec: vCodec, audioCodec: aConf.codec };
   }
 
   function exportWav(opts) {
@@ -1346,23 +1960,20 @@
     const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
     const filename = safeName + '.wav';
     if (!opts.noDownload) triggerDownload(blob, filename);
-    toast('Downloaded ' + filename + ' (' + bits + '-bit ' + (masterCache.sampleRate / 1000) + ' kHz, ' + masterCache.outputLufs.toFixed(1) + ' LUFS)');
+    toast('Downloaded ' + filename + ' (' + bits + '-bit, Peak ' + masterCache.outputPeakDb.toFixed(1) + ' dBTP)');
     return { blob, filename, bitDepth: bits, sampleRate: masterCache.sampleRate, duration: masterCache.duration };
   }
 
   function triggerDownload(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
   // =========================================================================
-  // Project Save / Load (.podcast.json)
+  // Project Save / Load (.podcast.json v2 + v1 compat)
   // =========================================================================
   function saveProject() {
     const json = L.serializeProject(state);
@@ -1372,26 +1983,28 @@
   }
 
   function applyLoadedProject(proj) {
-    state.title = proj.title;
-    state.subtitle = proj.subtitle;
+    state.title = proj.title; state.subtitle = proj.subtitle;
     $('titleInput').value = state.title;
     $('exportTitleInput').value = state.title;
     $('exportSubtitleInput').value = state.subtitle;
     state.cuts = L.normalizeCuts(proj.cuts, state.duration);
     state.mastering = Object.assign({}, state.mastering, proj.mastering);
     state.visual = Object.assign({}, state.visual, proj.visual);
+    if (proj.cameraCuts && proj.cameraCuts.length) state.cameraCuts = proj.cameraCuts;
+    if (proj.micToCam) state.micToCam = Object.assign({}, proj.micToCam);
+    if (proj.autoSwitch) state.autoSwitch = Object.assign({}, state.autoSwitch, proj.autoSwitch);
 
     for (const saved of proj.tracks) {
       const trk = state.tracks.find(t => t.id === saved.id) || state.tracks.find(t => t.name === saved.name);
       if (trk) {
-        trk.name = saved.name;
-        trk.muted = saved.muted;
-        trk.solo = saved.solo;
-        trk.hidden = saved.hidden;
-        trk.gainDb = saved.gainDb;
-        trk.autoLevel = saved.autoLevel;
+        trk.name = saved.name; trk.muted = saved.muted; trk.solo = saved.solo;
+        trk.hidden = saved.hidden; trk.gainDb = saved.gainDb; trk.autoLevel = saved.autoLevel;
         trk.regions = saved.regions || [];
       }
+    }
+    for (const sc of (proj.cameras || [])) {
+      const cam = state.cameras.find(c => c.id === sc.id || c.filename === sc.filename);
+      if (cam) { cam.name = sc.name; cam.offsetSec = sc.offsetSec; cam.fit = sc.fit; }
     }
     syncMasteringControls();
     syncVisualControls();
@@ -1401,10 +2014,13 @@
   }
 
   function syncMasteringControls() {
-    $('targetLufsSel').value = String(state.mastering.targetLufs);
+    $('masterModeSel').value = state.mastering.masterMode || 'limiter';
+    $('makeupSlider').value = String(state.mastering.makeupDb || 0);
+    $('makeupVal').textContent = (state.mastering.makeupDb >= 0 ? '+' : '') + Number(state.mastering.makeupDb || 0).toFixed(1) + ' dB';
+    $('ceilingSel').value = Number(state.mastering.truePeakCeilingDb ?? -1.0).toFixed(1);
+    $('targetLufsSel').value = String(state.mastering.targetLufs || -16);
+    $('targetLufsWrap').hidden = state.mastering.masterMode !== 'lufs';
     $('hpfChk').checked = !!state.mastering.highPass80;
-    $('levelerChk').checked = !!state.mastering.speechLeveler;
-    $('normChk').checked = !!state.mastering.normalize;
   }
 
   function syncVisualControls() {
@@ -1420,6 +2036,7 @@
     $('showTextChk').checked = !!state.visual.showText;
     $('showWaveChk').checked = !!state.visual.showWaveform;
     $('mp4ResSel').value = String(state.visual.resolution);
+    $('mcFpsSel').value = String(state.visual.multicamFps || 24);
   }
 
   // =========================================================================
@@ -1428,65 +2045,36 @@
   function loadImageFile(file, cb) {
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => cb(img);
-      img.src = reader.result;
-    };
+    reader.onload = () => { const img = new Image(); img.onload = () => cb(img); img.src = reader.result; };
     reader.readAsDataURL(file);
   }
 
   function init() {
-    // Top bar & stepper
-    $('titleInput').oninput = e => {
-      state.title = e.target.value;
-      $('exportTitleInput').value = state.title;
-      if (state.step === 'export') renderExportPreview();
-    };
-    $('exportTitleInput').oninput = e => {
-      state.title = e.target.value;
-      $('titleInput').value = state.title;
-      renderExportPreview();
-    };
-    $('exportSubtitleInput').oninput = e => {
-      state.subtitle = e.target.value;
-      renderExportPreview();
-    };
+    $('titleInput').oninput = e => { state.title = e.target.value; $('exportTitleInput').value = state.title; if (state.step === 'export') renderExportPreview(); };
+    $('exportTitleInput').oninput = e => { state.title = e.target.value; $('titleInput').value = state.title; renderExportPreview(); };
+    $('exportSubtitleInput').oninput = e => { state.subtitle = e.target.value; renderExportPreview(); };
 
-    for (const btn of document.querySelectorAll('.step-btn')) {
-      btn.onclick = () => setStep(btn.dataset.step);
-    }
+    for (const btn of document.querySelectorAll('.step-btn')) btn.onclick = () => setStep(btn.dataset.step);
     $('goToEditBtn').onclick = () => setStep('edit');
     $('goToExportBtn').onclick = () => setStep('export');
 
-    // Save / Load Project
     $('saveProjBtn').onclick = saveProject;
     $('loadProjBtn').onclick = () => $('loadProjInput').click();
     $('loadProjInput').onchange = async e => {
-      const f = e.target.files[0];
-      e.target.value = '';
+      const f = e.target.files[0]; e.target.value = '';
       if (!f) return;
       try {
         const proj = L.deserializeProject(await f.text());
-        if (state.tracks.length > 0) {
-          pushUndo();
-          applyLoadedProject(proj);
-          toast('Loaded project settings & edits from ' + f.name);
-        } else {
-          pendingProjectSettings = proj;
-          toast('Project queued — now import the audio file(s) to apply your edits');
-        }
-      } catch (err) {
-        toast('Could not load project: ' + err.message);
-      }
+        if (state.tracks.length > 0) { pushUndo(); applyLoadedProject(proj); toast('Loaded project from ' + f.name); }
+        else { pendingProjectSettings = proj; toast('Project queued — import audio file(s) to apply'); }
+      } catch (err) { toast('Could not load project: ' + err.message); }
     };
 
-    // Help modal
     $('helpBtn').onclick = () => { $('helpModal').hidden = false; };
     $('helpCloseBtn').onclick = () => { $('helpModal').hidden = true; };
     $('helpModal').onclick = e => { if (e.target === $('helpModal')) $('helpModal').hidden = true; };
 
-    // Step 1: Import drop zone & buttons
+    // Step 1: Audio & Camera Dropzones
     const dz = $('dropZone');
     dz.onclick = () => $('audioFileInput').click();
     dz.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('audioFileInput').click(); } };
@@ -1494,10 +2082,22 @@
     dz.ondragleave = () => dz.classList.remove('dragover');
     dz.ondrop = e => { e.preventDefault(); dz.classList.remove('dragover'); handleFiles(e.dataTransfer.files); };
     $('chooseFilesBtn').onclick = () => $('audioFileInput').click();
-    $('audioFileInput').onchange = e => { handleFiles(e.target.files); e.target.value = ''; };
-    $('loadDemoBtn').onclick = loadDemoEpisode;
+    $('audioFileInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleFiles(files); };
 
-    // Step 2: Transport & Edit tools
+    const cdz = $('camDropZone');
+    cdz.onclick = () => $('camFileInput').click();
+    cdz.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('camFileInput').click(); } };
+    cdz.ondragover = e => { e.preventDefault(); cdz.classList.add('dragover'); };
+    cdz.ondragleave = () => cdz.classList.remove('dragover');
+    cdz.ondrop = e => { e.preventDefault(); cdz.classList.remove('dragover'); handleCameraFiles(e.dataTransfer.files); };
+    $('chooseCamsBtn').onclick = () => $('camFileInput').click();
+    $('camFileInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleCameraFiles(files); };
+
+    $('loadDemoBtn').onclick = loadDemoEpisode;
+    $('loadMulticamDemoBtn').onclick = loadMulticamDemo;
+    $('syncAllBtnStep1').onclick = syncAllCameras;
+
+    // Step 2: Transport, Edit & Multicam buttons
     $('playBtn').onclick = togglePlay;
     $('skipBackBtn').onclick = () => seekByOutputDelta(-5);
     $('skipFwdBtn').onclick = () => seekByOutputDelta(5);
@@ -1508,50 +2108,71 @@
     $('undoBtn').onclick = undo;
     $('redoBtn').onclick = redo;
 
-    $('mixModeMulti').onclick = () => {
-      state.mixMode = 'multi';
-      $('mixModeMulti').classList.add('on');
-      $('mixModeMain').classList.remove('on');
-      rebuildMasterCache(true);
-    };
-    $('mixModeMain').onclick = () => {
-      state.mixMode = 'main';
-      $('mixModeMain').classList.add('on');
-      $('mixModeMulti').classList.remove('on');
-      rebuildMasterCache(true);
-    };
-
-    $('showUnusedChk').onchange = e => {
-      state.showUnused = e.target.checked;
-      renderTimeline();
-    };
-
-    $('zoomSlider').oninput = e => {
-      state.zoom = Number(e.target.value) || 1;
-      renderTimeline();
-    };
-
+    $('mixModeMulti').onclick = () => { state.mixMode = 'multi'; $('mixModeMulti').classList.add('on'); $('mixModeMain').classList.remove('on'); rebuildMasterCache(true); };
+    $('mixModeMain').onclick = () => { state.mixMode = 'main'; $('mixModeMain').classList.add('on'); $('mixModeMulti').classList.remove('on'); rebuildMasterCache(true); };
+    $('showUnusedChk').onchange = e => { state.showUnused = e.target.checked; renderTimeline(); };
+    $('zoomSlider').oninput = e => { state.zoom = Number(e.target.value) || 1; renderTimeline(); };
     $('timelineWrap').addEventListener('wheel', e => {
       if (e.metaKey || e.ctrlKey) {
         e.preventDefault();
-        const delta = e.deltaY < 0 ? 1 : -1;
-        state.zoom = L.clamp(state.zoom + delta * 1, 1, 20);
+        state.zoom = L.clamp(state.zoom + (e.deltaY < 0 ? 1 : -1), 1, 20);
         $('zoomSlider').value = String(state.zoom);
         renderTimeline();
       }
     }, { passive: false });
 
-    // Ruler interactions & scroll sync
     $('rulerScroll').onscroll = () => syncHorizontalScroll($('rulerScroll').scrollLeft);
+    $('camLaneScroll').onscroll = () => syncHorizontalScroll($('camLaneScroll').scrollLeft);
     attachWaveInteractions($('rulerCanvas'), null);
 
-    // Loudness controls
+    // Clean Limiter Dynamics controls
+    $('masterModeSel').onchange = e => {
+      pushUndo();
+      state.mastering.masterMode = e.target.value;
+      $('targetLufsWrap').hidden = state.mastering.masterMode !== 'lufs';
+      rebuildMasterCache(true);
+    };
+    $('makeupSlider').oninput = e => {
+      state.mastering.makeupDb = Number(e.target.value) || 0;
+      $('makeupVal').textContent = (state.mastering.makeupDb >= 0 ? '+' : '') + state.mastering.makeupDb.toFixed(1) + ' dB';
+      rebuildMasterCache(false);
+    };
+    $('makeupSlider').onchange = () => { pushUndo(); };
+    $('matchPeakBtn').onclick = () => {
+      if (!masterCache || masterCache.inputPeakDb <= -110) return;
+      pushUndo();
+      const targetGain = L.clamp((state.mastering.truePeakCeilingDb || -1.0) - masterCache.inputPeakDb, -12, 12);
+      state.mastering.makeupDb = Math.round(targetGain * 2) / 2;
+      syncMasteringControls();
+      rebuildMasterCache(true);
+      toast('Matched peak headroom cleanly (' + (state.mastering.makeupDb >= 0 ? '+' : '') + state.mastering.makeupDb.toFixed(1) + ' dB)');
+    };
+    $('ceilingSel').onchange = e => { pushUndo(); state.mastering.truePeakCeilingDb = Number(e.target.value); rebuildMasterCache(true); };
     $('targetLufsSel').onchange = e => { pushUndo(); state.mastering.targetLufs = Number(e.target.value); rebuildMasterCache(true); };
     $('hpfChk').onchange = e => { pushUndo(); state.mastering.highPass80 = e.target.checked; rebuildMasterCache(true); };
-    $('levelerChk').onchange = e => { pushUndo(); state.mastering.speechLeveler = e.target.checked; rebuildMasterCache(true); };
-    $('normChk').onchange = e => { pushUndo(); state.mastering.normalize = e.target.checked; rebuildMasterCache(true); };
 
-    // Step 3: Visual card controls
+    // Multicam buttons
+    $('syncAllBtn').onclick = syncAllCameras;
+    $('autoSwitchToggleBtn').onclick = () => {
+      const p = $('autoSwitchPanel');
+      p.hidden = !p.hidden;
+      if (!p.hidden) refreshAutoSwitchMicMap();
+    };
+    $('closeAutoSwitchBtn').onclick = () => { $('autoSwitchPanel').hidden = true; };
+    $('runAutoSwitchBtn').onclick = runAutoSwitch;
+    $('resetCamCutsBtn').onclick = () => {
+      if (state.cameras.length === 0) return;
+      pushUndo();
+      state.cameraCuts = [{ id: L.uid('cc'), start: 0, camId: state.cameras[0].id }];
+      renderCamLane();
+      updateMulticamMonitors(false);
+      toast('Reset camera cuts to Cam 1');
+    };
+
+    // Step 3: Export controls
+    $('exportModeMulti').onclick = () => { state.exportMode = 'multicam'; syncExportModeUI(); renderExportPreview(); };
+    $('exportModeCard').onclick = () => { state.exportMode = 'card'; syncExportModeUI(); renderExportPreview(); };
+
     for (const sw of document.querySelectorAll('#bgPresets .swatch')) {
       sw.onclick = () => {
         state.visual.bgPreset = sw.dataset.preset;
@@ -1560,76 +2181,48 @@
       };
     }
     $('bgUploadBtn').onclick = () => $('bgFileInput').click();
-    $('bgFileInput').onchange = e => {
-      loadImageFile(e.target.files[0], img => {
-        state.visual.bgImage = img;
-        $('bgClearBtn').hidden = false;
-        renderExportPreview();
-      });
-      e.target.value = '';
-    };
+    $('bgFileInput').onchange = e => { loadImageFile(e.target.files[0], img => { state.visual.bgImage = img; $('bgClearBtn').hidden = false; renderExportPreview(); }); e.target.value = ''; };
     $('bgClearBtn').onclick = () => { state.visual.bgImage = null; $('bgClearBtn').hidden = true; renderExportPreview(); };
     $('bgFitSel').onchange = e => { state.visual.bgFit = e.target.value; renderExportPreview(); };
 
     $('logoUploadBtn').onclick = () => $('logoFileInput').click();
-    $('logoFileInput').onchange = e => {
-      loadImageFile(e.target.files[0], img => {
-        state.visual.logoImage = img;
-        $('logoClearBtn').hidden = false;
-        renderExportPreview();
-      });
-      e.target.value = '';
-    };
+    $('logoFileInput').onchange = e => { loadImageFile(e.target.files[0], img => { state.visual.logoImage = img; $('logoClearBtn').hidden = false; renderExportPreview(); }); e.target.value = ''; };
     $('logoClearBtn').onclick = () => { state.visual.logoImage = null; $('logoClearBtn').hidden = true; renderExportPreview(); };
     $('logoPosSel').onchange = e => { state.visual.logoPos = e.target.value; renderExportPreview(); };
     $('logoSizeSlider').oninput = e => { state.visual.logoSize = Number(e.target.value); $('logoSizeVal').textContent = state.visual.logoSize + '%'; renderExportPreview(); };
     $('logoOpacitySlider').oninput = e => { state.visual.logoOpacity = Number(e.target.value); $('logoOpacityVal').textContent = state.visual.logoOpacity + '%'; renderExportPreview(); };
-
     $('showTextChk').onchange = e => { state.visual.showText = e.target.checked; renderExportPreview(); };
     $('showWaveChk').onchange = e => { state.visual.showWaveform = e.target.checked; renderExportPreview(); };
     $('previewScrub').oninput = renderExportPreview;
     $('mp4ResSel').onchange = e => { state.visual.resolution = Number(e.target.value); };
+    $('mcFpsSel').onchange = e => { state.visual.multicamFps = Number(e.target.value); };
     $('wavBitSel').onchange = e => { state.visual.wavBitDepth = Number(e.target.value); };
 
-    // Export Buttons
     $('exportMp4Btn').onclick = async () => {
-      $('exportMp4Btn').disabled = true;
-      $('exportWavBtn').disabled = true;
+      $('exportMp4Btn').disabled = true; $('exportWavBtn').disabled = true;
       try {
         const res = await exportMp4();
         if (res) toast('Exported ' + res.filename + ' (' + res.width + '×' + res.height + ')');
-      } catch (err) {
-        console.error(err);
-        toast('MP4 export failed: ' + err.message);
-      } finally {
-        $('exportMp4Btn').disabled = false;
-        $('exportWavBtn').disabled = false;
-      }
+      } catch (err) { console.error(err); toast('MP4 export failed: ' + err.message); }
+      finally { $('exportMp4Btn').disabled = false; $('exportWavBtn').disabled = false; }
     };
-    $('exportCancelBtn').onclick = () => {
-      if (exportSignal) {
-        exportSignal.cancelled = true;
-        $('exportProgText').textContent = 'Cancelling…';
-      }
-    };
-    $('exportWavBtn').onclick = () => {
-      try { exportWav(); } catch (err) { toast('WAV export failed: ' + err.message); }
-    };
+    $('exportCancelBtn').onclick = () => { if (exportSignal) { exportSignal.cancelled = true; $('exportProgText').textContent = 'Cancelling…'; } };
+    $('exportWavBtn').onclick = () => { try { exportWav(); } catch (err) { toast('WAV export failed: ' + err.message); } };
 
-    // Keyboard shortcuts
+    // Keyboard shortcuts (including live 1-5 multicam switching!)
     window.addEventListener('keydown', e => {
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) redo(); else undo();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
-        e.preventDefault(); redo(); return;
-      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
       if (state.step !== 'edit') return;
+
+      // Live 1-5 camera switching!
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && /^[1-5]$/.test(e.key) && state.cameras.length > 0) {
+        const idx = Number(e.key) - 1;
+        if (state.cameras[idx]) { e.preventDefault(); recordCameraSwitch(state.cameras[idx].id); return; }
+      }
 
       if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
       else if (e.key === 'k' || e.key === 'K') { e.preventDefault(); stopPlayback(); }
@@ -1647,42 +2240,45 @@
       if (state.step === 'edit' && state.tracks.length > 0) renderTimeline();
     });
 
-    // Register Service Worker
     if ('serviceWorker' in navigator && /^https?:/.test(location.protocol)) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }
 
-    // Expose clean test / automation API
     window.__podcastStudio = {
       getState: () => ({
-        step: state.step,
-        title: state.title,
-        duration: state.duration,
-        sampleRate: state.sampleRate,
-        sourceInfo: state.sourceInfo,
+        step: state.step, title: state.title, duration: state.duration, sampleRate: state.sampleRate,
+        sourceInfo: state.sourceInfo, mastering: state.mastering, exportMode: state.exportMode,
         tracks: state.tracks.map(t => ({
           id: t.id, name: t.name, muted: t.muted, solo: t.solo, hidden: t.hidden,
-          isSilent: t.isSilent, isMainMix: t.isMainMix, gainDb: t.gainDb, autoLevel: t.autoLevel,
-          regions: t.regions
+          isSilent: t.isSilent, isMainMix: t.isMainMix, gainDb: t.gainDb, autoLevel: t.autoLevel, regions: t.regions
         })),
         cuts: state.cuts,
+        cameras: state.cameras.map(c => ({
+          id: c.id, name: c.name, width: c.width, height: c.height, duration: c.duration,
+          offsetSec: c.offsetSec, syncConfidence: c.syncConfidence, trueDemoOffsetSec: c.trueDemoOffsetSec
+        })),
+        cameraCuts: state.cameraCuts,
         activeTrackId: state.activeTrackId,
-        selection: state.selection,
-        mastering: state.mastering,
+        playheadSrc: state.playheadSrc,
         masterMetrics: masterCache ? {
-          duration: masterCache.duration,
-          inputLufs: masterCache.inputLufs,
-          outputLufs: masterCache.outputLufs,
-          inputPeakDb: masterCache.inputPeakDb,
-          outputPeakDb: masterCache.outputPeakDb
+          duration: masterCache.duration, inputLufs: masterCache.inputLufs, outputLufs: masterCache.outputLufs,
+          inputPeakDb: masterCache.inputPeakDb, outputPeakDb: masterCache.outputPeakDb,
+          maxGainReductionDb: masterCache.maxGainReductionDb
         } : null
       }),
       setSelection: (start, end, trackId) => {
         state.selection = { start, end, trackId: trackId || state.activeTrackId };
         if (trackId) state.activeTrackId = trackId;
-        updateSelectionButtons();
-        drawAllPlayheads();
+        updateSelectionButtons(); drawAllPlayheads();
       },
+      setPlayhead: (sec) => {
+        state.playheadSrc = L.clamp(sec, 0, state.duration);
+        drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true);
+      },
+      loadMulticamDemo,
+      syncAllCameras,
+      runAutoSwitch,
+      switchCamera: recordCameraSwitch,
       exportMp4,
       exportWav
     };

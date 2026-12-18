@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio">🎙</span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v1.0</span>
+    <span class="pill ver" id="verPill">v2.0</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -37,25 +37,41 @@
     <section id="viewImport" class="view">
       <div class="import-wrap">
         <div class="import-hero">
-          <h1>Edit podcasts cleanly in your browser</h1>
-          <p class="muted">Drop a <strong>RØDECaster Pro II PolyWAV</strong> (14, 16, or 20 channels), multiple individual mic WAVs, or a regular stereo/mono audio file. Everything stays 100% private on your computer.</p>
+          <h1>Edit audio &amp; multicam podcasts cleanly in your browser</h1>
+          <p class="muted">Drop a <strong>RØDECaster Pro II PolyWAV</strong> (14, 16, or 20 ch), multiple mic WAVs, or stereo audio — and optionally add up to <strong>5 camera angles</strong> (Sony FX3, Canon, iPhone, mixed HD/4K). 100% private &amp; local.</p>
         </div>
 
-        <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Drop audio files or click to choose">
-          <div class="drop-icon">🎚️</div>
-          <div class="drop-title">Drop podcast audio here</div>
-          <div class="drop-sub muted">or click to browse · Supports PolyWAV (16/24-bit 48 kHz), WAV, MP3, M4A, FLAC, OGG</div>
-          <div class="drop-badges">
-            <span class="pill">RØDECaster Pro II 14/16/20-ch</span>
-            <span class="pill">Multiple Mic WAVs</span>
-            <span class="pill">Stereo / Mono</span>
+        <div class="import-grid">
+          <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Drop audio files or click to choose">
+            <div class="drop-icon">🎚️</div>
+            <div class="drop-title">1. Master Audio (Required)</div>
+            <div class="drop-sub muted">RØDECaster Pro II PolyWAV, multiple mic WAVs, or stereo WAV/MP3/M4A/FLAC</div>
+            <div class="drop-badges">
+              <span class="pill">14/16/20-ch PolyWAV</span>
+              <span class="pill">Multi-WAV</span>
+              <span class="pill">Stereo</span>
+            </div>
+            <input id="audioFileInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" multiple hidden>
           </div>
-          <input id="audioFileInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" multiple hidden>
+
+          <div id="camDropZone" class="drop-zone cam-zone" tabindex="0" role="button" aria-label="Drop camera video files or click to choose">
+            <div class="drop-icon">🎥</div>
+            <div class="drop-title">2. Cameras (Optional · up to 5)</div>
+            <div class="drop-sub muted">Drop MP4, MOV, or WebM clips from Sony, Canon, or iPhone — auto-synced to master audio</div>
+            <div class="drop-badges">
+              <span class="pill">Mixed HD / 4K</span>
+              <span class="pill">Auto Waveform Sync</span>
+              <span class="pill">Live 1–5 Switch</span>
+            </div>
+            <input id="camFileInput" type="file" accept="video/*,.mp4,.mov,.webm" multiple hidden>
+          </div>
         </div>
 
         <div class="import-actions">
           <button id="chooseFilesBtn" class="primary">📁 Choose Audio File(s)</button>
-          <button id="loadDemoBtn">🎧 Load Demo Episode</button>
+          <button id="chooseCamsBtn">📹 Add Camera Clip(s)</button>
+          <button id="loadDemoBtn">🎧 Load Audio Demo</button>
+          <button id="loadMulticamDemoBtn" class="accent2">🎬 Load Multicam Demo (3 Cams)</button>
         </div>
 
         <div id="importProgress" class="import-progress" hidden>
@@ -73,6 +89,17 @@
           </div>
           <div id="summaryNotes" class="summary-notes"></div>
         </div>
+
+        <div id="camImportSection" class="card" hidden>
+          <div class="summary-head" style="margin-bottom:12px">
+            <div>
+              <h2 style="margin:0">Loaded Camera Angles (<span id="camCountLbl">0</span>/5)</h2>
+              <div class="muted" style="font-size:12px">Auto-sync aligns every camera's scratch audio to your master track.</div>
+            </div>
+            <button id="syncAllBtnStep1" class="accent2">🔄 Sync All Cameras</button>
+          </div>
+          <div id="camCardsGrid" class="cam-cards-grid"></div>
+        </div>
       </div>
     </section>
 
@@ -89,7 +116,7 @@
         <div class="tool-sep"></div>
 
         <div class="tool-group">
-          <button id="cutBtn" title="Ripple-cut selected range across all tracks (Delete / Backspace)" disabled>✂ Cut out</button>
+          <button id="cutBtn" title="Ripple-cut selected range across all tracks &amp; cameras (Delete / Backspace)" disabled>✂ Cut out</button>
           <button id="splitBtn" title="Add split marker at playhead (B)">┃ Split</button>
           <button id="muteRegBtn" title="Silence or duck selected range on the active track only (M)" disabled>🔇 Silence on track</button>
           <select id="muteDepthSel" title="Silence / duck depth for per-track regions" aria-label="Per-track silence depth">
@@ -125,33 +152,99 @@
         </div>
       </div>
 
+      <!-- Clean Transparent Limiter Dynamics Bar -->
       <div class="loudness-bar">
-        <div class="loudness-badge" id="lufsBadge" title="Live ITU-R BS.1770-4 / EBU R128 loudness measurement">
+        <div class="loudness-badge" id="lufsBadge" title="True-Peak Limiter &amp; Read-Only LUFS Meter">
           <span class="dot"></span>
-          <span id="lufsText">Measuring loudness…</span>
+          <span id="lufsText">Peak: — · GR: 0.0 dB · — LUFS</span>
         </div>
         <div class="spacer"></div>
-        <label class="inline-ctrl">
+        <label class="inline-ctrl" title="Master dynamics mode — Clean Limiter preserves authentic sound with zero distortion">
+          <span class="muted">Dynamics</span>
+          <select id="masterModeSel" aria-label="Master dynamics mode">
+            <option value="limiter" selected>Clean Limiter (Default)</option>
+            <option value="peak">Gentle Peak Normalize</option>
+            <option value="lufs">LUFS Target (Opt-in)</option>
+          </select>
+        </label>
+        <label class="inline-ctrl" id="makeupWrap" title="Clean input trim / makeup gain before limiter (-12 to +18 dB)">
+          <span class="muted">Gain</span>
+          <input id="makeupSlider" type="range" min="-12" max="18" step="0.5" value="0" style="width:80px">
+          <span id="makeupVal" class="mono" style="min-width:44px">+0.0 dB</span>
+        </label>
+        <button id="matchPeakBtn" title="Cleanly adjust Gain so the loudest peak sits right at the limiter ceiling (no compression)">Match Peak</button>
+        <label class="inline-ctrl" title="True-Peak brickwall limiter ceiling">
+          <span class="muted">Ceiling</span>
+          <select id="ceilingSel" aria-label="True-Peak ceiling">
+            <option value="-1.0" selected>-1.0 dBTP</option>
+            <option value="-0.5">-0.5 dBTP</option>
+            <option value="-2.0">-2.0 dBTP</option>
+          </select>
+        </label>
+        <label class="inline-ctrl" id="targetLufsWrap" hidden>
           <span class="muted">Target</span>
           <select id="targetLufsSel" aria-label="Target loudness">
-            <option value="-16" selected>-16 LUFS (Podcast Stereo)</option>
+            <option value="-16" selected>-16 LUFS (Stereo)</option>
             <option value="-14">-14 LUFS (YouTube)</option>
-            <option value="-19">-19 LUFS (Podcast Mono)</option>
+            <option value="-19">-19 LUFS (Mono)</option>
           </select>
         </label>
         <label class="chk" title="Removes low-end mic rumble and table bumps below 80 Hz">
-          <input type="checkbox" id="hpfChk" checked> 80 Hz Rumble Filter
-        </label>
-        <label class="chk" title="Gently evens out loud laughs and quiet sentences">
-          <input type="checkbox" id="levelerChk" checked> Speech Leveler
-        </label>
-        <label class="chk" title="Applies broadcast loudness normalization &amp; -1.0 dBTP limiter">
-          <input type="checkbox" id="normChk" checked> Auto-Loudness
+          <input type="checkbox" id="hpfChk" checked> 80 Hz HPF
         </label>
       </div>
 
+      <!-- Phase 2: Multicam Monitor & Live 1-5 Switcher Panel -->
+      <div id="multicamPanel" class="multicam-panel" hidden>
+        <div class="mc-top">
+          <div class="mc-pgm-col">
+            <div class="mc-pgm-frame">
+              <canvas id="pgmCanvas" width="640" height="360"></canvas>
+              <div id="pgmBadge" class="pgm-badge">PGM · CAM 1</div>
+            </div>
+          </div>
+          <div class="mc-mv-col">
+            <div class="mc-bar">
+              <span class="mc-title">🎥 Multicam Switcher</span>
+              <span class="muted" style="font-size:12px">Press <kbd>1</kbd>–<kbd>5</kbd> (or click a camera) while playing or paused to record cuts</span>
+              <div class="spacer"></div>
+              <button id="syncAllBtn" class="accent2" title="Auto-align all cameras to master audio via waveform correlation">🔄 Auto-Sync All</button>
+              <button id="autoSwitchToggleBtn" title="Automatically switch cameras from RØDECaster mic activity">🤖 Auto-Switch from Mics</button>
+            </div>
+            <div id="multiviewGrid" class="multiview-grid"></div>
+          </div>
+        </div>
+
+        <!-- Collapsible Auto-Switch from Mics Drawer -->
+        <div id="autoSwitchPanel" class="autoswitch-panel" hidden>
+          <div class="autoswitch-head">
+            <strong>🤖 Multitrack Auto-Camera Switching (RØDECaster Mic → Camera)</strong>
+            <div class="spacer"></div>
+            <button id="runAutoSwitchBtn" class="primary">✨ Generate Camera Cuts</button>
+            <button id="closeAutoSwitchBtn" aria-label="Close">✕</button>
+          </div>
+          <div class="autoswitch-body">
+            <div id="micMapRows" class="mic-map-rows"></div>
+            <div class="autoswitch-opts">
+              <label class="inline-ctrl"><span class="muted">Wide / Safety Cam</span>
+                <select id="wideCamSel"></select>
+              </label>
+              <label class="inline-ctrl"><span class="muted">Min Hold (s)</span>
+                <input id="minHoldInput" type="number" min="0.5" max="15" step="0.5" value="2.5" style="width:66px">
+              </label>
+              <label class="inline-ctrl"><span class="muted">Activity Threshold (dB)</span>
+                <input id="threshDbInput" type="number" min="-65" max="-15" step="2" value="-42" style="width:66px">
+              </label>
+              <label class="inline-ctrl"><span class="muted">Overlap → Wide (s)</span>
+                <input id="overlapSecInput" type="number" min="0.3" max="5" step="0.1" value="1.0" style="width:66px">
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="edit-hint muted" id="editHint">
-        💡 <strong>Tip:</strong> Drag on any waveform to select a region, then press <code>Delete</code> to ripple-cut across all tracks, or <code>M</code> to silence a cough on the selected track only. Click any red cut or amber mute block to remove it.
+        💡 <strong>Tip:</strong> Drag on any waveform to select a region, then press <code>Delete</code> to ripple-cut across all tracks (and cameras), or <code>M</code> to silence a cough on the selected track only. With cameras loaded, press <code>1</code>–<code>5</code> to switch angles live.
       </div>
 
       <div id="timelineWrap" class="timeline-wrap">
@@ -165,6 +258,19 @@
             <div id="cutChips" class="cut-chips"></div>
           </div>
         </div>
+
+        <!-- Camera Cuts Lane (visible when cameras loaded) -->
+        <div id="camLaneRow" class="cam-lane-row" hidden>
+          <div class="cam-lane-head">
+            <span>🎥 Camera Cuts</span>
+            <span id="camCutCountPill" class="pill">1 angle</span>
+            <button id="resetCamCutsBtn" class="trk-btn" title="Reset camera cuts back to Cam 1">Reset</button>
+          </div>
+          <div id="camLaneScroll" class="cam-lane-scroll">
+            <div id="camLaneSegments" class="cam-lane-segments"></div>
+          </div>
+        </div>
+
         <div id="tracksContainer" class="tracks-container"></div>
       </div>
     </section>
@@ -175,8 +281,14 @@
         <div class="export-preview-col">
           <div class="card preview-card">
             <div class="card-head">
-              <h3>MP4 Video Frame Preview (16:9)</h3>
-              <span id="exportDurPill" class="pill">00:00</span>
+              <h3 id="exportPreviewTitle">MP4 Video Frame Preview (16:9)</h3>
+              <div class="inline-row">
+                <div id="exportModeWrap" class="seg" hidden>
+                  <button id="exportModeMulti" class="on">🎥 Multicam MP4</button>
+                  <button id="exportModeCard">🖼 Audio-Only Card</button>
+                </div>
+                <span id="exportDurPill" class="pill">00:00</span>
+              </div>
             </div>
             <div class="canvas-frame">
               <canvas id="exportPreviewCanvas" width="960" height="540"></canvas>
@@ -189,20 +301,24 @@
           </div>
 
           <div class="card loudness-summary-card">
-            <h3>Broadcast Loudness Summary</h3>
+            <h3>Clean Limiter &amp; Audio Summary</h3>
             <div class="metrics-row">
               <div class="metric">
-                <div class="metric-lbl muted">Input Loudness</div>
-                <div class="metric-val" id="sumInLufs">—</div>
+                <div class="metric-lbl muted">Input Peak</div>
+                <div class="metric-val" id="sumInPeak">—</div>
               </div>
               <div class="metric arrow">→</div>
               <div class="metric highlight">
-                <div class="metric-lbl muted">Output Loudness</div>
-                <div class="metric-val" id="sumOutLufs">—</div>
+                <div class="metric-lbl muted">Output Peak</div>
+                <div class="metric-val" id="sumOutPeak">—</div>
               </div>
               <div class="metric">
-                <div class="metric-lbl muted">True Peak</div>
-                <div class="metric-val" id="sumOutPeak">—</div>
+                <div class="metric-lbl muted">Max Gain Red.</div>
+                <div class="metric-val" id="sumMaxGr">0.0 dB</div>
+              </div>
+              <div class="metric">
+                <div class="metric-lbl muted">Loudness (info)</div>
+                <div class="metric-val" id="sumOutLufs">—</div>
               </div>
               <div class="metric">
                 <div class="metric-lbl muted">Edited Length</div>
@@ -214,29 +330,31 @@
 
         <div class="export-controls-col">
           <div class="card">
-            <h3>Visual Card (Audio-Only MP4)</h3>
+            <h3 id="visualCardHeading">Visual Card &amp; Overlays</h3>
 
-            <div class="form-row">
-              <label>Background Preset</label>
-              <div class="preset-swatches" id="bgPresets">
-                <button class="swatch on" data-preset="midnight" title="Midnight Studio"></button>
-                <button class="swatch" data-preset="amber" title="Warm Amber"></button>
-                <button class="swatch" data-preset="ocean" title="Deep Ocean"></button>
-                <button class="swatch" data-preset="forest" title="Forest Slate"></button>
-                <button class="swatch" data-preset="charcoal" title="Clean Charcoal"></button>
+            <div id="cardOnlyBgControls">
+              <div class="form-row">
+                <label>Background Preset</label>
+                <div class="preset-swatches" id="bgPresets">
+                  <button class="swatch on" data-preset="midnight" title="Midnight Studio"></button>
+                  <button class="swatch" data-preset="amber" title="Warm Amber"></button>
+                  <button class="swatch" data-preset="ocean" title="Deep Ocean"></button>
+                  <button class="swatch" data-preset="forest" title="Forest Slate"></button>
+                  <button class="swatch" data-preset="charcoal" title="Clean Charcoal"></button>
+                </div>
               </div>
-            </div>
 
-            <div class="form-row">
-              <label>Background Image</label>
-              <div class="inline-row">
-                <button id="bgUploadBtn">🖼 Upload Image</button>
-                <input id="bgFileInput" type="file" accept="image/*" hidden>
-                <select id="bgFitSel" aria-label="Background image fit">
-                  <option value="cover">Cover (Fill)</option>
-                  <option value="fit">Fit (Letterbox)</option>
-                </select>
-                <button id="bgClearBtn" class="danger" hidden>✕</button>
+              <div class="form-row">
+                <label>Background Image</label>
+                <div class="inline-row">
+                  <button id="bgUploadBtn">🖼 Upload Image</button>
+                  <input id="bgFileInput" type="file" accept="image/*" hidden>
+                  <select id="bgFitSel" aria-label="Background image fit">
+                    <option value="cover">Cover (Fill)</option>
+                    <option value="fit">Fit (Letterbox)</option>
+                  </select>
+                  <button id="bgClearBtn" class="danger" hidden>✕</button>
+                </div>
               </div>
             </div>
 
@@ -266,7 +384,7 @@
               <input id="exportSubtitleInput" type="text" placeholder="Optional subtitle (e.g. Guest name, date)…">
               <div class="inline-row">
                 <label class="chk"><input type="checkbox" id="showTextChk" checked> Show title overlay</label>
-                <label class="chk"><input type="checkbox" id="showWaveChk" checked> Animated audio waveform</label>
+                <label class="chk" id="showWaveWrap"><input type="checkbox" id="showWaveChk" checked> Animated audio waveform</label>
               </div>
             </div>
           </div>
@@ -279,6 +397,14 @@
                 <select id="mp4ResSel" aria-label="MP4 resolution">
                   <option value="1080">1080p (1920×1080)</option>
                   <option value="720">720p (1280×720) · faster</option>
+                </select>
+              </label>
+              <label class="inline-ctrl" id="mcFpsWrap" hidden>
+                <span class="muted">FPS</span>
+                <select id="mcFpsSel" aria-label="Multicam frame rate">
+                  <option value="24" selected>24 fps</option>
+                  <option value="25">25 fps (PAL)</option>
+                  <option value="30">30 fps</option>
                 </select>
               </label>
               <label class="inline-ctrl">
@@ -313,7 +439,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v2.0 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -321,25 +447,26 @@
           <div class="help-step">
             <span class="step-badge">1</span>
             <div>
-              <strong>Import</strong> — Drop your RØDECaster Pro II PolyWAV (14, 16, or 20 channels), multiple mic WAV files, or a stereo audio file. Unused silent mics are hidden automatically, and Main Mix is muted so audio never doubles up.
+              <strong>Import Audio &amp; Cameras</strong> — Drop your RØDECaster Pro II PolyWAV (or stereo/multi-WAV) plus up to 5 camera angles (MP4/MOV/WebM). Click <strong>Sync All Cameras</strong> to align every camera automatically via waveform correlation.
             </div>
           </div>
           <div class="help-step">
             <span class="step-badge">2</span>
             <div>
-              <strong>Clean &amp; Cut</strong> — Drag across any waveform to select a mistake or dead air, then press <code>Delete</code> to ripple-cut it across all tracks (with smooth click-free crossfades). To silence a cough on just one mic while others keep talking, select it on that track and press <code>M</code>.
+              <strong>Clean, Cut &amp; Switch</strong> — Drag on any waveform and press <code>Delete</code> to ripple-cut across all audio tracks and cameras, or <code>M</code> to silence a cough on one mic. Press <code>1</code>–<code>5</code> while playing (or use <strong>Auto-Switch from Mics</strong>) to cut between cameras.
             </div>
           </div>
           <div class="help-step">
             <span class="step-badge">3</span>
             <div>
-              <strong>Export</strong> — Your podcast is automatically leveled to <strong>-16 LUFS</strong> (true peak <code>-1.0 dBTP</code>) so every episode matches. Add your background image and logo, preview the frame, and click <strong>Export MP4</strong> or <strong>Export WAV</strong>.
+              <strong>Clean Limiter &amp; Export</strong> — By default, Podcast Studio uses a transparent <strong>Clean Lookahead Limiter (-1.0 dBTP)</strong> that keeps voices authentic with zero distortion (use <strong>Match Peak</strong> or the Gain slider if your recording is quiet). Export switched <strong>Multicam MP4</strong>, <strong>Audio-Only Image+Logo MP4</strong>, or <strong>WAV</strong>.
             </div>
           </div>
         </div>
         <h3>Keyboard Shortcuts</h3>
         <div class="shortcut-grid">
           <div><kbd>Space</kbd> Play / Pause</div>
+          <div><kbd>1</kbd>–<kbd>5</kbd> Live switch to Cam 1–5</div>
           <div><kbd>J</kbd> / <kbd>K</kbd> / <kbd>L</kbd> Shuttle back / stop / forward</div>
           <div><kbd>←</kbd> / <kbd>→</kbd> Jump ±5 seconds</div>
           <div><kbd>Delete</kbd> / <kbd>Backspace</kbd> Ripple-cut selection</div>

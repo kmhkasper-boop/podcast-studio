@@ -1,41 +1,26 @@
-# Podcast Studio (`v1.0`)
+# Podcast Studio (`v2.0`)
 
-A volunteer-friendly, 100% client-side browser PWA for editing **RØDECaster Pro II** multitrack podcasts and regular stereo/mono episodes — with broadcast **-16 LUFS** loudness leveling, non-destructive ripple cuts, per-track cough/bleed muting, and **MP4 + WAV** export.
+A volunteer-friendly, 100% client-side browser PWA for editing **RØDECaster Pro II** multitrack audio and **Multicam Video** podcasts — with a transparent **Clean Lookahead Limiter**, waveform **Auto-Sync**, live **`1`–`5` switching**, **Auto-Switch from Mics**, and client-side **Multicam MP4 / Audio Card MP4 / WAV** export.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
 
-## Features (Phase 1 — `v1.0`)
+## What's New in `v2.0` (Phase 2)
 
-- **3-Step Volunteer Workflow:** `1. Import` → `2. Clean & Cut` → `3. Export`, plus a 1-page `? Help` quick-start overlay and a built-in **Demo Episode** generator.
-- **Native RØDECaster Pro II PolyWAV Demuxer (`lib.js`):**
-  - Pure-JS RIFF WAV & RF64 parser supporting 1–32 channels, 8/16/24/32-bit PCM & 32/64-bit IEEE Float (including `WAVE_FORMAT_EXTENSIBLE`).
-  - Automatically recognizes **14-ch / 16-ch** layouts (`Main Mix`, `Mic 1–4`, `Bluetooth`, `SMART Pads`, `USB`) and **20-ch firmware 1.7.3+** layouts (`Main Mix`, `Fader 1–9` with automatic dual-mono collapse).
-  - Auto-hides silent/unused channels (below `-70 dBFS`) with a `Show unused` toggle, and auto-mutes `Main Mix` when individual mic tracks are active so audio never doubles up.
-  - Also supports dropping multiple individual mic WAVs at once, or regular stereo/mono WAV, MP3, M4A, FLAC, and OGG files.
-- **Non-Destructive Editing:**
-  - **Ripple Cut (`Delete` / `Backspace`):** removes mistakes and dead air across all tracks with smooth 10 ms click-free crossfades.
-  - **Split Markers (`B`):** drop split points at the playhead and double-click between markers to select a segment.
-  - **Per-Track Mute / Duck (`M`):** silence (`-60 dB`) or soft-duck (`-18 dB`) coughs and mic bleed on a single track with smooth 25 ms ramps while other speakers keep talking.
-  - Per-track rename, Mute, Solo, Gain trim (`-12 dB` to `+12 dB`), and speaker **Auto-Level**, plus full Undo/Redo (`⌘Z` / `⌘⇧Z`).
-- **Broadcast Loudness Engine (ITU-R BS.1770-4 / EBU R128):**
-  - Real K-weighted gated integrated LUFS measurement + optional **80 Hz Rumble High-Pass** + gentle **Speech Leveler** + **5 ms lookahead true-peak limiter (`-1.0 dBTP`)**.
-  - Target presets: `-16 LUFS` (Podcast Stereo, default), `-14 LUFS` (YouTube), `-19 LUFS` (Podcast Mono).
-- **MP4 (Image + Logo) & WAV Export:**
-  - Visual 16:9 card builder: upload background image (cover/fit) or pick a studio gradient, add logo with corner placement/size/opacity, episode title & subtitle, and optional real-time animated audio waveform.
-  - Fast client-side **MP4** export (1080p / 720p H.264 + AAC/Opus via WebCodecs + vendored `mp4-muxer`) and **16/24-bit 48 kHz WAV** export.
-- **Project Save / Load (`.podcast.json`):** Save and restore all cuts, mute/duck regions, track settings, loudness targets, and visual card layouts.
+### 1. Transparent Clean Limiter (Default Master Dynamics)
+- Replaced aggressive auto-loudness / speech-leveler with a **transparent 8 ms lookahead brickwall true-peak limiter (`-1.0 dBTP`)** using smooth pre-attack gain ramps and 150 ms release — leaving low-level inputs 100% bit-transparent and authentic with zero hard clipping or distortion.
+- Includes clean **Gain** trim (`-12` to `+18 dB`), 1-click **Match Peak**, configurable ceiling (`-0.5` / `-1.0` / `-2.0 dBTP`), **80 Hz HPF**, live **Peak / Gain Reduction / LUFS** metering, and opt-in `Gentle Peak Normalize` or `LUFS Target` modes (capped at `+12 dB` max boost).
 
-## Privacy
-100% client-side in your browser. Audio files never leave your computer.
+### 2. Multicam Video Sync, Live `1`–`5` Switching & Auto-Switch from Mics
+- **Up to 5 Camera Angles:** Drop mixed HD/4K MP4, MOV, or WebM clips (Sony FX3, Canon, iPhone) with per-camera `Cover`/`Fit` 16:9 framing.
+- **Automatic Audio-Waveform Sync:** Two-stage cross-correlation (200 Hz envelope + 4 kHz fine waveform) aligns every camera's scratch audio to the master track (positive or negative offsets), plus manual `-100ms`/`-1f`/`+1f`/`+100ms` nudge and **"🔊 Check Sync"** by ear.
+- **Live Multicam Monitor & `1`–`5` Switching:** Program Monitor + synced Multiview Grid with red tally border; press `1`–`5` while playing or paused to record cuts onto the editable **Camera Cuts** lane (which ripples automatically in lockstep with audio ripple cuts).
+- **Multitrack Auto-Switch from Mics:** Assign RØDECaster mics to cameras + Wide safety cam, with configurable **Min Hold** (default `2.5 s`), **Activity Threshold**, and **Overlap → Wide** detection.
+- **Client-Side Multicam MP4 Export:** Switched 720p/1080p @ 24/25/30 fps H.264 + AAC/Opus MP4 with optional corner logo & title overlay and clean-limited master audio.
+- **1-Click Multicam Demo:** Synthesizes 3 offset camera MP4s + 16-ch RØDECaster audio in-browser to test Auto-Sync, Auto-Switch, live `1`–`5`, and Multicam MP4 export immediately.
 
-## Local Testing
+## Local & Live Testing
 ```bash
-node test-unit.js          # Pure-JS engine unit tests
-python3 test-e2e.py        # Full Playwright + ffprobe/ffmpeg e2e suite (local)
+node test-unit.js          # 11 pure-JS unit tests (PolyWAV, Clean Limiter, Sync, Auto-Switch, v1/v2 JSON)
+python3 test-e2e.py        # 11 Playwright + ffprobe/ffmpeg e2e checks (local)
 python3 test-e2e.py --url https://kmhkasper-boop.github.io/podcast-studio/  # Live verification
 ```
-
-## Roadmap
-- **Phase 2:** Multicam video import, waveform auto-sync, live `1`–`5` camera switching, multitrack mic→cam auto-switch, multicam MP4 export.
-- **Phase 3:** Optional local companion helper (`ffmpeg` 720p CFR proxies + native 4K render + Dutch STT via Whisper `large-v3-turbo` / Parakeet v3 + text-based editing).
-- **Phase 4:** Smart stereo speaker diarization + voice-to-camera mapping & reusable show presets.

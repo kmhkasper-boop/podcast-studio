@@ -1,4 +1,4 @@
-/* Podcast Studio v1.0 — Core Audio, PolyWAV, Editing & EBU R128 Loudness Engine
+/* Podcast Studio v2.0 — Core Audio, PolyWAV, Clean Limiter, Multicam Sync & Auto-Switch Engine
  * Pure JS, zero dependencies. Works in browser (window.PodcastLib) and Node (module.exports).
  */
 (function (root, factory) {
@@ -7,8 +7,10 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const SCHEMA_VERSION = 'podcast-studio-v1';
+  const SCHEMA_VERSION = 'podcast-studio-v2';
+  const SUPPORTED_SCHEMAS = ['podcast-studio-v1', 'podcast-studio-v2'];
   const TRACK_COLORS = ['#ffb84d', '#6aa8ff', '#4fd18b', '#b67cff', '#ff7b9c', '#5ce1e6', '#ff9f68', '#a3e635', '#f472b6', '#94a3b8'];
+  const CAM_COLORS = ['#ff6b6b', '#6aa8ff', '#4fd18b', '#ffb84d', '#b67cff'];
 
   function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
   function dbToLin(db) { return db <= -120 ? 0 : Math.pow(10, db / 20); }
@@ -74,13 +76,11 @@
         validBits = bitsPerSample;
         if (audioFormat === 0xFFFE && size >= 40 && chunkStart + 40 <= dv.byteLength) {
           validBits = dv.getUint16(chunkStart + 18, true) || bitsPerSample;
-          const subFmt = dv.getUint16(chunkStart + 24, true);
-          audioFormat = subFmt; // 1 = PCM, 3 = IEEE Float
+          audioFormat = dv.getUint16(chunkStart + 24, true);
         }
       } else if (id === 'data') {
         dataOffset = chunkStart;
         dataSize = (size === 0xFFFFFFFF && ds64DataSize > 0) ? ds64DataSize : size;
-        // Clamp to actual available bytes
         if (dataOffset + dataSize > dv.byteLength) dataSize = dv.byteLength - dataOffset;
         break;
       }
@@ -137,9 +137,7 @@
     } else if (audioFormat === 1 && bitsPerSample === 8) {
       let p = 0;
       for (let i = 0; i < totalFrames; i++) {
-        for (let c = 0; c < numChannels; c++) {
-          channels[c][i] = (u8[p++] - 128) / 128;
-        }
+        for (let c = 0; c < numChannels; c++) channels[c][i] = (u8[p++] - 128) / 128;
       }
     } else if (audioFormat === 3 && bitsPerSample === 32) {
       let p = dataOffset;
@@ -173,7 +171,6 @@
     };
   }
 
-  // Encode arbitrary N channels as RIFF WAV (16-bit or 24-bit PCM, or 32-bit Float)
   function encodePolyWav(channels, sampleRate, bitsPerSample) {
     bitsPerSample = bitsPerSample || 16;
     const numChannels = channels.length;
@@ -244,7 +241,7 @@
   // =========================================================================
   function computeRmsAndPeakDb(samples) {
     if (!samples || samples.length === 0) return { rmsDb: -120, peakDb: -120 };
-    const step = samples.length > 480000 ? 4 : 1; // fast stride for long files
+    const step = samples.length > 480000 ? 4 : 1;
     let sumSq = 0, peak = 0, count = 0;
     for (let i = 0; i < samples.length; i += step) {
       const a = Math.abs(samples[i]);
@@ -315,7 +312,6 @@
         chArrays = [chArrays[0]];
         collapsedDualMono = true;
       }
-      // Compute combined RMS / peak
       let rmsDb = -120, peakDb = -120;
       for (const arr of chArrays) {
         const m = computeRmsAndPeakDb(arr);
@@ -336,22 +332,19 @@
         muted: false,
         solo: false,
         gainDb: 0,
-        autoLevel: !d.isMainMix,
+        autoLevel: false, // v2.0: transparent by default; user can opt-in per-track Auto-Level
         rmsDb: Math.round(rmsDb * 10) / 10,
         peakDb: Math.round(peakDb * 10) / 10,
         color,
-        regions: [] // per-track mute/duck regions: { id, start, end, depthDb }
+        regions: []
       });
       buffers[id] = chArrays;
     }
 
-    // If Main Mix exists alongside active individual tracks, mute Main Mix by default to prevent doubling
     const hasActiveNonMain = tracks.some(t => !t.isMainMix && !t.isSilent);
     for (const t of tracks) {
       if (t.isMainMix && hasActiveNonMain) t.muted = true;
     }
-
-    // Safety: if EVERY track was silent (e.g. blank test file), unhide the first track
     if (tracks.length > 0 && tracks.every(t => t.hidden)) {
       tracks[0].hidden = false;
     }
@@ -421,8 +414,7 @@
     for (const s of segments) {
       if (outTime <= s.outEnd + 1e-6) return s.sourceStart + clamp(outTime - s.outStart, 0, s.duration);
     }
-    const last = segments[segments.length - 1];
-    return last.sourceEnd;
+    return segments[segments.length - 1].sourceEnd;
   }
 
   function mapSourceToOutput(srcTime, segments) {
@@ -431,16 +423,15 @@
       if (srcTime < s.sourceStart) return s.outStart;
       if (srcTime <= s.sourceEnd) return s.outStart + (srcTime - s.sourceStart);
     }
-    const last = segments[segments.length - 1];
-    return last.outEnd;
+    return segments[segments.length - 1].outEnd;
   }
 
   // =========================================================================
-  // 4. Non-Destructive Multitrack Mix Renderer (Crossfades + Per-Track Mutes)
+  // 4. Non-Destructive Multitrack Mix Renderer (Peak-Safe Auto-Level + Crossfades)
   // =========================================================================
-  function computeActiveSpeechRmsDb(chArrays, segments, regions, sampleRate) {
-    let sumSq = 0, count = 0;
-    const blockLen = Math.max(1, Math.round(sampleRate * 0.05)); // 50 ms blocks
+  function computeActiveSpeechMetrics(chArrays, segments, regions, sampleRate) {
+    let sumSq = 0, count = 0, peak = 0;
+    const blockLen = Math.max(1, Math.round(sampleRate * 0.05));
     const floorLin = dbToLin(-55);
     const mono = chArrays[0];
     const ch2 = chArrays[1] || null;
@@ -450,7 +441,6 @@
       const s1 = Math.min(mono.length, Math.floor(seg.sourceEnd * sampleRate));
       for (let pos = s0; pos + blockLen <= s1; pos += blockLen) {
         const tMid = (pos + blockLen * 0.5) / sampleRate;
-        // Skip muted regions when measuring speaker level
         let inMute = false;
         if (regions) {
           for (const r of regions) {
@@ -461,6 +451,8 @@
         let bSq = 0;
         for (let i = 0; i < blockLen; i += 2) {
           const v = ch2 ? 0.5 * (mono[pos + i] + ch2[pos + i]) : mono[pos + i];
+          const a = Math.abs(v);
+          if (a > peak) peak = a;
           bSq += v * v;
         }
         const bRms = Math.sqrt(bSq / (blockLen / 2));
@@ -470,13 +462,15 @@
         }
       }
     }
-    if (count === 0) return -120;
-    return linToDb(Math.sqrt(sumSq / count));
+    return {
+      rmsDb: count === 0 ? -120 : linToDb(Math.sqrt(sumSq / count)),
+      peakDb: linToDb(peak)
+    };
   }
 
   function regionGainAtSample(sampleIdx, sampleRate, regions) {
     if (!regions || regions.length === 0) return 1.0;
-    const fadeSec = 0.025; // 25 ms smooth ramp
+    const fadeSec = 0.025;
     const t = sampleIdx / sampleRate;
     let g = 1.0;
     for (let i = 0; i < regions.length; i++) {
@@ -484,16 +478,13 @@
       if (t <= r.start - fadeSec || t >= r.end + fadeSec) continue;
       const target = dbToLin(r.depthDb != null ? r.depthDb : -60);
       let cur;
-      if (t >= r.start && t <= r.end) {
-        cur = target;
-      } else if (t < r.start) {
-        const frac = clamp((r.start - t) / fadeSec, 0, 1); // 1 at start-fade, 0 at start
-        const smooth = 0.5 - 0.5 * Math.cos(Math.PI * frac);
-        cur = target + (1 - target) * smooth;
+      if (t >= r.start && t <= r.end) cur = target;
+      else if (t < r.start) {
+        const frac = clamp((r.start - t) / fadeSec, 0, 1);
+        cur = target + (1 - target) * (0.5 - 0.5 * Math.cos(Math.PI * frac));
       } else {
-        const frac = clamp((t - r.end) / fadeSec, 0, 1); // 0 at end, 1 at end+fade
-        const smooth = 0.5 - 0.5 * Math.cos(Math.PI * frac);
-        cur = target + (1 - target) * smooth;
+        const frac = clamp((t - r.end) / fadeSec, 0, 1);
+        cur = target + (1 - target) * (0.5 - 0.5 * Math.cos(Math.PI * frac));
       }
       if (cur < g) g = cur;
     }
@@ -519,7 +510,7 @@
       return !t.muted;
     });
 
-    const xfadeSamples = Math.min(Math.round(sampleRate * 0.010), 1024); // 10 ms smooth boundary fade
+    const xfadeSamples = Math.min(Math.round(sampleRate * 0.010), 1024);
     const autoLevelTargetRmsDb = -20.0;
 
     for (const trk of activeTracks) {
@@ -528,10 +519,15 @@
       const srcL = chs[0];
       const srcR = chs.length > 1 ? chs[1] : chs[0];
 
+      // Peak-safe gentle per-track Auto-Level (capped at +10 dB and never pushes track peak above -1.5 dBFS)
       let autoGainDb = 0;
       if (trk.autoLevel) {
-        const spRms = computeActiveSpeechRmsDb(chs, segments, trk.regions, sampleRate);
-        if (spRms > -65) autoGainDb = clamp(autoLevelTargetRmsDb - spRms, -15, 15);
+        const m = computeActiveSpeechMetrics(chs, segments, trk.regions, sampleRate);
+        if (m.rmsDb > -60) {
+          const desired = clamp(autoLevelTargetRmsDb - m.rmsDb, -10, 10);
+          const peakSafeMax = m.peakDb > -110 ? (-1.5 - m.peakDb) : 10;
+          autoGainDb = Math.min(desired, peakSafeMax);
+        }
       }
       const baseGain = dbToLin((trk.gainDb || 0) + autoGainDb);
       const regions = (trk.regions && trk.regions.length) ? trk.regions : null;
@@ -550,9 +546,8 @@
           const si = s0 + i;
           let g = baseGain;
           if (regions) g *= regionGainAtSample(si, sampleRate, regions);
-          if (fadeInLen > 0 && i < fadeInLen) {
-            g *= 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeInLen);
-          } else if (fadeOutLen > 0 && i >= segFrames - fadeOutLen) {
+          if (fadeInLen > 0 && i < fadeInLen) g *= 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeInLen);
+          else if (fadeOutLen > 0 && i >= segFrames - fadeOutLen) {
             const rem = segFrames - 1 - i;
             g *= 0.5 - 0.5 * Math.cos((Math.PI * rem) / fadeOutLen);
           }
@@ -567,23 +562,18 @@
   }
 
   // =========================================================================
-  // 5. ITU-R BS.1770-4 / EBU R128 K-Weighted LUFS & Broadcast Mastering
+  // 5. Transparent Lookahead Brickwall True-Peak Limiter & EBU R128 Metering
   // =========================================================================
   function getKWeightingCoeffs(sampleRate) {
-    // Exact ITU-R BS.1770-4 coefficients at 48 kHz
     if (Math.abs(sampleRate - 48000) < 1) {
       return {
         s1: { b0: 1.53512485958697, b1: -2.69169618940638, b2: 1.19839281085285, a1: -1.69065929318241, a2: 0.73248077421585 },
         s2: { b0: 1.0, b1: -2.0, b2: 1.0, a1: -1.99004745483398, a2: 0.99007225036621 }
       };
     }
-    // General bilinear transform for arbitrary sample rates (e.g. 44.1 kHz)
-    const db = 3.999843853973347;
-    const f0 = 1681.974450955533;
-    const Q = 0.7071752369554196;
+    const db = 3.999843853973347, f0 = 1681.974450955533, Q = 0.7071752369554196;
     const K = Math.tan(Math.PI * f0 / sampleRate);
-    const Vh = Math.pow(10, db / 20);
-    const Vb = Math.pow(Vh, 0.4996667741545416);
+    const Vh = Math.pow(10, db / 20), Vb = Math.pow(Vh, 0.4996667741545416);
     const a0 = 1 + K / Q + K * K;
     const s1 = {
       b0: (Vh + Vb * K / Q + K * K) / a0,
@@ -592,14 +582,11 @@
       a1: 2 * (K * K - 1) / a0,
       a2: (1 - K / Q + K * K) / a0
     };
-    const f0Hp = 38.13547087602444;
-    const QHp = 0.5003270373238773;
+    const f0Hp = 38.13547087602444, QHp = 0.5003270373238773;
     const KHp = Math.tan(Math.PI * f0Hp / sampleRate);
     const a0Hp = 1 + KHp / QHp + KHp * KHp;
     const s2 = {
-      b0: 1.0,
-      b1: -2.0,
-      b2: 1.0,
+      b0: 1.0, b1: -2.0, b2: 1.0,
       a1: 2 * (KHp * KHp - 1) / a0Hp,
       a2: (1 - KHp / QHp + KHp * KHp) / a0Hp
     };
@@ -627,20 +614,17 @@
     const chR = right || left;
     const { s1, s2 } = getKWeightingCoeffs(sampleRate);
 
-    // K-weight filter both channels
     const kL = applyBiquad(applyBiquad(left, s1), s2);
     const kR = right ? applyBiquad(applyBiquad(chR, s1), s2) : kL;
 
-    // Sample peak & approximate true peak (2x/4x Catmull-Rom cubic interpolation around peaks)
     let samplePeak = 0, truePeak = 0;
     const checkPeak = (arr) => {
       for (let i = 0; i < len; i++) {
         const a = Math.abs(arr[i]);
         if (a > samplePeak) samplePeak = a;
         if (a > truePeak) truePeak = a;
-        if (a > 0.25 && i > 0 && i < len - 2) {
+        if (a > 0.2 && i > 0 && i < len - 2) {
           const y0 = arr[i - 1], y1 = arr[i], y2 = arr[i + 1], y3 = arr[i + 2];
-          // Evaluate midpoint (t = 0.5) cubic Hermite interpolation
           const mid = Math.abs((-y0 + 9 * y1 + 9 * y2 - y3) * 0.0625);
           if (mid > truePeak) truePeak = mid;
         }
@@ -649,7 +633,6 @@
     checkPeak(left);
     if (right && right !== left) checkPeak(right);
 
-    // 400 ms gating blocks, 100 ms hop (75% overlap)
     const blockLen = Math.max(1, Math.round(sampleRate * 0.4));
     const hopLen = Math.max(1, Math.round(sampleRate * 0.1));
     const blockEnergies = [];
@@ -660,27 +643,23 @@
       const z = (eL + eR) / len;
       if (z > 0) blockEnergies.push(z);
     } else {
-      // Prefix-sum for O(N) block mean square!
       const pref = new Float64Array(len + 1);
       for (let i = 0; i < len; i++) pref[i + 1] = pref[i] + kL[i] * kL[i] + kR[i] * kR[i];
       for (let start = 0; start + blockLen <= len; start += hopLen) {
-        const z = (pref[start + blockLen] - pref[start]) / blockLen;
-        blockEnergies.push(z);
+        blockEnergies.push((pref[start + blockLen] - pref[start]) / blockLen);
       }
     }
 
-    // Absolute gate: > -70 LUFS
     const absThreshZ = Math.pow(10, (-70 + 0.691) / 10);
     const absBlocks = blockEnergies.filter(z => z > absThreshZ);
     if (absBlocks.length === 0) {
       return { integratedLufs: -120, samplePeakDb: linToDb(samplePeak), truePeakDb: linToDb(truePeak) };
     }
 
-    // Relative gate: > (mean of absBlocks in LUFS) - 10 LU
     let sumAbs = 0;
     for (let i = 0; i < absBlocks.length; i++) sumAbs += absBlocks[i];
     const meanAbs = sumAbs / absBlocks.length;
-    const relThreshZ = meanAbs * Math.pow(10, -10 / 10); // -10 dB
+    const relThreshZ = meanAbs * Math.pow(10, -10 / 10);
 
     let sumRel = 0, cntRel = 0;
     for (let i = 0; i < absBlocks.length; i++) {
@@ -697,8 +676,7 @@
   }
 
   function makeHighPass80Coeffs(sampleRate) {
-    const f0 = 80;
-    const Q = 0.70710678; // 2nd-order Butterworth
+    const f0 = 80, Q = 0.70710678;
     const w0 = 2 * Math.PI * f0 / sampleRate;
     const cosW = Math.cos(w0), sinW = Math.sin(w0);
     const alpha = sinW / (2 * Q);
@@ -712,58 +690,51 @@
     };
   }
 
-  function applySpeechLeveler(left, right, sampleRate) {
-    // Gentle broadcast speech compressor (threshold -20 dBFS, ratio 2.5:1, 15ms attack, 180ms release)
+  /**
+   * Transparent Lookahead Brickwall True-Peak Limiter (v2.0):
+   * - Uses true-peak estimation (cubic midpoint check) + 8 ms lookahead window.
+   * - Computes a smooth, click-free gain envelope:
+   *     1. Sliding-window max peak over [i, i + lookahead] gives raw needed gain g_raw[i].
+   *     2. Backward-pass attack smoothing ensures gain ramps smoothly DOWN over 5 ms BEFORE
+   *        each transient arrives (zero 1-sample steps, zero hard clipping!).
+   *     3. Forward-pass smooth exponential release (150 ms) glides gain naturally back to 1.0.
+   * - Leaves signals below the ceiling 100% untouched (bit-transparent!).
+   */
+  function applyCleanLimiter(left, right, sampleRate, ceilingDb) {
     const len = left.length;
-    const threshDb = -20;
-    const ratio = 2.5;
-    const kneeDb = 6;
-    const att = Math.exp(-1 / (sampleRate * 0.015));
-    const rel = Math.exp(-1 / (sampleRate * 0.180));
-    let env = 0;
-    for (let i = 0; i < len; i++) {
-      const x = Math.max(Math.abs(left[i]), Math.abs(right[i]));
-      env = x > env ? (att * env + (1 - att) * x) : (rel * env + (1 - rel) * x);
-      const db = linToDb(env);
-      let over = db - threshDb;
-      let redDb = 0;
-      if (over > kneeDb / 2) {
-        redDb = over * (1 - 1 / ratio);
-      } else if (over > -kneeDb / 2) {
-        const t = over + kneeDb / 2;
-        redDb = (1 - 1 / ratio) * (t * t) / (2 * kneeDb);
-      }
-      if (redDb > 0) {
-        const g = dbToLin(-redDb);
-        left[i] *= g;
-        right[i] *= g;
-      }
-    }
-  }
+    if (len === 0) return { maxGainReductionDb: 0 };
+    const ceiling = dbToLin(ceilingDb != null ? ceilingDb : -1.0) * 0.992; // tiny inter-sample margin
+    const lookahead = Math.max(8, Math.round(sampleRate * 0.008)); // 8 ms lookahead
+    const attackSamples = Math.max(4, Math.round(sampleRate * 0.005)); // 5 ms smooth attack ramp
+    const relCoeff = Math.exp(-1 / (sampleRate * 0.150)); // 150 ms natural release
 
-  function applyTruePeakLimiter(left, right, sampleRate, ceilingDb) {
-    const len = left.length;
-    const ceiling = dbToLin(ceilingDb != null ? ceilingDb : -1.0);
-    const lookahead = Math.max(1, Math.round(sampleRate * 0.005)); // 5 ms lookahead
-    const rel = Math.exp(-1 / (sampleRate * 0.080)); // 80 ms release
-
-    // Sliding window max peak over [i, i + lookahead]
+    // 1. Estimate per-sample true peak (max of L, R, and midpoint cubic interpolation)
     const peaks = new Float32Array(len);
+    let anyOver = false;
     for (let i = 0; i < len; i++) {
-      peaks[i] = Math.max(Math.abs(left[i]), Math.abs(right[i]));
+      let p = Math.max(Math.abs(left[i]), Math.abs(right[i]));
+      if (p > ceiling * 0.85 && i > 0 && i < len - 2) {
+        const mL = Math.abs((-left[i - 1] + 9 * left[i] + 9 * left[i + 1] - left[i + 2]) * 0.0625);
+        const mR = Math.abs((-right[i - 1] + 9 * right[i] + 9 * right[i + 1] - right[i + 2]) * 0.0625);
+        if (mL > p) p = mL;
+        if (mR > p) p = mR;
+      }
+      peaks[i] = p;
+      if (p > ceiling) anyOver = true;
     }
 
-    // Compute smooth gain envelope
-    let gain = 1.0;
-    // Use a monotonic deque for O(N) lookahead max
+    // Fast path: if audio never exceeds ceiling, leave it 100% untouched!
+    if (!anyOver) return { maxGainReductionDb: 0 };
+
+    // 2. Compute raw needed gain at every sample using O(N) monotonic deque over [i, i + lookahead]
+    const gainEnv = new Float32Array(len);
     const dq = new Int32Array(len);
     let head = 0, tail = 0;
-    // Pre-fill lookahead window [0 .. lookahead-1]
-    for (let k = 0; k < Math.min(lookahead, len); k++) {
+    const pre = Math.min(lookahead, len);
+    for (let k = 0; k < pre; k++) {
       while (tail > head && peaks[dq[tail - 1]] <= peaks[k]) tail--;
       dq[tail++] = k;
     }
-
     for (let i = 0; i < len; i++) {
       const addIdx = i + lookahead;
       if (addIdx < len) {
@@ -772,45 +743,61 @@
       }
       while (head < tail && dq[head] < i) head++;
       const winMax = head < tail ? peaks[dq[head]] : 0;
-      const neededGain = winMax > ceiling ? (ceiling / winMax) : 1.0;
-      if (neededGain < gain) {
-        // Fast smooth attack towards neededGain
-        gain = gain * 0.5 + neededGain * 0.5;
-        if (gain > neededGain) gain = neededGain;
-      } else {
-        gain = rel * gain + (1 - rel) * neededGain;
-      }
-      // Guarantee strict ceiling (including inter-sample headroom margin of 0.995)
-      let l = left[i] * gain;
-      let r = right[i] * gain;
-      const hard = ceiling * 0.996;
-      if (l > hard) l = hard; else if (l < -hard) l = -hard;
-      if (r > hard) r = hard; else if (r < -hard) r = -hard;
-      left[i] = l;
-      right[i] = r;
+      gainEnv[i] = winMax > ceiling ? (ceiling / winMax) : 1.0;
     }
+
+    // 3. Backward pass: smooth pre-attack ramp so gain descends smoothly over attackSamples before any dip
+    const attStep = 1.0 / attackSamples;
+    for (let i = len - 2; i >= 0; i--) {
+      const maxAllowed = gainEnv[i + 1] + attStep;
+      if (gainEnv[i] > maxAllowed) gainEnv[i] = maxAllowed;
+    }
+
+    // 4. Forward pass: smooth exponential release (150 ms) + apply gain cleanly
+    let curGain = gainEnv[0];
+    let minGain = 1.0;
+    for (let i = 0; i < len; i++) {
+      const target = gainEnv[i];
+      if (target < curGain) {
+        curGain = target; // already smoothly ramped by backward pass!
+      } else {
+        curGain = relCoeff * curGain + (1 - relCoeff) * target;
+        if (curGain > target) curGain = target;
+      }
+      if (curGain < minGain) minGain = curGain;
+      left[i] *= curGain;
+      right[i] *= curGain;
+    }
+
+    return { maxGainReductionDb: Math.round(linToDb(minGain) * 100) / 100 };
   }
 
+  /**
+   * Master Dynamics Processor (v2.0):
+   * - masterMode: 'limiter' (default, transparent), 'peak' (gentle peak headroom), 'lufs' (opt-in LUFS target)
+   * - Never uses harsh speech-leveler or >+12 dB auto-boost on low-level inputs!
+   */
   function processMastering(inLeft, inRight, sampleRate, opts) {
     opts = opts || {};
-    const targetLufs = opts.targetLufs != null ? Number(opts.targetLufs) : -16.0;
+    const masterMode = opts.masterMode || (opts.normalize === false ? 'limiter' : 'limiter');
     const ceilingDb = opts.truePeakCeilingDb != null ? Number(opts.truePeakCeilingDb) : -1.0;
     const highPass80 = opts.highPass80 !== false;
-    const speechLeveler = opts.speechLeveler !== false;
-    const normalize = opts.normalize !== false;
+    const makeupDb = clamp(Number(opts.makeupDb) || 0, -12, 18);
+    const targetLufs = opts.targetLufs != null ? Number(opts.targetLufs) : -16.0;
 
     const inputMetrics = measureLufs(inLeft, inRight, sampleRate);
     const left = new Float32Array(inLeft);
     const right = new Float32Array(inRight || inLeft);
 
-    if (left.length === 0 || inputMetrics.integratedLufs <= -110) {
+    if (left.length === 0 || inputMetrics.truePeakDb <= -110) {
       return {
         left, right,
         inputLufs: inputMetrics.integratedLufs,
         outputLufs: inputMetrics.integratedLufs,
         inputPeakDb: inputMetrics.truePeakDb,
         outputPeakDb: inputMetrics.truePeakDb,
-        gainAppliedDb: 0
+        gainAppliedDb: 0,
+        maxGainReductionDb: 0
       };
     }
 
@@ -820,28 +807,33 @@
       applyBiquad(right, hp, right);
     }
 
-    if (speechLeveler) {
-      applySpeechLeveler(left, right, sampleRate);
-    }
+    const postHpMetrics = measureLufs(left, right, sampleRate);
+    let appliedGainDb = makeupDb;
 
-    let totalGainDb = 0;
-    if (normalize) {
-      for (let pass = 0; pass < 2; pass++) {
-        const cur = measureLufs(left, right, sampleRate);
-        if (cur.integratedLufs <= -110) break;
-        const diff = targetLufs - cur.integratedLufs;
-        if (pass > 0 && Math.abs(diff) <= 0.15) break;
-        const stepDb = clamp(diff, -24, 30);
-        const g = dbToLin(stepDb);
-        totalGainDb += stepDb;
-        for (let i = 0; i < left.length; i++) { left[i] *= g; right[i] *= g; }
-        applyTruePeakLimiter(left, right, sampleRate, ceilingDb);
+    if (masterMode === 'peak') {
+      // Gentle peak headroom match: bring peak cleanly up to ceiling (capped at +12 dB boost)
+      const autoPeakGain = clamp(ceilingDb - postHpMetrics.truePeakDb, -12, 12);
+      appliedGainDb = clamp(autoPeakGain + makeupDb, -18, 18);
+    } else if (masterMode === 'lufs') {
+      // Opt-in LUFS mode: gentle gain capped at +12 dB so low-level inputs never slam/distort!
+      if (postHpMetrics.integratedLufs > -110) {
+        const lufsDiff = clamp(targetLufs - postHpMetrics.integratedLufs, -18, 12);
+        appliedGainDb = clamp(lufsDiff + makeupDb, -18, 18);
       }
-    } else {
-      applyTruePeakLimiter(left, right, sampleRate, ceilingDb);
     }
 
+    if (Math.abs(appliedGainDb) > 0.01) {
+      const g = dbToLin(appliedGainDb);
+      for (let i = 0; i < left.length; i++) {
+        left[i] *= g;
+        right[i] *= g;
+      }
+    }
+
+    // Always run transparent lookahead brickwall true-peak limiter
+    const lim = applyCleanLimiter(left, right, sampleRate, ceilingDb);
     const outMetrics = measureLufs(left, right, sampleRate);
+
     return {
       left,
       right,
@@ -849,12 +841,344 @@
       outputLufs: outMetrics.integratedLufs,
       inputPeakDb: inputMetrics.truePeakDb,
       outputPeakDb: outMetrics.truePeakDb,
-      gainAppliedDb: Math.round(totalGainDb * 10) / 10
+      gainAppliedDb: Math.round(appliedGainDb * 10) / 10,
+      maxGainReductionDb: lim.maxGainReductionDb
     };
   }
 
   // =========================================================================
-  // 6. Waveform Peak Extraction (for crisp canvas rendering)
+  // 6. Phase 2: Automatic Audio-Waveform Cross-Correlation Sync
+  // =========================================================================
+  function computeAudioEnvelope(samples, sampleRate, envRate) {
+    envRate = envRate || 200; // 5 ms buckets
+    const spb = sampleRate / envRate;
+    const len = Math.max(1, Math.floor(samples.length / spb));
+    const env = new Float32Array(len);
+    let mean = 0;
+    for (let i = 0; i < len; i++) {
+      const s0 = Math.floor(i * spb);
+      const s1 = Math.min(samples.length, Math.max(s0 + 1, Math.floor((i + 1) * spb)));
+      let sumSq = 0;
+      for (let j = s0; j < s1; j++) sumSq += samples[j] * samples[j];
+      const v = Math.sqrt(sumSq / (s1 - s0));
+      env[i] = v;
+      mean += v;
+    }
+    mean /= len;
+    // Subtract mean so silence doesn't correlate with silence
+    for (let i = 0; i < len; i++) env[i] -= mean;
+    return env;
+  }
+
+  function downsampleMono(samples, srcSr, dstSr) {
+    const ratio = srcSr / dstSr;
+    const outLen = Math.max(1, Math.floor(samples.length / ratio));
+    const out = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const s0 = Math.floor(i * ratio);
+      const s1 = Math.min(samples.length, Math.max(s0 + 1, Math.floor((i + 1) * ratio)));
+      let sum = 0;
+      for (let j = s0; j < s1; j++) sum += samples[j];
+      out[i] = sum / (s1 - s0);
+    }
+    return out;
+  }
+
+  /**
+   * Computes camera sync offset relative to master audio.
+   * Convention: offsetSec = masterTime when camTime == 0  (so camTime = masterTime - offsetSec).
+   * Positive offsetSec => camera started AFTER master.
+   * Negative offsetSec => camera started BEFORE master.
+   */
+  function syncAudioOffset(masterSamples, masterSr, camSamples, camSr, opts) {
+    opts = opts || {};
+    const envRate = 200; // 5 ms resolution
+    const maxLagSec = opts.maxLagSec != null ? opts.maxLagSec : 60;
+
+    // Limit analysis window to first 90s for speed on long podcasts
+    const maxMasterSamples = Math.min(masterSamples.length, Math.round(masterSr * 90));
+    const maxCamSamples = Math.min(camSamples.length, Math.round(camSr * 90));
+    const mSlice = masterSamples.subarray(0, maxMasterSamples);
+    const cSlice = camSamples.subarray(0, maxCamSamples);
+
+    const mEnv = computeAudioEnvelope(mSlice, masterSr, envRate);
+    const cEnv = computeAudioEnvelope(cSlice, camSr, envRate);
+
+    const minOverlap = Math.min(Math.floor(envRate * 1.0), Math.floor(Math.min(mEnv.length, cEnv.length) * 0.5));
+    const maxLagBins = Math.min(Math.round(maxLagSec * envRate), Math.max(mEnv.length, cEnv.length) - minOverlap);
+
+    let bestLag = 0, bestScore = -1, secondBest = -1;
+    const scores = new Float32Array(2 * maxLagBins + 1);
+
+    for (let lag = -maxLagBins; lag <= maxLagBins; lag++) {
+      // Align mEnv[i + lag] with cEnv[i]  => when c=0, m=lag => offset = lag / envRate
+      const cStart = Math.max(0, -lag);
+      const cEnd = Math.min(cEnv.length, mEnv.length - lag);
+      const overlap = cEnd - cStart;
+      if (overlap < minOverlap) continue;
+
+      let dot = 0, eM = 0, eC = 0;
+      for (let i = cStart; i < cEnd; i++) {
+        const mv = mEnv[i + lag];
+        const cv = cEnv[i];
+        dot += mv * cv;
+        eM += mv * mv;
+        eC += cv * cv;
+      }
+      const denom = Math.sqrt(eM * eC);
+      const r = denom > 1e-9 ? (dot / denom) : 0;
+      scores[lag + maxLagBins] = r;
+      if (r > bestScore) { bestScore = r; bestLag = lag; }
+    }
+
+    // Find second-best peak at least 0.25 s away for confidence ratio
+    const guardBins = Math.round(0.25 * envRate);
+    for (let lag = -maxLagBins; lag <= maxLagBins; lag++) {
+      if (Math.abs(lag - bestLag) < guardBins) continue;
+      const r = scores[lag + maxLagBins];
+      if (r > secondBest) secondBest = r;
+    }
+
+    let offsetSec = bestLag / envRate;
+
+    // Stage 2: Fine waveform refinement at 4 kHz within ±30 ms of coarse lag
+    const fineSr = 4000;
+    const mFine = downsampleMono(mSlice, masterSr, fineSr);
+    const cFine = downsampleMono(cSlice, camSr, fineSr);
+    const centerLag = Math.round(offsetSec * fineSr);
+    const win = Math.round(0.030 * fineSr); // ±30 ms
+    let fineBestLag = centerLag, fineBestR = -2;
+    let rPrev = 0, rCur = 0, rNext = 0;
+    const fineScores = new Map();
+
+    for (let lag = centerLag - win; lag <= centerLag + win; lag++) {
+      const cStart = Math.max(0, -lag);
+      const cEnd = Math.min(cFine.length, mFine.length - lag);
+      const overlap = cEnd - cStart;
+      if (overlap < 400) continue;
+      // Stride 1 for maximum accuracy (window is small, ~240 lags)
+      const step = overlap > 32000 ? 2 : 1;
+      let dot = 0, eM = 0, eC = 0;
+      for (let i = cStart; i < cEnd; i += step) {
+        const mv = mFine[i + lag];
+        const cv = cFine[i];
+        dot += mv * cv;
+        eM += mv * mv;
+        eC += cv * cv;
+      }
+      const denom = Math.sqrt(eM * eC);
+      const r = denom > 1e-9 ? (dot / denom) : 0;
+      fineScores.set(lag, r);
+      if (r > fineBestR) { fineBestR = r; fineBestLag = lag; }
+    }
+
+    // Use fine waveform lag if it correlated strongly (phase-aligned audio); otherwise keep envelope lag
+    if (fineBestR > 0.25) {
+      rPrev = fineScores.get(fineBestLag - 1) || fineBestR;
+      rCur = fineBestR;
+      rNext = fineScores.get(fineBestLag + 1) || fineBestR;
+      const denomP = (rPrev - 2 * rCur + rNext);
+      const sub = Math.abs(denomP) > 1e-9 ? clamp(0.5 * (rPrev - rNext) / denomP, -0.5, 0.5) : 0;
+      offsetSec = (fineBestLag + sub) / fineSr;
+    }
+
+    const ratio = secondBest > 0.05 ? (bestScore / secondBest) : (bestScore > 0.3 ? 3.0 : 1.0);
+    const confidence = clamp(bestScore, 0, 1);
+    const label = (bestScore >= 0.45 && ratio >= 1.35) || fineBestR >= 0.55 ? 'High'
+      : (bestScore >= 0.25 ? 'Medium' : 'Low');
+
+    return {
+      offsetSec: Math.round(offsetSec * 1000) / 1000,
+      confidence: Math.round(confidence * 100) / 100,
+      fineScore: Math.round(Math.max(0, fineBestR) * 100) / 100,
+      label
+    };
+  }
+
+  // =========================================================================
+  // 7. Phase 2: Camera Cuts Lane & Multitrack Auto-Camera Switching
+  // =========================================================================
+  function normalizeCameraCuts(cameraCuts, totalDuration, defaultCamId) {
+    if (!Array.isArray(cameraCuts) || cameraCuts.length === 0) {
+      return defaultCamId ? [{ id: uid('cc'), start: 0, camId: defaultCamId }] : [];
+    }
+    const sorted = cameraCuts
+      .filter(c => c && c.camId)
+      .map(c => ({ id: c.id || uid('cc'), start: clamp(Number(c.start) || 0, 0, Math.max(0, totalDuration || 1e9)), camId: String(c.camId) }))
+      .sort((a, b) => a.start - b.start);
+
+    const out = [];
+    for (const c of sorted) {
+      const prev = out[out.length - 1];
+      if (prev && Math.abs(c.start - prev.start) < 0.08) {
+        prev.camId = c.camId;
+      } else if (prev && prev.camId === c.camId) {
+        continue; // collapse redundant consecutive switch to same cam
+      } else {
+        out.push(c);
+      }
+    }
+    if (out.length > 0 && out[0].start > 0.01) out[0].start = 0;
+    return out;
+  }
+
+  function getCameraAtTime(cameraCuts, srcTime, fallbackCamId) {
+    if (!cameraCuts || cameraCuts.length === 0) return fallbackCamId || null;
+    let cur = cameraCuts[0].camId;
+    for (let i = 0; i < cameraCuts.length; i++) {
+      if (cameraCuts[i].start <= srcTime + 1e-4) cur = cameraCuts[i].camId;
+      else break;
+    }
+    return cur || fallbackCamId || null;
+  }
+
+  function setCameraSwitchAtTime(cameraCuts, srcTime, camId, totalDuration) {
+    const t = Math.round(clamp(srcTime, 0, totalDuration) * 1000) / 1000;
+    const next = (cameraCuts || []).map(c => Object.assign({}, c));
+    next.push({ id: uid('cc'), start: t, camId });
+    return normalizeCameraCuts(next, totalDuration, camId);
+  }
+
+  /**
+   * Maps audio ripple cuts + camera switches onto edited output-time segments
+   * so multicam export & preview ripple cleanly in lockstep with audio cuts!
+   */
+  function getEffectiveCameraSegments(totalDuration, audioCuts, cameraCuts, fallbackCamId) {
+    const { segments, outputDuration } = computeKeptSegments(totalDuration, audioCuts || []);
+    const cuts = normalizeCameraCuts(cameraCuts, totalDuration, fallbackCamId);
+    const out = [];
+    for (const seg of segments) {
+      // Collect camera switch points strictly inside (seg.sourceStart, seg.sourceEnd)
+      const pts = [seg.sourceStart];
+      for (const cc of cuts) {
+        if (cc.start > seg.sourceStart + 1e-4 && cc.start < seg.sourceEnd - 1e-4) pts.push(cc.start);
+      }
+      pts.push(seg.sourceEnd);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const s0 = pts[i], s1 = pts[i + 1];
+        const o0 = seg.outStart + (s0 - seg.sourceStart);
+        const o1 = seg.outStart + (s1 - seg.sourceStart);
+        out.push({
+          sourceStart: s0,
+          sourceEnd: s1,
+          outStart: o0,
+          outEnd: o1,
+          duration: s1 - s0,
+          camId: getCameraAtTime(cuts, s0 + 1e-4, fallbackCamId)
+        });
+      }
+    }
+    return { segments: out, outputDuration };
+  }
+
+  /**
+   * Multitrack Auto-Camera Switching (RØDECaster Mic -> Camera):
+   * - Analyzes mapped mic tracks in 100 ms hops.
+   * - Enforces minHoldSec (default 2.5 s) so it never rapid-cuts on "uh-huh".
+   * - Switches to wideCamId when 2+ speakers overlap for >= overlapSec or during extended pauses.
+   */
+  function autoSwitchFromMics(tracks, buffersByTrackId, state, opts) {
+    opts = opts || {};
+    const sampleRate = state.sampleRate || 48000;
+    const duration = state.duration || 0;
+    const micToCam = opts.micToCam || {};
+    const wideCamId = opts.wideCamId || null;
+    const minHoldSec = clamp(Number(opts.minHoldSec ?? 2.5), 0.5, 15);
+    const thresholdDb = Number(opts.thresholdDb ?? -42);
+    const overlapSec = clamp(Number(opts.overlapSec ?? 1.0), 0.3, 5);
+    const silenceWideSec = clamp(Number(opts.silenceWideSec ?? 2.0), 0.5, 10);
+
+    const mappedTracks = (tracks || []).filter(t => !t.hidden && !t.muted && micToCam[t.id] && buffersByTrackId[t.id]);
+    const fallbackCam = wideCamId || (mappedTracks[0] ? micToCam[mappedTracks[0].id] : null);
+    if (!fallbackCam || duration <= 0) return [];
+
+    const hopSec = 0.1;
+    const hopSamples = Math.max(1, Math.round(sampleRate * hopSec));
+    const numFrames = Math.ceil(duration / hopSec);
+
+    // Precompute per-frame dBFS for each mapped mic track
+    const levels = mappedTracks.map(trk => {
+      const ch = buffersByTrackId[trk.id][0];
+      const arr = new Float32Array(numFrames);
+      const gainLin = dbToLin(trk.gainDb || 0);
+      for (let f = 0; f < numFrames; f++) {
+        const s0 = f * hopSamples;
+        const s1 = Math.min(ch.length, s0 + hopSamples);
+        if (s1 <= s0) { arr[f] = -120; continue; }
+        const tMid = (s0 + s1) * 0.5 / sampleRate;
+        const regG = regionGainAtSample(Math.floor(tMid * sampleRate), sampleRate, trk.regions);
+        let sumSq = 0;
+        for (let i = s0; i < s1; i += 2) {
+          const v = ch[i] * gainLin * regG;
+          sumSq += v * v;
+        }
+        arr[f] = linToDb(Math.sqrt(sumSq / Math.max(1, (s1 - s0) / 2)));
+      }
+      return arr;
+    });
+
+    // Pick initial camera from the first active speaker in the opening 2.0s (avoids starting on Wide just for 0.5s pre-roll)
+    let initCam = fallbackCam;
+    for (let f = 0; f < Math.min(numFrames, 20); f++) {
+      let bestIdx = -1, bestDb = -120;
+      for (let k = 0; k < mappedTracks.length; k++) {
+        if (levels[k][f] > bestDb) { bestDb = levels[k][f]; bestIdx = k; }
+      }
+      if (bestDb >= thresholdDb && bestIdx >= 0) { initCam = micToCam[mappedTracks[bestIdx].id]; break; }
+    }
+
+    const cuts = [{ id: uid('cc'), start: 0, camId: initCam }];
+    let currentCam = initCam;
+    let lastSwitchTime = 0;
+    let overlapRun = 0;
+    let silenceRun = 0;
+    let pendingCam = initCam;
+    let pendingRun = 0;
+    const confirmSec = 0.4; // require 400 ms consistent dominance so brief coughs/uh-huhs don't hijack camera
+
+    for (let f = 0; f < numFrames; f++) {
+      const t = f * hopSec;
+      let bestIdx = -1, bestDb = -120, secondDb = -120;
+      for (let k = 0; k < mappedTracks.length; k++) {
+        const db = levels[k][f];
+        if (db > bestDb) { secondDb = bestDb; bestDb = db; bestIdx = k; }
+        else if (db > secondDb) { secondDb = db; }
+      }
+
+      const activeBest = bestDb >= thresholdDb;
+      const activeSecond = secondDb >= thresholdDb && (bestDb - secondDb) <= 10.0;
+
+      if (activeBest && activeSecond) { overlapRun += hopSec; silenceRun = 0; }
+      else if (!activeBest) { silenceRun += hopSec; overlapRun = Math.max(0, overlapRun - hopSec); }
+      else { overlapRun = Math.max(0, overlapRun - hopSec * 0.5); silenceRun = 0; }
+
+      let desiredCam = currentCam;
+      let confirmed = false;
+      if (wideCamId && overlapRun >= overlapSec) {
+        desiredCam = wideCamId;
+        confirmed = true;
+      } else if (wideCamId && silenceRun >= silenceWideSec) {
+        desiredCam = wideCamId;
+        confirmed = true;
+      } else if (activeBest && bestIdx >= 0) {
+        const cand = micToCam[mappedTracks[bestIdx].id];
+        if (cand === pendingCam) pendingRun += hopSec;
+        else { pendingCam = cand; pendingRun = hopSec; }
+        if (pendingRun >= confirmSec) { desiredCam = cand; confirmed = true; }
+      }
+
+      if (confirmed && desiredCam !== currentCam && (t - lastSwitchTime) >= minHoldSec) {
+        currentCam = desiredCam;
+        cuts.push({ id: uid('cc'), start: Math.round(t * 100) / 100, camId: currentCam });
+        lastSwitchTime = t;
+      }
+    }
+
+    return normalizeCameraCuts(cuts, duration, fallbackCam);
+  }
+
+  // =========================================================================
+  // 8. Waveform Peak Extraction & Demo Episode Generator
   // =========================================================================
   function computeWaveformPeaks(chArrays, buckets) {
     buckets = Math.max(64, buckets || 1200);
@@ -878,16 +1202,12 @@
     return peaks;
   }
 
-  // =========================================================================
-  // 7. Synthetic Demo Episode Generator (RØDECaster Pro II 16-ch style)
-  // =========================================================================
   function synthVoiceBurst(buf, sr, startSec, endSec, baseHz, amp, seed) {
     const s0 = Math.floor(startSec * sr);
     const s1 = Math.min(buf.length, Math.floor(endSec * sr));
     for (let i = s0; i < s1; i++) {
       const t = (i - s0) / sr;
       const dur = endSec - startSec;
-      // Word-like syllable envelope
       const syll = 0.5 + 0.5 * Math.sin(2 * Math.PI * (3.2 + (seed % 3) * 0.6) * t + seed);
       const env = Math.min(1, t / 0.04) * Math.min(1, (dur - t) / 0.05) * (0.25 + 0.75 * syll * syll);
       const f = baseHz * (1 + 0.06 * Math.sin(2 * Math.PI * 1.4 * t + seed));
@@ -910,7 +1230,6 @@
       const dur = endSec - startSec;
       rng = (rng * 1664525 + 1013904223) >>> 0;
       const noise = ((rng / 0xFFFFFFFF) * 2 - 1);
-      // Double-burst cough envelope
       const b1 = Math.exp(-Math.pow((t - dur * 0.28) / (dur * 0.14), 2));
       const b2 = 0.85 * Math.exp(-Math.pow((t - dur * 0.65) / (dur * 0.16), 2));
       const tone = Math.sin(2 * Math.PI * 190 * t);
@@ -922,44 +1241,35 @@
     sampleRate = sampleRate || 48000;
     const dur = 14.0;
     const len = Math.round(dur * sampleRate);
-    // Build a genuine 16-channel RØDECaster Pro II PolyWAV in memory!
     const chs = [];
     for (let c = 0; c < 16; c++) chs.push(new Float32Array(len));
 
     const mic1 = chs[2]; // Host
-    const mic2 = chs[3]; // Guest (quieter, to show Auto-Level!)
-    // Mic 3 & 4 & Bluetooth/Pads/USB left at ultra-low noise floor (-90 dBFS) so auto-hide works
+    const mic2 = chs[3]; // Guest
 
-    // Host intro (0.6s - 4.4s)
-    synthVoiceBurst(mic1, sampleRate, 0.6, 4.4, 142, 0.24, 1);
-    // Guest reply (4.7s - 9.2s) — intentionally quieter (-8 dB)
-    synthVoiceBurst(mic2, sampleRate, 4.7, 9.2, 205, 0.10, 2);
-    // Unwanted cough on Host Mic 1 right at 6.3s - 7.0s while Guest is speaking!
-    synthCough(mic1, sampleRate, 6.3, 7.0, 0.38);
-    // Host outro (9.5s - 13.3s)
-    synthVoiceBurst(mic1, sampleRate, 9.5, 13.3, 148, 0.23, 3);
+    // Host intro (0.5s - 4.4s)
+    synthVoiceBurst(mic1, sampleRate, 0.5, 4.4, 142, 0.28, 1);
+    // Guest reply (4.6s - 8.8s)
+    synthVoiceBurst(mic2, sampleRate, 4.6, 8.8, 205, 0.22, 2);
+    // Brief cough on Host Mic 1 at 6.3s - 7.0s while Guest is speaking
+    synthCough(mic1, sampleRate, 6.3, 7.0, 0.30);
+    // Simultaneous laughter / cross-talk (8.9s - 10.6s) -> triggers Wide in Auto-Switch!
+    synthVoiceBurst(mic1, sampleRate, 8.9, 10.6, 155, 0.22, 4);
+    synthVoiceBurst(mic2, sampleRate, 8.9, 10.6, 215, 0.22, 5);
+    // Host outro (10.8s - 13.5s)
+    synthVoiceBurst(mic1, sampleRate, 10.8, 13.5, 148, 0.26, 3);
 
-    // Subtle room bleed from Guest into Host mic
-    for (let i = 0; i < len; i++) mic1[i] += mic2[i] * 0.04;
-
-    // Main Mix L/R (ch 0 & 1) = sum of Mic 1 + Mic 2
     for (let i = 0; i < len; i++) {
+      mic1[i] += mic2[i] * 0.03;
       chs[0][i] = mic1[i] + mic2[i];
       chs[1][i] = mic1[i] + mic2[i];
     }
 
     const wavData = {
-      sampleRate,
-      numChannels: 16,
-      bitsPerSample: 24,
-      audioFormat: 1,
-      totalFrames: len,
-      duration: dur,
-      channels: chs,
-      isRF64: false
+      sampleRate, numChannels: 16, bitsPerSample: 24, audioFormat: 1,
+      totalFrames: len, duration: dur, channels: chs, isRF64: false
     };
     const analyzed = analyzeTracks(wavData);
-    // Give friendly names for the demo
     const m1 = analyzed.tracks.find(t => t.name === 'Mic 1');
     const m2 = analyzed.tracks.find(t => t.name === 'Mic 2');
     if (m1) m1.name = 'Mic 1 — Host';
@@ -968,7 +1278,7 @@
   }
 
   // =========================================================================
-  // 8. Project Serialization (.podcast.json)
+  // 9. Project Serialization (.podcast.json v2, backward-compatible with v1)
   // =========================================================================
   function serializeProject(state) {
     return JSON.stringify({
@@ -979,27 +1289,35 @@
       sourceInfo: state.sourceInfo || null,
       cuts: (state.cuts || []).map(c => ({ id: c.id, start: Math.round(c.start * 1000) / 1000, end: Math.round(c.end * 1000) / 1000 })),
       tracks: (state.tracks || []).map(t => ({
-        id: t.id,
-        name: t.name,
-        muted: !!t.muted,
-        solo: !!t.solo,
-        hidden: !!t.hidden,
-        gainDb: Number(t.gainDb) || 0,
-        autoLevel: !!t.autoLevel,
-        color: t.color,
+        id: t.id, name: t.name, muted: !!t.muted, solo: !!t.solo, hidden: !!t.hidden,
+        gainDb: Number(t.gainDb) || 0, autoLevel: !!t.autoLevel, color: t.color,
         regions: (t.regions || []).map(r => ({
-          id: r.id,
-          start: Math.round(r.start * 1000) / 1000,
-          end: Math.round(r.end * 1000) / 1000,
-          depthDb: Number(r.depthDb)
+          id: r.id, start: Math.round(r.start * 1000) / 1000, end: Math.round(r.end * 1000) / 1000, depthDb: Number(r.depthDb)
         }))
       })),
       mastering: {
-        targetLufs: Number(state.mastering?.targetLufs ?? -16),
+        masterMode: state.mastering?.masterMode || 'limiter',
+        makeupDb: Number(state.mastering?.makeupDb ?? 0),
         truePeakCeilingDb: Number(state.mastering?.truePeakCeilingDb ?? -1.0),
         highPass80: state.mastering?.highPass80 !== false,
-        speechLeveler: state.mastering?.speechLeveler !== false,
-        normalize: state.mastering?.normalize !== false
+        targetLufs: Number(state.mastering?.targetLufs ?? -16)
+      },
+      cameras: (state.cameras || []).map(c => ({
+        id: c.id, name: c.name, filename: c.filename || '',
+        offsetSec: Math.round((Number(c.offsetSec) || 0) * 1000) / 1000,
+        fit: c.fit || 'cover', width: c.width || 0, height: c.height || 0,
+        duration: c.duration || 0, syncConfidence: c.syncConfidence || null,
+        color: c.color
+      })),
+      cameraCuts: (state.cameraCuts || []).map(cc => ({
+        id: cc.id, start: Math.round(cc.start * 1000) / 1000, camId: cc.camId
+      })),
+      micToCam: state.micToCam || {},
+      autoSwitch: {
+        wideCamId: state.autoSwitch?.wideCamId || '',
+        minHoldSec: Number(state.autoSwitch?.minHoldSec ?? 2.5),
+        thresholdDb: Number(state.autoSwitch?.thresholdDb ?? -42),
+        overlapSec: Number(state.autoSwitch?.overlapSec ?? 1.0)
       },
       visual: {
         bgPreset: state.visual?.bgPreset || 'midnight',
@@ -1009,43 +1327,59 @@
         logoOpacity: Number(state.visual?.logoOpacity ?? 95),
         showText: state.visual?.showText !== false,
         showWaveform: state.visual?.showWaveform !== false,
-        resolution: Number(state.visual?.resolution ?? 1080)
+        resolution: Number(state.visual?.resolution ?? 1080),
+        multicamFps: Number(state.visual?.multicamFps ?? 24)
       }
     }, null, 2);
   }
 
   function deserializeProject(text) {
     const obj = typeof text === 'string' ? JSON.parse(text) : text;
-    if (!obj || obj.schema !== SCHEMA_VERSION) {
-      throw new Error('Not a valid Podcast Studio project file (expected schema "' + SCHEMA_VERSION + '").');
+    if (!obj || !SUPPORTED_SCHEMAS.includes(obj.schema)) {
+      throw new Error('Not a valid Podcast Studio project file (got schema "' + (obj && obj.schema) + '").');
     }
+    const isV1 = obj.schema === 'podcast-studio-v1';
     return {
+      schema: obj.schema,
       title: String(obj.title || 'Untitled Episode'),
       subtitle: String(obj.subtitle || ''),
       sourceInfo: obj.sourceInfo || null,
       cuts: Array.isArray(obj.cuts) ? obj.cuts.map(c => ({ id: c.id || uid('cut'), start: Number(c.start) || 0, end: Number(c.end) || 0 })) : [],
       tracks: Array.isArray(obj.tracks) ? obj.tracks.map(t => ({
-        id: String(t.id),
-        name: String(t.name || 'Track'),
-        muted: !!t.muted,
-        solo: !!t.solo,
-        hidden: !!t.hidden,
-        gainDb: Number(t.gainDb) || 0,
-        autoLevel: !!t.autoLevel,
-        color: t.color || TRACK_COLORS[0],
+        id: String(t.id), name: String(t.name || 'Track'), muted: !!t.muted, solo: !!t.solo, hidden: !!t.hidden,
+        gainDb: Number(t.gainDb) || 0, autoLevel: !!t.autoLevel, color: t.color || TRACK_COLORS[0],
         regions: Array.isArray(t.regions) ? t.regions.map(r => ({
-          id: r.id || uid('reg'),
-          start: Number(r.start) || 0,
-          end: Number(r.end) || 0,
-          depthDb: Number(r.depthDb ?? -60)
+          id: r.id || uid('reg'), start: Number(r.start) || 0, end: Number(r.end) || 0, depthDb: Number(r.depthDb ?? -60)
         })) : []
       })) : [],
       mastering: {
-        targetLufs: Number(obj.mastering?.targetLufs ?? -16),
+        masterMode: isV1 ? 'limiter' : (obj.mastering?.masterMode || 'limiter'),
+        makeupDb: Number(obj.mastering?.makeupDb ?? 0),
         truePeakCeilingDb: Number(obj.mastering?.truePeakCeilingDb ?? -1.0),
         highPass80: obj.mastering?.highPass80 !== false,
-        speechLeveler: obj.mastering?.speechLeveler !== false,
-        normalize: obj.mastering?.normalize !== false
+        targetLufs: Number(obj.mastering?.targetLufs ?? -16)
+      },
+      cameras: Array.isArray(obj.cameras) ? obj.cameras.map((c, idx) => ({
+        id: String(c.id || ('cam_' + (idx + 1))),
+        name: String(c.name || ('Cam ' + (idx + 1))),
+        filename: String(c.filename || ''),
+        offsetSec: Number(c.offsetSec) || 0,
+        fit: c.fit || 'cover',
+        width: Number(c.width) || 0,
+        height: Number(c.height) || 0,
+        duration: Number(c.duration) || 0,
+        syncConfidence: c.syncConfidence || null,
+        color: c.color || CAM_COLORS[idx % CAM_COLORS.length]
+      })) : [],
+      cameraCuts: Array.isArray(obj.cameraCuts) ? obj.cameraCuts.map(cc => ({
+        id: cc.id || uid('cc'), start: Number(cc.start) || 0, camId: String(cc.camId)
+      })) : [],
+      micToCam: obj.micToCam || {},
+      autoSwitch: {
+        wideCamId: String(obj.autoSwitch?.wideCamId || ''),
+        minHoldSec: Number(obj.autoSwitch?.minHoldSec ?? 2.5),
+        thresholdDb: Number(obj.autoSwitch?.thresholdDb ?? -42),
+        overlapSec: Number(obj.autoSwitch?.overlapSec ?? 1.0)
       },
       visual: {
         bgPreset: obj.visual?.bgPreset || 'midnight',
@@ -1055,7 +1389,8 @@
         logoOpacity: Number(obj.visual?.logoOpacity ?? 95),
         showText: obj.visual?.showText !== false,
         showWaveform: obj.visual?.showWaveform !== false,
-        resolution: Number(obj.visual?.resolution ?? 1080)
+        resolution: Number(obj.visual?.resolution ?? 1080),
+        multicamFps: Number(obj.visual?.multicamFps ?? 24)
       }
     };
   }
@@ -1063,6 +1398,7 @@
   return {
     SCHEMA_VERSION,
     TRACK_COLORS,
+    CAM_COLORS,
     clamp,
     dbToLin,
     linToDb,
@@ -1080,7 +1416,15 @@
     mapSourceToOutput,
     renderMix,
     measureLufs,
+    applyCleanLimiter,
     processMastering,
+    computeAudioEnvelope,
+    syncAudioOffset,
+    normalizeCameraCuts,
+    getCameraAtTime,
+    setCameraSwitchAtTime,
+    getEffectiveCameraSegments,
+    autoSwitchFromMics,
     computeWaveformPeaks,
     generateDemoEpisode,
     serializeProject,
