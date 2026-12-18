@@ -1,0 +1,5 @@
+dist/
+*.mp4
+*.wav
+.DS_Store
+__pycache__/

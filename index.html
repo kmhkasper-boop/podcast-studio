@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Podcast Studio</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#16161d">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="topbar">
+    <span class="brand" title="Podcast Studio">🎙</span>
+    <span class="brand-name">Podcast Studio</span>
+    <span class="pill ver" id="verPill">v1.0</span>
+    <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
+
+    <nav class="stepper" role="tablist" aria-label="Workflow steps">
+      <button id="stepBtn1" class="step-btn on" data-step="import" role="tab" aria-selected="true"><span class="step-num">1</span> Import</button>
+      <span class="step-arrow">›</span>
+      <button id="stepBtn2" class="step-btn" data-step="edit" role="tab" aria-selected="false" disabled><span class="step-num">2</span> Clean &amp; Cut</button>
+      <span class="step-arrow">›</span>
+      <button id="stepBtn3" class="step-btn" data-step="export" role="tab" aria-selected="false" disabled><span class="step-num">3</span> Export</button>
+    </nav>
+
+    <div class="spacer"></div>
+
+    <button id="saveProjBtn" title="Save edits &amp; settings (.podcast.json)" disabled>💾 Save Project</button>
+    <button id="loadProjBtn" title="Load a saved .podcast.json project">📂 Load Project</button>
+    <input id="loadProjInput" type="file" accept=".json,.podcast.json" hidden>
+    <button id="helpBtn" title="Volunteer Quick-Start Guide &amp; Shortcuts">? Help</button>
+  </header>
+
+  <main id="workspace">
+    <!-- ==================== STEP 1: IMPORT ==================== -->
+    <section id="viewImport" class="view">
+      <div class="import-wrap">
+        <div class="import-hero">
+          <h1>Edit podcasts cleanly in your browser</h1>
+          <p class="muted">Drop a <strong>RØDECaster Pro II PolyWAV</strong> (14, 16, or 20 channels), multiple individual mic WAVs, or a regular stereo/mono audio file. Everything stays 100% private on your computer.</p>
+        </div>
+
+        <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Drop audio files or click to choose">
+          <div class="drop-icon">🎚️</div>
+          <div class="drop-title">Drop podcast audio here</div>
+          <div class="drop-sub muted">or click to browse · Supports PolyWAV (16/24-bit 48 kHz), WAV, MP3, M4A, FLAC, OGG</div>
+          <div class="drop-badges">
+            <span class="pill">RØDECaster Pro II 14/16/20-ch</span>
+            <span class="pill">Multiple Mic WAVs</span>
+            <span class="pill">Stereo / Mono</span>
+          </div>
+          <input id="audioFileInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" multiple hidden>
+        </div>
+
+        <div class="import-actions">
+          <button id="chooseFilesBtn" class="primary">📁 Choose Audio File(s)</button>
+          <button id="loadDemoBtn">🎧 Load Demo Episode</button>
+        </div>
+
+        <div id="importProgress" class="import-progress" hidden>
+          <div class="spinner"></div>
+          <span id="importProgressText">Decoding audio…</span>
+        </div>
+
+        <div id="importSummary" class="card summary-card" hidden>
+          <div class="summary-head">
+            <div>
+              <h2 id="summaryTitle">Audio Loaded</h2>
+              <div id="summaryMeta" class="muted"></div>
+            </div>
+            <button id="goToEditBtn" class="primary big-btn">Continue to Clean &amp; Cut →</button>
+          </div>
+          <div id="summaryNotes" class="summary-notes"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== STEP 2: CLEAN & CUT ==================== -->
+    <section id="viewEdit" class="view" hidden>
+      <div class="edit-toolbar">
+        <div class="tool-group">
+          <button id="playBtn" class="primary" title="Play / Pause (Space)">▶ Play</button>
+          <button id="skipBackBtn" title="Back 5 seconds (←)">↺ 5s</button>
+          <button id="skipFwdBtn" title="Forward 5 seconds (→)">5s ↻</button>
+          <span id="timeDisplay" class="time-display">00:00.0 / 00:00.0</span>
+        </div>
+
+        <div class="tool-sep"></div>
+
+        <div class="tool-group">
+          <button id="cutBtn" title="Ripple-cut selected range across all tracks (Delete / Backspace)" disabled>✂ Cut out</button>
+          <button id="splitBtn" title="Add split marker at playhead (B)">┃ Split</button>
+          <button id="muteRegBtn" title="Silence or duck selected range on the active track only (M)" disabled>🔇 Silence on track</button>
+          <select id="muteDepthSel" title="Silence / duck depth for per-track regions" aria-label="Per-track silence depth">
+            <option value="-60">-60 dB (Mute)</option>
+            <option value="-18">-18 dB (Soft Duck)</option>
+          </select>
+          <button id="clearSelBtn" title="Clear selection (Esc)" disabled>Clear</button>
+        </div>
+
+        <div class="tool-sep"></div>
+
+        <div class="tool-group">
+          <button id="undoBtn" title="Undo (⌘Z)" disabled>↶</button>
+          <button id="redoBtn" title="Redo (⌘⇧Z)" disabled>↷</button>
+        </div>
+
+        <div class="spacer"></div>
+
+        <div class="tool-group">
+          <div id="mixModeWrap" class="seg" hidden title="Compare your multitrack mix against the RØDECaster Main Mix">
+            <button id="mixModeMulti" class="on">Multitrack Mix</button>
+            <button id="mixModeMain">Main Mix (ref)</button>
+          </div>
+          <label id="unusedToggleWrap" class="chk" hidden>
+            <input type="checkbox" id="showUnusedChk">
+            <span id="unusedToggleLabel">Show unused (0)</span>
+          </label>
+          <label class="zoom-wrap" title="Zoom timeline (or ⌘/Ctrl + mouse wheel)">
+            <span>Zoom</span>
+            <input id="zoomSlider" type="range" min="1" max="20" step="0.5" value="1">
+          </label>
+          <button id="goToExportBtn" class="primary">Next: Export →</button>
+        </div>
+      </div>
+
+      <div class="loudness-bar">
+        <div class="loudness-badge" id="lufsBadge" title="Live ITU-R BS.1770-4 / EBU R128 loudness measurement">
+          <span class="dot"></span>
+          <span id="lufsText">Measuring loudness…</span>
+        </div>
+        <div class="spacer"></div>
+        <label class="inline-ctrl">
+          <span class="muted">Target</span>
+          <select id="targetLufsSel" aria-label="Target loudness">
+            <option value="-16" selected>-16 LUFS (Podcast Stereo)</option>
+            <option value="-14">-14 LUFS (YouTube)</option>
+            <option value="-19">-19 LUFS (Podcast Mono)</option>
+          </select>
+        </label>
+        <label class="chk" title="Removes low-end mic rumble and table bumps below 80 Hz">
+          <input type="checkbox" id="hpfChk" checked> 80 Hz Rumble Filter
+        </label>
+        <label class="chk" title="Gently evens out loud laughs and quiet sentences">
+          <input type="checkbox" id="levelerChk" checked> Speech Leveler
+        </label>
+        <label class="chk" title="Applies broadcast loudness normalization &amp; -1.0 dBTP limiter">
+          <input type="checkbox" id="normChk" checked> Auto-Loudness
+        </label>
+      </div>
+
+      <div class="edit-hint muted" id="editHint">
+        💡 <strong>Tip:</strong> Drag on any waveform to select a region, then press <code>Delete</code> to ripple-cut across all tracks, or <code>M</code> to silence a cough on the selected track only. Click any red cut or amber mute block to remove it.
+      </div>
+
+      <div id="timelineWrap" class="timeline-wrap">
+        <div id="rulerRow" class="ruler-row">
+          <div class="track-head-spacer">
+            <span class="muted">Tracks</span>
+            <span id="cutCountPill" class="pill" hidden>0 cuts</span>
+          </div>
+          <div id="rulerScroll" class="ruler-scroll">
+            <canvas id="rulerCanvas" height="32"></canvas>
+            <div id="cutChips" class="cut-chips"></div>
+          </div>
+        </div>
+        <div id="tracksContainer" class="tracks-container"></div>
+      </div>
+    </section>
+
+    <!-- ==================== STEP 3: EXPORT ==================== -->
+    <section id="viewExport" class="view" hidden>
+      <div class="export-grid">
+        <div class="export-preview-col">
+          <div class="card preview-card">
+            <div class="card-head">
+              <h3>MP4 Video Frame Preview (16:9)</h3>
+              <span id="exportDurPill" class="pill">00:00</span>
+            </div>
+            <div class="canvas-frame">
+              <canvas id="exportPreviewCanvas" width="960" height="540"></canvas>
+            </div>
+            <div class="preview-scrub">
+              <span class="muted">Preview time</span>
+              <input id="previewScrub" type="range" min="0" max="10" step="0.05" value="2">
+              <span id="previewTimeLbl" class="mono">00:02.0</span>
+            </div>
+          </div>
+
+          <div class="card loudness-summary-card">
+            <h3>Broadcast Loudness Summary</h3>
+            <div class="metrics-row">
+              <div class="metric">
+                <div class="metric-lbl muted">Input Loudness</div>
+                <div class="metric-val" id="sumInLufs">—</div>
+              </div>
+              <div class="metric arrow">→</div>
+              <div class="metric highlight">
+                <div class="metric-lbl muted">Output Loudness</div>
+                <div class="metric-val" id="sumOutLufs">—</div>
+              </div>
+              <div class="metric">
+                <div class="metric-lbl muted">True Peak</div>
+                <div class="metric-val" id="sumOutPeak">—</div>
+              </div>
+              <div class="metric">
+                <div class="metric-lbl muted">Edited Length</div>
+                <div class="metric-val" id="sumOutDur">—</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="export-controls-col">
+          <div class="card">
+            <h3>Visual Card (Audio-Only MP4)</h3>
+
+            <div class="form-row">
+              <label>Background Preset</label>
+              <div class="preset-swatches" id="bgPresets">
+                <button class="swatch on" data-preset="midnight" title="Midnight Studio"></button>
+                <button class="swatch" data-preset="amber" title="Warm Amber"></button>
+                <button class="swatch" data-preset="ocean" title="Deep Ocean"></button>
+                <button class="swatch" data-preset="forest" title="Forest Slate"></button>
+                <button class="swatch" data-preset="charcoal" title="Clean Charcoal"></button>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label>Background Image</label>
+              <div class="inline-row">
+                <button id="bgUploadBtn">🖼 Upload Image</button>
+                <input id="bgFileInput" type="file" accept="image/*" hidden>
+                <select id="bgFitSel" aria-label="Background image fit">
+                  <option value="cover">Cover (Fill)</option>
+                  <option value="fit">Fit (Letterbox)</option>
+                </select>
+                <button id="bgClearBtn" class="danger" hidden>✕</button>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label>Logo Overlay</label>
+              <div class="inline-row">
+                <button id="logoUploadBtn">🏷 Upload Logo</button>
+                <input id="logoFileInput" type="file" accept="image/*" hidden>
+                <select id="logoPosSel" aria-label="Logo position">
+                  <option value="top-left">Top-Left</option>
+                  <option value="top-right" selected>Top-Right</option>
+                  <option value="bottom-left">Bottom-Left</option>
+                  <option value="bottom-right">Bottom-Right</option>
+                  <option value="center">Center</option>
+                </select>
+                <button id="logoClearBtn" class="danger" hidden>✕</button>
+              </div>
+              <div class="sliders-pair">
+                <label class="mini-slider"><span>Size</span><input id="logoSizeSlider" type="range" min="8" max="45" value="16"><span id="logoSizeVal">16%</span></label>
+                <label class="mini-slider"><span>Opacity</span><input id="logoOpacitySlider" type="range" min="20" max="100" value="95"><span id="logoOpacityVal">95%</span></label>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label>Title &amp; Subtitle</label>
+              <input id="exportTitleInput" type="text" placeholder="Episode title…">
+              <input id="exportSubtitleInput" type="text" placeholder="Optional subtitle (e.g. Guest name, date)…">
+              <div class="inline-row">
+                <label class="chk"><input type="checkbox" id="showTextChk" checked> Show title overlay</label>
+                <label class="chk"><input type="checkbox" id="showWaveChk" checked> Animated audio waveform</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Render &amp; Download</h3>
+            <div class="form-row inline-row">
+              <label class="inline-ctrl">
+                <span class="muted">Video</span>
+                <select id="mp4ResSel" aria-label="MP4 resolution">
+                  <option value="1080">1080p (1920×1080)</option>
+                  <option value="720">720p (1280×720) · faster</option>
+                </select>
+              </label>
+              <label class="inline-ctrl">
+                <span class="muted">WAV</span>
+                <select id="wavBitSel" aria-label="WAV bit depth">
+                  <option value="16">16-bit / 48 kHz</option>
+                  <option value="24">24-bit / 48 kHz</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="exportProgWrap" class="export-prog" hidden>
+              <progress id="exportProgBar" max="1" value="0"></progress>
+              <div class="inline-row">
+                <span id="exportProgText" class="muted">Preparing…</span>
+                <div class="spacer"></div>
+                <button id="exportCancelBtn" class="danger">Cancel</button>
+              </div>
+            </div>
+
+            <div class="export-btns">
+              <button id="exportMp4Btn" class="primary big-btn">🎬 Export MP4</button>
+              <button id="exportWavBtn" class="big-btn">🎵 Export WAV</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Volunteer Quick-Start Modal -->
+  <div id="helpModal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+      <div class="modal-head">
+        <h2 id="helpTitle">🎙 Podcast Studio — Volunteer Quick-Start</h2>
+        <button id="helpCloseBtn" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="help-steps">
+          <div class="help-step">
+            <span class="step-badge">1</span>
+            <div>
+              <strong>Import</strong> — Drop your RØDECaster Pro II PolyWAV (14, 16, or 20 channels), multiple mic WAV files, or a stereo audio file. Unused silent mics are hidden automatically, and Main Mix is muted so audio never doubles up.
+            </div>
+          </div>
+          <div class="help-step">
+            <span class="step-badge">2</span>
+            <div>
+              <strong>Clean &amp; Cut</strong> — Drag across any waveform to select a mistake or dead air, then press <code>Delete</code> to ripple-cut it across all tracks (with smooth click-free crossfades). To silence a cough on just one mic while others keep talking, select it on that track and press <code>M</code>.
+            </div>
+          </div>
+          <div class="help-step">
+            <span class="step-badge">3</span>
+            <div>
+              <strong>Export</strong> — Your podcast is automatically leveled to <strong>-16 LUFS</strong> (true peak <code>-1.0 dBTP</code>) so every episode matches. Add your background image and logo, preview the frame, and click <strong>Export MP4</strong> or <strong>Export WAV</strong>.
+            </div>
+          </div>
+        </div>
+        <h3>Keyboard Shortcuts</h3>
+        <div class="shortcut-grid">
+          <div><kbd>Space</kbd> Play / Pause</div>
+          <div><kbd>J</kbd> / <kbd>K</kbd> / <kbd>L</kbd> Shuttle back / stop / forward</div>
+          <div><kbd>←</kbd> / <kbd>→</kbd> Jump ±5 seconds</div>
+          <div><kbd>Delete</kbd> / <kbd>Backspace</kbd> Ripple-cut selection</div>
+          <div><kbd>M</kbd> Silence/duck selection on active track</div>
+          <div><kbd>B</kbd> Drop split marker at playhead</div>
+          <div><kbd>⌘Z</kbd> / <kbd>⌘⇧Z</kbd> Undo / Redo</div>
+          <div><kbd>⌘</kbd> + Wheel Zoom timeline</div>
+          <div><kbd>Esc</kbd> Clear selection</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="vendor/mp4-muxer.min.js"></script>
+  <script src="lib.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
