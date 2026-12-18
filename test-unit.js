@@ -15,7 +15,7 @@ function test(name, fn) {
   }
 }
 
-console.log('Running Podcast Studio v3.1 lib.js unit tests...');
+console.log('Running Podcast Studio v3.2 lib.js unit tests...');
 
 // 1. PolyWAV parsing
 test('16-ch 24-bit RØDECaster Pro II PolyWAV parse + silent auto-hide + Main Mix auto-mute', () => {
@@ -431,7 +431,7 @@ test('exportResolveOtio & exportResolveFcpxml produce valid timelines with exact
   assert.strictEqual(cam2Clip.source_range.start_time.value, 170);
   assert.ok(vTracks[0].markers.some(m => m.color === 'YELLOW'));
   assert.ok(vTracks[0].markers.some(m => m.color === 'BLUE'));
-  assert.ok(aTracks[0].children[0].markers.some(m => m.color === 'ORANGE'));
+  assert.ok(aTracks[0].children.some(c => c.markers.some(m => m.color === 'ORANGE')));
 
   const xml = L.exportResolveFcpxml(mockState, { includeCameraStack: true });
   assert.ok(xml.includes('<fcpxml version="1.10">'));
@@ -440,6 +440,92 @@ test('exportResolveOtio & exportResolveFcpxml produce valid timelines with exact
   assert.ok(xml.includes('lane="1"') && xml.includes('enabled="0"'));
   assert.ok(xml.includes('role="dialogue"'));
   assert.ok(xml.includes('<marker '));
+});
+
+test('index.html starts with <!doctype html> on line 1 and Resolve card is strictly inside #viewExport', () => {
+  const fs = require('fs');
+  const html = fs.readFileSync('/workspace/podcast-studio/index.html', 'utf8');
+  assert.ok(html.startsWith('<!doctype html>'), 'index.html must start with <!doctype html>');
+  const vStart = html.indexOf('id="viewExport"');
+  const vEnd = html.indexOf('</section>', vStart);
+  const rPos = html.indexOf('id="resolveExportCard"');
+  assert.ok(rPos > vStart && rPos < vEnd, '#resolveExportCard must be inside #viewExport');
+});
+
+test('syncAudioOffset aligns all 3 real Koffie & Kabels cameras within +-50ms with High confidence', () => {
+  const cp = require('child_process');
+  const decode = p => {
+    const b = cp.execFileSync('ffmpeg', ['-v', 'error', '-i', p, '-ac', '1', '-ar', '16000', '-f', 'f32le', '-'], { maxBuffer: 64 * 1024 * 1024 });
+    return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+  };
+  const base = '/workspace/podcast-studio/showcase/koffie-en-kabels/';
+  const master = decode(base + 'Koffie-en-Kabels_RODECaster_16ch.wav');
+  for (const [fn, expected] of [
+    ['Cam1_Bram_SonyFX3_1080p25.mp4', -1.50],
+    ['Cam2_Noor_Canon_1080p24.mp4', 1.80],
+    ['Cam3_Wide_iPhone_720p30.mp4', -0.90]
+  ]) {
+    const cam = decode(base + fn);
+    const res = L.syncAudioOffset(master, 16000, cam, 16000);
+    assert.ok(Math.abs(res.offsetSec - expected) <= 0.05, fn + ' offset ' + res.offsetSec + ' != ' + expected);
+    assert.strictEqual(res.label, 'High', fn + ' expected High confidence, got ' + res.label);
+  }
+});
+
+test('autoSwitchFromMics triggers Wide Cam at overlap start & setCameraSwitchAtTime preserves downstream cuts', () => {
+  const sr = 8000, dur = 12, N = sr * dur;
+  const ch1 = new Float32Array(N), ch2 = new Float32Array(N);
+  // Mic 1 talks 0..8s, Mic 2 overlaps 5.0..7.5s, Mic 2 solo 8..12s
+  for (let i = 0; i < N; i++) {
+    const t = i / sr;
+    if (t < 8.0) ch1[i] = 0.25 * Math.sin(2 * Math.PI * 220 * t);
+    if (t >= 5.0) ch2[i] = 0.25 * Math.sin(2 * Math.PI * 330 * t);
+  }
+  const tracks = [
+    { id: 't1', hidden: false, muted: false, gainDb: 0, regions: [] },
+    { id: 't2', hidden: false, muted: false, gainDb: 0, regions: [] }
+  ];
+  const cuts = L.autoSwitchFromMics(tracks, { t1: [ch1], t2: [ch2] }, { sampleRate: sr, duration: dur }, {
+    micToCam: { t1: 'cam1', t2: 'cam2' }, wideCamId: 'cam3', minHoldSec: 2.0, overlapSec: 0.8
+  });
+  const wideCut = cuts.find(c => c.camId === 'cam3');
+  assert.ok(wideCut && wideCut.start >= 4.8 && wideCut.start <= 5.5, 'Wide cut should trigger at start of overlap (~5.0s), got ' + (wideCut && wideCut.start));
+
+  // Non-destructive live switch at 3.0s preserves downstream cuts at 5.0s+
+  const edited = L.setCameraSwitchAtTime(cuts, 3.0, 'cam2', dur);
+  assert.ok(edited.some(c => Math.abs(c.start - 3.0) < 0.05 && c.camId === 'cam2'));
+  assert.ok(edited.some(c => c.start >= 4.8 && c.camId === 'cam3'), 'Downstream Wide cut must be preserved');
+});
+
+test('Resolve .otio & .fcpxml relink to real PolyWAV, include 1-based channel mapping, and automate mute regions', () => {
+  const st = {
+    title: 'Koffie & Kabels',
+    duration: 20,
+    sampleRate: 48000,
+    sourceFileName: 'Koffie-en-Kabels_RODECaster_16ch.wav',
+    visual: { resolution: 1080, multicamFps: 25 },
+    cuts: [],
+    cameras: [{ id: 'cam1', name: 'Cam 1 — Bram', filename: 'Cam1_Bram_SonyFX3_1080p25.mp4', duration: 22, offsetSec: -1.5 }],
+    cameraCuts: [{ id: 'cc1', start: 0, camId: 'cam1' }],
+    tracks: [
+      { id: 't1', name: 'Mic 1', hidden: false, muted: false, sourceFile: 'Koffie-en-Kabels_RODECaster_16ch.wav', sourceChannel1Based: 3, regions: [{ id: 'r1', start: 5.0, end: 6.0, mode: 'mute' }] },
+      { id: 't2', name: 'Mic 2', hidden: false, muted: false, sourceFile: 'Koffie-en-Kabels_RODECaster_16ch.wav', sourceChannel1Based: 4, regions: [] }
+    ],
+    transcript: L.generateDemoTranscript()
+  };
+  const otio = JSON.parse(L.exportResolveOtio(st));
+  const a1 = otio.tracks.children.find(t => t.kind === 'Audio');
+  assert.strictEqual(a1.children.length, 3, 'A1 should be split into 3 clips around mute region');
+  assert.strictEqual(a1.children[0].media_reference.target_url, 'Koffie-en-Kabels_RODECaster_16ch.wav');
+  assert.strictEqual(a1.children[0].media_reference.metadata.source_channel_1based, 3);
+  assert.strictEqual(a1.children[1].enabled, false, 'Muted sub-clip must have enabled=false');
+  assert.strictEqual(a1.children[1].metadata.Resolve_OTIO.VolumeDb, -60);
+
+  const xml = L.exportResolveFcpxml(st);
+  assert.ok(xml.includes('Koffie-en-Kabels_RODECaster_16ch.wav'));
+  assert.ok(!xml.includes('Mic 1.wav'), 'Must NOT reference non-existent Mic 1.wav');
+  assert.ok(xml.includes('srcCh="3"') && xml.includes('srcCh="4"'));
+  assert.ok(xml.includes('<adjust-volume amount="-60dB"/>') && xml.includes('enabled="0"'));
 });
 
 console.log('\nAll ' + passed + ' unit tests passed!');

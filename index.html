@@ -1,16 +1,4 @@
-
-
-          <div class="card resolve-card">
-            <h3>🎬 DaVinci Resolve Timeline</h3>
-            <div class="form-row">
-              <label class="chk"><input type="checkbox" id="resolveStackChk" checked> Include synced camera stack (V2–V6) for Resolve fine-tuning</label>
-            </div>
-            <div class="export-btns">
-              <button id="exportOtioBtn" class="primary">🎬 Export Resolve .otio (Recommended)</button>
-              <button id="exportFcpxmlBtn">📄 Export Resolve .fcpxml</button>
-            </div>
-            <p class="muted tiny">In DaVinci Resolve: import your source media folder into the Media Pool, then <strong>File → Import → Timeline</strong> and select the <code>.otio</code> or <code>.fcpxml</code> file. Includes all ripple cuts, camera sync offsets, switched V1 cuts, V2–V6 camera stack, and Dutch caption markers.</p>
-          </div><!doctype html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -25,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio">🎙</span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v3.0</span>
+    <span class="pill ver" id="verPill">v3.2</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -535,6 +523,19 @@
               <button id="exportSrtBtn" title="Download Dutch .srt subtitle file (re-timed to your cuts)">📄 Export .srt</button>
               <button id="exportVttBtn" title="Download WebVTT .vtt subtitle file">📄 Export .vtt</button>
             </div>
+
+          <div class="card resolve-card" id="resolveExportCard">
+            <h3>🎬 DaVinci Resolve Timeline</h3>
+            <div class="form-row">
+              <label class="chk"><input type="checkbox" id="resolveStackChk" checked> Include synced camera stack (V2–V6) for Resolve fine-tuning</label>
+            </div>
+            <div class="export-btns">
+              <button id="exportOtioBtn" class="primary">🎬 Export Resolve .otio (Recommended)</button>
+              <button id="exportFcpxmlBtn">📄 Export Resolve .fcpxml</button>
+              <button id="exportSplitWavsBtn">🎙 Download Split Mic WAVs</button>
+            </div>
+            <p class="muted tiny">In DaVinci Resolve: import your source media folder into the Media Pool, then <strong>File → Import → Timeline</strong> and select the <code>.otio</code> or <code>.fcpxml</code> file. Relinks directly to your source PolyWAV/audio with channel mapping, mute automation, camera sync offsets, and Dutch caption markers.</p>
+          </div>
           </div>
         </div>
       </div>
@@ -596,7 +597,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v3.0 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v3.2 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">

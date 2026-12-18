@@ -254,6 +254,8 @@
         duration = wavData.duration;
         const baseName = files[0].name.replace(/\.[^.]+$/, '');
         analyzed = L.analyzeTracks(wavData, { defaultName: baseName });
+        state.sourceFileName = files[0].name;
+        analyzed.tracks.forEach(t => { t.sourceFile = files[0].name; });
         layoutName = analyzed.layoutName + ' · ' + wavData.bitsPerSample + '-bit ' + (sampleRate / 1000).toFixed(1) + ' kHz';
         if (state.title === 'Untitled Episode') {
           state.title = baseName;
@@ -264,7 +266,7 @@
         const decoded = [];
         for (const f of files) {
           setImportBusy(true, 'Decoding ' + f.name + '…');
-          decoded.push({ name: f.name.replace(/\.[^.]+$/, ''), data: await decodeSingleFile(f) });
+          decoded.push({ name: f.name.replace(/\.[^.]+$/, ''), filename: f.name, data: await decodeSingleFile(f) });
         }
         sampleRate = decoded[0].data.sampleRate;
         let maxFrames = 0;
@@ -281,7 +283,7 @@
           const m = L.computeRmsAndPeakDb(chs[0]);
           const id = 'trk_' + (idx + 1);
           tracks.push({
-            id, name: d.name, channelCount: chs.length, collapsedDualMono: false,
+            id, name: d.name, sourceFile: d.filename, sourceChannel1Based: 1, channelCount: chs.length, collapsedDualMono: false,
             isMainMix: false, isSilent: m.rmsDb < -70, hidden: false, muted: false, solo: false,
             gainDb: 0, autoLevel: false, rmsDb: Math.round(m.rmsDb * 10) / 10,
             peakDb: Math.round(m.peakDb * 10) / 10, color: L.TRACK_COLORS[idx % L.TRACK_COLORS.length], regions: []
@@ -536,6 +538,12 @@
     $('multicamPanel').hidden = !hasCams;
     $('camLaneRow').hidden = !hasCams;
     syncExportModeUI();
+  }
+
+  function formatCamLabel(cam, idx) {
+    const n = String(cam && cam.name || '');
+    if (/^cam\s*\d+/i.test(n)) return n;
+    return 'Cam ' + (idx + 1) + ' — ' + (n || ('Camera ' + (idx + 1)));
   }
 
   function renderCameraImportCards() {
@@ -934,8 +942,53 @@
       };
       const offLbl = document.createElement('span');
       offLbl.className = 'mv-offset';
-      offLbl.title = 'Sync offset (click to type ms)';
+      offLbl.title = 'Click to type exact offset (e.g. -1.5 or -1500ms)';
       offLbl.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
+      offLbl.onclick = e => {
+        e.stopPropagation();
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'mv-offset-input';
+        inp.value = cam.offsetSec.toFixed(2);
+        let committed = false;
+        const commit = () => {
+          if (committed) return;
+          committed = true;
+          const raw = inp.value.trim().toLowerCase();
+          let val = parseFloat(raw);
+          if (!Number.isNaN(val)) {
+            if (raw.endsWith('ms')) val = val / 1000;
+            pushUndo();
+            cam.offsetSec = Math.round(val * 1000) / 1000;
+            cam.syncConfidence = 'Manual';
+            renderCameraImportCards();
+            updateMulticamMonitors(true);
+          }
+          offLbl.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
+          if (inp.parentNode) inp.replaceWith(offLbl);
+        };
+        inp.onkeydown = ev => {
+          ev.stopPropagation();
+          if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
+          else if (ev.key === 'Escape') { if (inp.parentNode) inp.replaceWith(offLbl); }
+        };
+        inp.onblur = commit;
+        offLbl.replaceWith(inp);
+        inp.focus();
+        inp.select();
+      };
+      const rstBtn = document.createElement('button');
+      rstBtn.textContent = '↺';
+      rstBtn.title = 'Reset offset to 0.00s';
+      rstBtn.onclick = e => {
+        e.stopPropagation();
+        pushUndo();
+        cam.offsetSec = 0;
+        cam.syncConfidence = null;
+        offLbl.textContent = '+0.00s';
+        renderCameraImportCards();
+        updateMulticamMonitors(true);
+      };
       const chkBtn = document.createElement('button');
       chkBtn.textContent = '🔊';
       chkBtn.title = 'Listen to Cam + Master together for 3s to check sync by ear';
@@ -947,6 +1000,7 @@
         offLbl,
         mkBtn('+1f', 1 / 24, 'Nudge +1 frame'),
         mkBtn('+100', 0.1, 'Nudge +100 ms'),
+        rstBtn,
         chkBtn
       );
 
@@ -1108,7 +1162,7 @@
     state.cameras.forEach((c, i) => {
       const opt = document.createElement('option');
       opt.value = c.id;
-      opt.textContent = 'Cam ' + (i + 1) + ' — ' + c.name;
+      opt.textContent = formatCamLabel(c, i);
       wideSel.appendChild(opt);
     });
     if (!state.autoSwitch.wideCamId && state.cameras.length >= 3) {
@@ -1130,7 +1184,7 @@
       state.cameras.forEach((c, ci) => {
         const opt = document.createElement('option');
         opt.value = c.id;
-        opt.textContent = 'Cam ' + (ci + 1) + ' (' + c.name + ')';
+        opt.textContent = formatCamLabel(c, ci);
         sel.appendChild(opt);
       });
       sel.value = state.micToCam[trk.id] || '';
@@ -1736,7 +1790,7 @@
     if (v.showText) {
       const padX = Math.round(W * 0.06);
       const hasWave = allowWaveform && v.showWaveform;
-      const baseY = hasWave ? Math.round(H * 0.72) : Math.round(H * 0.88);
+      const baseY = !allowWaveform ? Math.round(H * 0.08) : (hasWave ? Math.round(H * 0.72) : Math.round(H * 0.88));
       ctx.save();
       ctx.shadowColor = 'rgba(0,0,0,0.72)'; ctx.shadowBlur = Math.round(H * 0.02);
       ctx.fillStyle = '#ffffff';
@@ -2511,8 +2565,15 @@
     if (state.tracks.length === 0) return null;
     $('diarizeStatus').textContent = 'Analyzing voiceprints across stereo mix…';
     const numSpeakers = Number($('stereoNumSpkSel').value) || 2;
-    const master = getMasterMonoForSync();
-    const res = L.diarizeStereoAudio(master.samples, master.samples, master.sr, { numSpeakers, windowSec: 0.25, thresholdDb: -42 });
+    rebuildMasterCache(true);
+    let leftCh, rightCh, sr;
+    if (masterCache && masterCache.left && masterCache.right) {
+      leftCh = masterCache.left; rightCh = masterCache.right; sr = masterCache.sampleRate;
+    } else {
+      const m = getMasterMonoForSync();
+      leftCh = m.samples; rightCh = m.samples; sr = m.sr;
+    }
+    const res = L.diarizeStereoAudio(leftCh, rightCh, sr, { numSpeakers, windowSec: 0.25, thresholdDb: -42 });
     state.diarization = res;
 
     if ($('motionAssistChk').checked && state.cameras.length >= 2) {
@@ -2524,7 +2585,7 @@
     });
 
     renderStereoSpeakerRows();
-    $('diarizeStatus').textContent = 'Detected ' + res.speakers.length + ' speaker(s) in ' + res.turns.length + ' turns — listen & map each to a camera.';
+    $('diarizeStatus').textContent = 'Detected ' + res.speakers.length + ' speaker(s) in ' + res.turns.length + ' turns' + (res.isNearMono ? ' (near-mono L/R detected — using voiceprint clustering; increase Min Hold or use Multitrack if available)' : '') + ' — listen & map each to a camera.';
     toast('Stereo diarization detected ' + res.speakers.length + ' speaker(s)!');
     return res;
   }
@@ -2552,7 +2613,7 @@
     wideSel.innerHTML = '<option value="">None</option>';
     state.cameras.forEach((c, i) => {
       const opt = document.createElement('option');
-      opt.value = c.id; opt.textContent = 'Cam ' + (i + 1) + ' — ' + c.name;
+      opt.value = c.id; opt.textContent = formatCamLabel(c, i);
       wideSel.appendChild(opt);
     });
     if (state.cameras.length >= 3) wideSel.value = state.cameras[2].id;
@@ -2572,7 +2633,7 @@
       sel.innerHTML = '<option value="">Unassigned</option>';
       state.cameras.forEach((c, ci) => {
         const opt = document.createElement('option');
-        opt.value = c.id; opt.textContent = 'Cam ' + (ci + 1) + ' (' + c.name + ')';
+        opt.value = c.id; opt.textContent = formatCamLabel(c, ci);
         sel.appendChild(opt);
       });
       sel.value = state.speakerToCam[spk.id] || '';
@@ -2586,7 +2647,7 @@
     if (state.cameras.length === 0 || !state.diarization.turns.length) return [];
     pushUndo();
     const wideId = $('stereoWideSel').value || null;
-    const minHold = Number($('stereoMinHold').value) || 2.0;
+    const minHold = Number($('stereoMinHold').value) || 3.5;
     const cuts = L.speakerTurnsToCameraCuts(state.diarization.turns, state.speakerToCam, wideId, state.duration, minHold);
     if (cuts.length === 0) { toast('Assign at least one speaker to a camera first'); return []; }
     state.cameraCuts = cuts;
@@ -2833,7 +2894,7 @@
     let presetHasLogo = false;
 
     if (cls.audio.length > 0) {
-      await handleAudioFiles(cls.audio);
+      await handleFiles(cls.audio);
       const isPoly = state.tracks.length > 2;
       summary.push(isPoly ? (state.tracks.length + '-track Audio') : (cls.audio.length + ' Audio'));
       if (cls.skippedStereoAudio.length > 0) {
@@ -2915,6 +2976,21 @@
     return otio;
   }
 
+  function exportSplitMicWavs() {
+    const active = state.tracks.filter(t => !t.hidden && !t.muted && state.buffers[t.id]);
+    if (active.length === 0) { toast('No active audio tracks to export'); return 0; }
+    const safePrefix = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    active.forEach(trk => {
+      const chs = state.buffers[trk.id];
+      const left = chs[0], right = chs[1] || chs[0];
+      const wavBuf = L.encodeWav(left, right, state.sampleRate || 48000, 16);
+      const safeTrk = (trk.name || trk.id).replace(/[\\/:*?"<>|]+/g, '_');
+      triggerDownload(new Blob([wavBuf], { type: 'audio/wav' }), safePrefix + ' - ' + safeTrk + '.wav');
+    });
+    toast('Downloaded ' + active.length + ' split mic WAV file(s) for DaVinci Resolve!');
+    return active.length;
+  }
+
   function exportResolveFcpxmlFile() {
     if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
     const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
@@ -2958,7 +3034,7 @@
     fdz.ondragleave = () => fdz.classList.remove('dragover');
     fdz.ondrop = async e => { e.preventDefault(); e.stopPropagation(); fdz.classList.remove('dragover'); document.body.classList.remove('dragover-body'); handleEpisodeBatch(await extractFilesFromDataTransfer(e.dataTransfer)); };
     $('chooseFolderBtn').onclick = e => { e.stopPropagation(); $('folderFileInput').click(); };
-    $('folderFileInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleEpisodeBatch(files); };
+    $('folderFileInput').onchange = async e => { const files = Array.from(e.target.files || []); e.target.value = ''; try { await handleEpisodeBatch(files); } catch (err) { console.error(err); toast('Folder import failed: ' + err.message); } };
 
     const dz = $('dropZone');
     dz.onclick = () => $('audioFileInput').click();
@@ -2967,7 +3043,7 @@
     dz.ondragleave = () => dz.classList.remove('dragover');
     dz.ondrop = async e => { e.preventDefault(); e.stopPropagation(); dz.classList.remove('dragover'); document.body.classList.remove('dragover-body'); handleEpisodeBatch(await extractFilesFromDataTransfer(e.dataTransfer)); };
     $('chooseFilesBtn').onclick = () => $('audioFileInput').click();
-    $('audioFileInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleAudioFiles(files); };
+    $('audioFileInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleFiles(files); };
 
     const cdz = $('camDropZone');
     cdz.onclick = () => $('camFileInput').click();
@@ -3189,6 +3265,7 @@
     $('exportVttBtn').onclick = exportVttFile;
     $('exportOtioBtn').onclick = exportResolveOtioFile;
     $('exportFcpxmlBtn').onclick = exportResolveFcpxmlFile;
+    if ($('exportSplitWavsBtn')) $('exportSplitWavsBtn').onclick = exportSplitMicWavs;
 
     $('asTabMulti').onclick = () => setAutoSwitchTab('multi');
     $('asTabStereo').onclick = () => setAutoSwitchTab('stereo');

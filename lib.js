@@ -327,6 +327,7 @@
         channelCount: chArrays.length,
         collapsedDualMono,
         isMainMix: !!d.isMainMix,
+        sourceChannel1Based: (d.indices && d.indices.length) ? (d.indices[0] + 1) : (tracks.length + 1),
         isSilent,
         hidden: isSilent,
         muted: false,
@@ -904,8 +905,9 @@
     const mEnv = computeAudioEnvelope(mSlice, masterSr, envRate);
     const cEnv = computeAudioEnvelope(cSlice, camSr, envRate);
 
-    const minOverlap = Math.min(Math.floor(envRate * 1.0), Math.floor(Math.min(mEnv.length, cEnv.length) * 0.5));
-    const maxLagBins = Math.min(Math.round(maxLagSec * envRate), Math.max(mEnv.length, cEnv.length) - minOverlap);
+    const shorterBins = Math.min(mEnv.length, cEnv.length);
+    const minOverlap = Math.max(Math.floor(envRate * 1.0), Math.min(Math.floor(shorterBins * 0.5), Math.floor(envRate * 15.0)));
+    const maxLagBins = Math.min(Math.round(maxLagSec * envRate), Math.max(0, Math.max(mEnv.length, cEnv.length) - minOverlap));
 
     let bestLag = 0, bestScore = -1, secondBest = -1;
     const scores = new Float32Array(2 * maxLagBins + 1);
@@ -926,7 +928,9 @@
         eC += cv * cv;
       }
       const denom = Math.sqrt(eM * eC);
-      const r = denom > 1e-9 ? (dot / denom) : 0;
+      const rawR = denom > 1e-9 ? (dot / denom) : 0;
+      const covWeight = Math.sqrt(overlap / Math.max(1, shorterBins));
+      const r = rawR * (0.4 + 0.6 * covWeight);
       scores[lag + maxLagBins] = r;
       if (r > bestScore) { bestScore = r; bestLag = lag; }
     }
@@ -1034,7 +1038,9 @@
 
   function setCameraSwitchAtTime(cameraCuts, srcTime, camId, totalDuration) {
     const t = Math.round(clamp(srcTime, 0, totalDuration) * 1000) / 1000;
-    const next = (cameraCuts || []).map(c => Object.assign({}, c));
+    const next = (cameraCuts || [])
+      .filter(c => Math.abs(c.start - t) >= 0.12)
+      .map(c => Object.assign({}, c));
     next.push({ id: uid('cc'), start: t, camId });
     return normalizeCameraCuts(next, totalDuration, camId);
   }
@@ -1085,7 +1091,7 @@
     const wideCamId = opts.wideCamId || null;
     const minHoldSec = clamp(Number(opts.minHoldSec ?? 2.5), 0.5, 15);
     const thresholdDb = Number(opts.thresholdDb ?? -42);
-    const overlapSec = clamp(Number(opts.overlapSec ?? 1.0), 0.3, 5);
+    const overlapSec = clamp(Number(opts.overlapSec ?? 0.8), 0.3, 5);
     const silenceWideSec = clamp(Number(opts.silenceWideSec ?? 2.0), 0.5, 10);
 
     const mappedTracks = (tracks || []).filter(t => !t.hidden && !t.muted && micToCam[t.id] && buffersByTrackId[t.id]);
@@ -1131,10 +1137,11 @@
     let currentCam = initCam;
     let lastSwitchTime = 0;
     let overlapRun = 0;
+    let overlapStartTime = -1;
     let silenceRun = 0;
     let pendingCam = initCam;
     let pendingRun = 0;
-    const confirmSec = 0.4; // require 400 ms consistent dominance so brief coughs/uh-huhs don't hijack camera
+    const confirmSec = 0.4;
 
     for (let f = 0; f < numFrames; f++) {
       const t = f * hopSec;
@@ -1148,15 +1155,30 @@
       const activeBest = bestDb >= thresholdDb;
       const activeSecond = secondDb >= thresholdDb && (bestDb - secondDb) <= 10.0;
 
-      if (activeBest && activeSecond) { overlapRun += hopSec; silenceRun = 0; }
-      else if (!activeBest) { silenceRun += hopSec; overlapRun = Math.max(0, overlapRun - hopSec); }
-      else { overlapRun = Math.max(0, overlapRun - hopSec * 0.5); silenceRun = 0; }
+      if (activeBest && activeSecond) {
+        if (overlapRun === 0) overlapStartTime = t;
+        overlapRun += hopSec;
+        silenceRun = 0;
+      } else if (!activeBest) {
+        silenceRun += hopSec;
+        overlapRun = Math.max(0, overlapRun - hopSec);
+        if (overlapRun === 0) overlapStartTime = -1;
+      } else {
+        overlapRun = Math.max(0, overlapRun - hopSec * 0.5);
+        if (overlapRun === 0) overlapStartTime = -1;
+        silenceRun = 0;
+      }
 
       let desiredCam = currentCam;
       let confirmed = false;
+      let cutAtTime = t;
+      let allowEarlyWide = false;
+
       if (wideCamId && overlapRun >= overlapSec) {
         desiredCam = wideCamId;
         confirmed = true;
+        cutAtTime = overlapStartTime >= 0 ? Math.max(lastSwitchTime + 0.5, overlapStartTime) : t;
+        allowEarlyWide = true;
       } else if (wideCamId && silenceRun >= silenceWideSec) {
         desiredCam = wideCamId;
         confirmed = true;
@@ -1167,10 +1189,11 @@
         if (pendingRun >= confirmSec) { desiredCam = cand; confirmed = true; }
       }
 
-      if (confirmed && desiredCam !== currentCam && (t - lastSwitchTime) >= minHoldSec) {
+      const holdNeeded = allowEarlyWide ? Math.min(minHoldSec, 0.8) : minHoldSec;
+      if (confirmed && desiredCam !== currentCam && (cutAtTime - lastSwitchTime) >= holdNeeded) {
         currentCam = desiredCam;
-        cuts.push({ id: uid('cc'), start: Math.round(t * 100) / 100, camId: currentCam });
-        lastSwitchTime = t;
+        cuts.push({ id: uid('cc'), start: Math.round(cutAtTime * 100) / 100, camId: currentCam });
+        lastSwitchTime = cutAtTime;
       }
     }
 
@@ -1596,18 +1619,49 @@
       }
     }
 
-    // Map cluster IDs to frameLabels & smooth with 5-frame median filter on voiced frames
-    for (let i = 0; i < voicedIndices.length; i++) frameLabels[voicedIndices[i]] = assign[i];
+    // Compute L/R correlation to detect near-mono stereo files
+    let lrCorrelation = 1.0;
+    if (left && right && right !== left) {
+      let dotLR = 0, eL = 0, eR = 0;
+      const stride = Math.max(1, Math.floor(Math.min(left.length, right.length) / 20000));
+      for (let i = 0; i < Math.min(left.length, right.length); i += stride) {
+        dotLR += left[i] * right[i];
+        eL += left[i] * left[i];
+        eR += right[i] * right[i];
+      }
+      lrCorrelation = (eL > 1e-12 && eR > 1e-12) ? (dotLR / Math.sqrt(eL * eR)) : 1.0;
+    }
+
+    // Map cluster IDs to frameLabels, mark ambiguous high-energy overlap frames as K (overlap -> Wide)
+    const OVERLAP_LABEL = K;
+    for (let i = 0; i < voicedIndices.length; i++) {
+      const fIdx = voicedIndices[i];
+      let d1 = Infinity, d2 = Infinity;
+      for (let k = 0; k < K; k++) {
+        const d = distSq(norm[i], centroids[k]);
+        if (d < d1) { d2 = d1; d1 = d; }
+        else if (d < d2) { d2 = d; }
+      }
+      const isAmbiguous = K >= 2 && d2 > 1e-9 && (d1 / d2) > 0.78;
+      frameLabels[fIdx] = isAmbiguous ? OVERLAP_LABEL : assign[i];
+    }
+
+    // Strong 11-frame (~2.75s) median hysteresis filter so cuts don't ping-pong mid-sentence
     const smoothed = new Int32Array(frameLabels);
     for (let f = 0; f < numFrames; f++) {
       if (frameLabels[f] < 0) continue;
-      const counts = new Int32Array(K);
-      for (let j = Math.max(0, f - 2); j <= Math.min(numFrames - 1, f + 2); j++) {
+      const counts = new Int32Array(K + 1);
+      for (let j = Math.max(0, f - 5); j <= Math.min(numFrames - 1, f + 5); j++) {
         if (frameLabels[j] >= 0) counts[frameLabels[j]]++;
       }
-      let bestK = frameLabels[f], bestC = -1;
-      for (let k = 0; k < K; k++) if (counts[k] > bestC) { bestC = counts[k]; bestK = k; }
-      smoothed[f] = bestK;
+      // Only keep OVERLAP if at least 4 frames in window are ambiguous
+      if (counts[OVERLAP_LABEL] >= 4) {
+        smoothed[f] = OVERLAP_LABEL;
+      } else {
+        let bestK = frameLabels[f] < K ? frameLabels[f] : 0, bestC = -1;
+        for (let k = 0; k < K; k++) if (counts[k] > bestC) { bestC = counts[k]; bestK = k; }
+        smoothed[f] = bestK;
+      }
     }
 
     // Re-number speakers in order of first appearance -> spk_A, spk_B, ...
@@ -1615,14 +1669,14 @@
     const letters = ['A', 'B', 'C', 'D'];
     for (let f = 0; f < numFrames; f++) {
       const k = smoothed[f];
-      if (k >= 0 && !orderMap.has(k)) orderMap.set(k, orderMap.size);
+      if (k >= 0 && k < K && !orderMap.has(k)) orderMap.set(k, orderMap.size);
     }
 
     const turns = [];
     let curSpk = null, curStart = 0;
     for (let f = 0; f < numFrames; f++) {
-      const spkIdx = smoothed[f] >= 0 ? orderMap.get(smoothed[f]) : -1;
-      const spkId = spkIdx >= 0 ? ('spk_' + letters[spkIdx]) : null;
+      const rawK = smoothed[f];
+      const spkId = rawK === OVERLAP_LABEL ? 'overlap' : (rawK >= 0 && orderMap.has(rawK) ? ('spk_' + letters[orderMap.get(rawK)]) : null);
       const t = f * winSec;
       if (spkId !== curSpk) {
         if (f > 0) turns.push({ start: Math.round(curStart * 100) / 100, end: Math.round(t * 100) / 100, speakerId: curSpk });
@@ -1650,7 +1704,7 @@
       });
     }
 
-    return { speakers, turns };
+    return { speakers, turns, lrCorrelation: Math.round(lrCorrelation * 1000) / 1000, isNearMono: lrCorrelation > 0.95 };
   }
 
   function speakerTurnsToCameraCuts(turns, speakerToCam, wideCamId, totalDuration, minHoldSec) {
@@ -1660,18 +1714,20 @@
     const fallback = wideCamId || Object.values(speakerToCam || {}).find(Boolean) || null;
     if (!fallback) return [];
 
+    const hold = clamp(Number(minHoldSec ?? 3.5), 1.0, 15);
     for (const turn of (turns || [])) {
       const dur = turn.end - turn.start;
       let target = null;
-      if (turn.speakerId && speakerToCam[turn.speakerId]) target = speakerToCam[turn.speakerId];
-      else if (!turn.speakerId && wideCamId && dur >= 1.5) target = wideCamId;
+      if (turn.speakerId === 'overlap' && wideCamId && dur >= 0.75) target = wideCamId;
+      else if (turn.speakerId && speakerToCam[turn.speakerId] && dur >= 1.25) target = speakerToCam[turn.speakerId];
+      else if (!turn.speakerId && wideCamId && dur >= 2.0) target = wideCamId;
       if (!target) continue;
 
       if (!currentCam) {
         currentCam = target;
         cuts.push({ id: uid('cc'), start: 0, camId: currentCam });
         lastSwitch = 0;
-      } else if (target !== currentCam && (turn.start - lastSwitch) >= minHoldSec) {
+      } else if (target !== currentCam && (turn.start - lastSwitch) >= hold) {
         currentCam = target;
         cuts.push({ id: uid('cc'), start: Math.round(turn.start * 100) / 100, camId: currentCam });
         lastSwitch = turn.start;
@@ -2011,43 +2067,85 @@
       });
     }
 
+    function splitSegByRegions(seg, regions) {
+      const pts = [seg.sourceStart, seg.sourceEnd];
+      for (const reg of (regions || [])) {
+        if (reg.start > seg.sourceStart + 1e-4 && reg.start < seg.sourceEnd - 1e-4) pts.push(reg.start);
+        if (reg.end > seg.sourceStart + 1e-4 && reg.end < seg.sourceEnd - 1e-4) pts.push(reg.end);
+      }
+      pts.sort((a, b) => a - b);
+      const subs = [];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const s0 = pts[i], s1 = pts[i + 1];
+        if (s1 - s0 < 1e-3) continue;
+        const mid = (s0 + s1) * 0.5;
+        let regionMode = null;
+        for (const reg of (regions || [])) {
+          if (mid >= reg.start && mid <= reg.end) {
+            regionMode = (reg.mode === 'duck' && regionMode !== 'mute') ? 'duck' : 'mute';
+          }
+        }
+        subs.push({
+          sourceStart: s0,
+          sourceEnd: s1,
+          outStart: seg.outStart + (s0 - seg.sourceStart),
+          outEnd: seg.outStart + (s1 - seg.sourceStart),
+          duration: s1 - s0,
+          regionMode
+        });
+      }
+      return subs;
+    }
+
     const activeAudioTracks = (state.tracks || []).filter(t => !t.hidden && !t.muted);
-    const audioTracksToExport = activeAudioTracks.length > 0 ? activeAudioTracks : [{ id: 'a1', name: 'Master Audio', sourceFile: state.sourceFileName || 'master.wav', regions: [] }];
+    const defaultAudioFile = state.sourceFileName || 'master.wav';
+    const audioTracksToExport = activeAudioTracks.length > 0 ? activeAudioTracks : [{ id: 'a1', name: 'Master Audio', sourceFile: defaultAudioFile, sourceChannel1Based: 1, regions: [] }];
     audioTracksToExport.forEach((trk, idx) => {
-      const targetUrl = trk.sourceFile || state.sourceFileName || (trk.name + '.wav');
+      const targetUrl = trk.sourceFile || defaultAudioFile;
+      const srcCh1 = trk.sourceChannel1Based || (Array.isArray(trk.channels) && trk.channels.length ? (trk.channels[0] + 1) : (idx + 1));
       const availFrames = Math.max(1, Math.round(duration * fps));
       const aChildren = [];
       for (const seg of keptAudioSegs) {
-        const sFrames = Math.round(seg.sourceStart * fps);
-        const dFrames = Math.max(1, Math.round(seg.duration * fps));
-        const clipMarkers = [];
-        for (const reg of (trk.regions || [])) {
-          const r0 = Math.max(seg.sourceStart, reg.start);
-          const r1 = Math.min(seg.sourceEnd, reg.end);
-          if (r1 > r0 + 0.01) {
+        const subs = splitSegByRegions(seg, trk.regions || []);
+        for (const sub of subs) {
+          const sFrames = Math.round(sub.sourceStart * fps);
+          const dFrames = Math.max(1, Math.round(sub.duration * fps));
+          const isMuted = sub.regionMode === 'mute';
+          const isDucked = sub.regionMode === 'duck';
+          const clipMarkers = [];
+          if (isMuted || isDucked) {
             clipMarkers.push({
               OTIO_SCHEMA: 'Marker.1',
-              name: (reg.mode === 'duck' ? 'Duck -18 dB' : 'Mute') + ' (' + trk.name + ')',
+              name: (isDucked ? 'Duck -18 dB' : 'Mute -60 dB') + ' (' + trk.name + ')',
               color: 'ORANGE',
-              marked_range: otioTR(Math.round(r0 * fps), Math.max(1, Math.round((r1 - r0) * fps)), fps),
-              metadata: { mode: reg.mode || 'mute' }
+              marked_range: otioTR(sFrames, dFrames, fps),
+              metadata: { mode: sub.regionMode }
             });
           }
+          aChildren.push({
+            OTIO_SCHEMA: 'Clip.1',
+            name: trk.name || ('Audio ' + (idx + 1)),
+            enabled: !isMuted,
+            source_range: otioTR(sFrames, dFrames, fps),
+            media_reference: {
+              OTIO_SCHEMA: 'ExternalReference.1',
+              target_url: targetUrl,
+              available_range: otioTR(0, availFrames, fps),
+              metadata: {
+                source_channel_1based: srcCh1,
+                Resolve_OTIO: { ChannelMapping: srcCh1 }
+              }
+            },
+            effects: [],
+            markers: clipMarkers,
+            metadata: {
+              trackId: trk.id,
+              gainDb: isMuted ? -60 : (isDucked ? -18 : (Number(trk.gainDb) || 0)),
+              source_channel_1based: srcCh1,
+              Resolve_OTIO: { VolumeDb: isMuted ? -60 : (isDucked ? -18 : (Number(trk.gainDb) || 0)), ChannelMapping: srcCh1 }
+            }
+          });
         }
-        aChildren.push({
-          OTIO_SCHEMA: 'Clip.1',
-          name: trk.name || ('Audio ' + (idx + 1)),
-          source_range: otioTR(sFrames, dFrames, fps),
-          media_reference: {
-            OTIO_SCHEMA: 'ExternalReference.1',
-            target_url: targetUrl,
-            available_range: otioTR(0, availFrames, fps),
-            metadata: { channelIndex: trk.channelIndex ?? idx }
-          },
-          effects: [],
-          markers: clipMarkers,
-          metadata: { trackId: trk.id, gainDb: Number(trk.gainDb) || 0 }
-        });
       }
       tracks.push({
         OTIO_SCHEMA: 'Track.1',
@@ -2057,7 +2155,7 @@
         children: aChildren,
         effects: [],
         markers: [],
-        metadata: {}
+        metadata: { source_channel_1based: srcCh1 }
       });
     });
 
@@ -2074,7 +2172,7 @@
         metadata: {}
       },
       metadata: {
-        generator: 'Podcast Studio v3.1',
+        generator: 'Podcast Studio v3.2',
         fps,
         resolution: Number(state.visual?.resolution || 1080),
         mastering: state.mastering || { masterMode: 'limiter', truePeakCeilingDb: -1.0, highPass80: true }
@@ -2118,7 +2216,7 @@
     const audioTracksToExport = activeAudioTracks.length > 0 ? activeAudioTracks : [{ id: 'a1', name: 'Master Audio', sourceFile: state.sourceFileName || 'master.wav', regions: [] }];
     const audioAssetByFile = {};
     for (const trk of audioTracksToExport) {
-      const fn = trk.sourceFile || state.sourceFileName || (trk.name + '.wav');
+      const fn = trk.sourceFile || state.sourceFileName || 'master.wav';
       if (!audioAssetByFile[fn]) {
         const rid = 'r' + (nextId++);
         audioAssetByFile[fn] = rid;
@@ -2157,12 +2255,38 @@
             });
           }
           audioTracksToExport.forEach((trk, aIdx) => {
-            const fn = trk.sourceFile || state.sourceFileName || (trk.name + '.wav');
+            const fn = trk.sourceFile || state.sourceFileName || 'master.wav';
             const arid = audioAssetByFile[fn];
+            const srcCh1 = trk.sourceChannel1Based || (Array.isArray(trk.channels) && trk.channels.length ? (trk.channels[0] + 1) : (aIdx + 1));
             for (const kseg of keptAudioSegs) {
-              nested.push(
-                '            <asset-clip ref="' + arid + '" lane="' + (-(aIdx + 1)) + '" role="dialogue" offset="' + fStr(srcStartSec + kseg.outStart) + '" name="' + xmlEscape(trk.name || ('Audio ' + (aIdx + 1))) + '" start="' + fStr(kseg.sourceStart) + '" duration="' + dStr(kseg.duration) + '"/>'
-              );
+              const pts = [kseg.sourceStart, kseg.sourceEnd];
+              for (const reg of (trk.regions || [])) {
+                if (reg.start > kseg.sourceStart + 1e-4 && reg.start < kseg.sourceEnd - 1e-4) pts.push(reg.start);
+                if (reg.end > kseg.sourceStart + 1e-4 && reg.end < kseg.sourceEnd - 1e-4) pts.push(reg.end);
+              }
+              pts.sort((a, b) => a - b);
+              for (let pi = 0; pi < pts.length - 1; pi++) {
+                const s0 = pts[pi], s1 = pts[pi + 1];
+                if (s1 - s0 < 1e-3) continue;
+                const mid = (s0 + s1) * 0.5;
+                let regMode = null;
+                for (const reg of (trk.regions || [])) {
+                  if (mid >= reg.start && mid <= reg.end) regMode = (reg.mode === 'duck' && regMode !== 'mute') ? 'duck' : 'mute';
+                }
+                const outOff = srcStartSec + kseg.outStart + (s0 - kseg.sourceStart);
+                const enabledAttr = regMode === 'mute' ? ' enabled="0"' : '';
+                const inner = ['              <audio-channel-source srcCh="' + srcCh1 + '" role="dialogue"/>'];
+                if (regMode === 'mute') {
+                  inner.push('              <adjust-volume amount="-60dB"/>');
+                  inner.push('              <marker start="' + fStr(s0) + '" duration="' + dStr(s1 - s0) + '" value="Mute -60 dB (' + xmlEscape(trk.name) + ')"/>');
+                } else if (regMode === 'duck') {
+                  inner.push('              <adjust-volume amount="-18dB"/>');
+                  inner.push('              <marker start="' + fStr(s0) + '" duration="' + dStr(s1 - s0) + '" value="Duck -18 dB (' + xmlEscape(trk.name) + ')"/>');
+                }
+                nested.push(
+                  '            <asset-clip ref="' + arid + '" lane="' + (-(aIdx + 1)) + '" role="dialogue" offset="' + fStr(outOff) + '" name="' + xmlEscape(trk.name || ('Audio ' + (aIdx + 1))) + '" start="' + fStr(s0) + '" duration="' + dStr(s1 - s0) + '"' + enabledAttr + '>\n' + inner.join('\n') + '\n            </asset-clip>'
+                );
+              }
             }
           });
         }
@@ -2183,7 +2307,7 @@
         nested.push('            <marker start="' + fStr(cue.start) + '" duration="' + dStr(cue.end - cue.start) + '" value="' + xmlEscape(cue.text) + '"/>');
       }
       audioTracksToExport.forEach((trk, aIdx) => {
-        const fn = trk.sourceFile || state.sourceFileName || (trk.name + '.wav');
+        const fn = trk.sourceFile || state.sourceFileName || 'master.wav';
         const arid = audioAssetByFile[fn];
         for (const kseg of keptAudioSegs) {
           nested.push(
