@@ -18,8 +18,141 @@ def start_static_server(directory):
     t.start()
     return httpd, port
 
+FS_STATS = """() => {
+  const cv = document.getElementById('fsPreviewCanvas');
+  const d = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data;
+  let sum = 0, bright = 0, n = 0;
+  for (let i = 0; i < d.length; i += 64) { const y = (d[i] + d[i+1] + d[i+2]) / 3; sum += y; if (y > 35) bright++; n++; }
+  return { mean: sum / n, bright, w: cv.width, h: cv.height };
+}"""
+
+def check_fullscreen(pg, label, shot=None):
+    """v4.3 Full-Screen Preview checks on a Step 2 page with the Koffie & Kabels kit loaded."""
+    pg.evaluate("() => document.getElementById('workspace').scrollTop = 0")
+    assert pg.locator("#fsPreviewBtn").is_visible(), f"{label}: #fsPreviewBtn missing on Program Monitor header"
+    assert pg.locator("#fsPreviewTransportBtn").is_visible(), f"{label}: transport Fullscreen button missing"
+    # Open via Program Monitor header button
+    pg.click("#fsPreviewBtn")
+    pg.wait_for_function("() => !document.getElementById('fsPreviewOverlay').hidden", timeout=3000)
+    pg.evaluate("() => window.__podcastStudio.seekSrc(3.0)")
+    pg.wait_for_timeout(600)
+    st = pg.evaluate(FS_STATS)
+    assert st["w"] >= 1920 and st["h"] >= 1080, f"{label}: fullscreen canvas buffer too small {st}"
+    assert st["bright"] > 500 and st["mean"] > 20, f"{label}: fullscreen canvas black/blank while paused: {st}"
+    ov = pg.locator("#fsPreviewOverlay").bounding_box()
+    vp = pg.viewport_size
+    assert ov["width"] >= vp["width"] - 1 and ov["height"] >= vp["height"] - 1, f"{label}: overlay not edge-to-edge {ov}"
+    assert pg.locator("#fsHud").is_visible(), f"{label}: HUD not visible"
+    assert pg.locator("#fsCamPills .fs-cam-pill").count() == 3, f"{label}: expected 3 camera pills in HUD"
+    assert "/" in pg.locator("#fsTime").inner_text()
+    if shot:
+        pg.mouse.move(vp["width"] / 2, vp["height"] / 2)
+        pg.wait_for_timeout(200)
+        pg.screenshot(path=shot)
+    print(f"  [PASS] {label}: Fullscreen opened via Program Monitor button; {st['w']}x{st['h']} canvas renders live program (bright px {st['bright']})")
+
+    # Close via Esc, reopen via F key
+    pg.keyboard.press("Escape")
+    pg.wait_for_function("() => document.getElementById('fsPreviewOverlay').hidden", timeout=3000)
+    pg.keyboard.press("f")
+    pg.wait_for_function("() => !document.getElementById('fsPreviewOverlay').hidden", timeout=3000)
+    print(f"  [PASS] {label}: Esc closes Fullscreen Preview; F reopens it")
+
+    # Space toggles playback inside fullscreen, canvas stays live
+    pg.keyboard.press("Space")
+    pg.wait_for_timeout(900)
+    assert pg.evaluate("() => document.getElementById('fsPlayBtn').dataset.state") == "pause", f"{label}: Space did not start playback in fullscreen"
+    t_a = pg.locator("#fsTime").inner_text()
+    pg.wait_for_timeout(700)
+    t_b = pg.locator("#fsTime").inner_text()
+    assert t_a != t_b, f"{label}: fullscreen timecode not advancing during playback ({t_a})"
+    st = pg.evaluate(FS_STATS)
+    assert st["bright"] > 500, f"{label}: fullscreen canvas black during playback {st}"
+    pg.keyboard.press("Space")
+    pg.wait_for_timeout(300)
+    assert pg.evaluate("() => document.getElementById('fsPlayBtn').dataset.state") == "play", f"{label}: Space did not pause in fullscreen"
+    print(f"  [PASS] {label}: Space play/pause inside fullscreen; timecode advances {t_a} -> {t_b}; live frames render")
+
+    # Scrub bar click & drag
+    sb = pg.locator("#fsScrub").bounding_box()
+    pg.mouse.click(sb["x"] + sb["width"] * 0.5, sb["y"] + sb["height"] / 2)
+    pg.wait_for_timeout(500)
+    dur = pg.evaluate("() => window.__podcastStudio.getState().masterMetrics.duration")
+    cur = pg.evaluate("() => window.__podcastStudio.getState().playheadSrc")
+    assert abs(cur - dur * 0.5) < 1.5, f"{label}: scrub click did not seek to ~50% (playhead {cur}, dur {dur})"
+    pg.mouse.move(sb["x"] + sb["width"] * 0.5, sb["y"] + sb["height"] / 2)
+    pg.mouse.down()
+    pg.mouse.move(sb["x"] + sb["width"] * 0.25, sb["y"] + sb["height"] / 2, steps=8)
+    pg.mouse.up()
+    pg.wait_for_timeout(500)
+    cur2 = pg.evaluate("() => window.__podcastStudio.getState().playheadSrc")
+    assert abs(cur2 - dur * 0.25) < 1.5, f"{label}: scrub drag did not seek to ~25% (playhead {cur2})"
+    st = pg.evaluate(FS_STATS)
+    assert st["bright"] > 500, f"{label}: fullscreen canvas black after scrubbing {st}"
+    print(f"  [PASS] {label}: HUD scrub bar click (-> {cur:.2f}s) & drag (-> {cur2:.2f}s) seek correctly; paused frame redraws")
+
+    # Live camera switching with keys 1-5 and pills
+    pg.evaluate("() => window.__podcastStudio.seekSrc(20.0)")
+    pg.wait_for_timeout(300)
+    pg.keyboard.press("2")
+    pg.wait_for_timeout(500)
+    active = pg.evaluate("() => [...document.querySelectorAll('#fsCamPills .fs-cam-pill')].findIndex(p => p.classList.contains('active'))")
+    assert active == 1, f"{label}: key 2 did not switch Program to Cam 2 in fullscreen (active idx {active})"
+    assert "Cam 2" in pg.locator("#fsCamLabelText").inner_text(), f"{label}: fullscreen PGM label did not follow switch"
+    pg.locator("#fsCamPills .fs-cam-pill").nth(2).click()
+    pg.wait_for_timeout(500)
+    active = pg.evaluate("() => [...document.querySelectorAll('#fsCamPills .fs-cam-pill')].findIndex(p => p.classList.contains('active'))")
+    assert active == 2, f"{label}: clicking Cam 3 pill did not switch (active idx {active})"
+    st = pg.evaluate(FS_STATS)
+    assert st["bright"] > 500, f"{label}: fullscreen canvas black after camera switch {st}"
+    print(f"  [PASS] {label}: live camera switching inside fullscreen (key 2 -> Cam 2, pill click -> Cam 3)")
+
+    # Captions toggle
+    pg.evaluate("() => window.__podcastStudio.seekSrc(3.0)")
+    pg.wait_for_timeout(500)
+    before = pg.evaluate("() => document.getElementById('fsPreviewCanvas').toDataURL()")
+    was_on = pg.evaluate("() => document.getElementById('capBurnChk').checked")
+    pg.click("#fsCaptionsBtn")
+    pg.wait_for_timeout(400)
+    now_on = pg.evaluate("() => document.getElementById('capBurnChk').checked")
+    after = pg.evaluate("() => document.getElementById('fsPreviewCanvas').toDataURL()")
+    assert now_on != was_on, f"{label}: captions toggle did not change burn-in state"
+    assert before != after, f"{label}: captions toggle did not change rendered fullscreen frame"
+    pg.click("#fsCaptionsBtn")
+    pg.wait_for_timeout(300)
+    assert pg.evaluate("() => document.getElementById('capBurnChk').checked") == was_on
+    print(f"  [PASS] {label}: Captions ON/OFF pill toggles burned-in C1 captions in the fullscreen frame")
+
+    # Auto-hide HUD while playing after ~2.5s inactivity, reappears on mouse move
+    pg.keyboard.press("Space")
+    pg.mouse.move(vp["width"] / 2, vp["height"] / 2)
+    pg.wait_for_timeout(3200)
+    assert pg.evaluate("() => document.getElementById('fsHud').classList.contains('idle')"), f"{label}: HUD did not auto-hide while playing"
+    pg.mouse.move(vp["width"] / 2 + 40, vp["height"] / 2 + 20)
+    pg.wait_for_timeout(200)
+    assert not pg.evaluate("() => document.getElementById('fsHud').classList.contains('idle')"), f"{label}: HUD did not reappear on mouse move"
+    pg.keyboard.press("Space")
+    pg.wait_for_timeout(300)
+    print(f"  [PASS] {label}: HUD auto-hides after ~2.5s while playing and reappears on mouse move")
+
+    # Close via F, reopen via double-click on Program Monitor, close via double-click on fullscreen canvas
+    pg.keyboard.press("F")
+    pg.wait_for_function("() => document.getElementById('fsPreviewOverlay').hidden", timeout=3000)
+    pg.dblclick("#pgmCanvas")
+    pg.wait_for_function("() => !document.getElementById('fsPreviewOverlay').hidden", timeout=3000)
+    pg.dblclick("#fsPreviewCanvas")
+    pg.wait_for_function("() => document.getElementById('fsPreviewOverlay').hidden", timeout=3000)
+    pg.click("#fsPreviewTransportBtn")
+    pg.wait_for_function("() => !document.getElementById('fsPreviewOverlay').hidden", timeout=3000)
+    pg.click("#fsExitBtn")
+    pg.wait_for_function("() => document.getElementById('fsPreviewOverlay').hidden", timeout=3000)
+    pg.wait_for_timeout(300)
+    assert not pg.evaluate("() => !!document.fullscreenElement"), f"{label}: native fullscreen not released after exit"
+    print(f"  [PASS] {label}: F closes; double-click Program Monitor opens / double-click fullscreen canvas closes; transport button + Exit button work")
+
+
 def run_suite(url):
-    print(f"=== Podcast Studio v4.1 REAL Koffie & Kabels E2E ({url}) ===")
+    print(f"=== Podcast Studio v4.3 REAL Koffie & Kabels E2E ({url}) ===")
     raw_html = urllib.request.urlopen(url).read().decode("utf-8", errors="replace")
     assert raw_html.startswith("<!doctype html>"), f"Line 1 is not <!doctype html>: {raw_html[:60]!r}"
     print("  [PASS] Served index.html starts strictly with <!doctype html> on line 1")
@@ -41,10 +174,10 @@ def run_suite(url):
 
             page.goto(url, wait_until="networkidle", timeout=30000)
             page.wait_for_selector("#folderDropZone", timeout=10000)
-            assert page.locator("#verPill").inner_text().strip() == "v4.1", f"Expected v4.1, got {page.locator('#verPill').inner_text()}"
+            assert page.locator("#verPill").inner_text().strip() == "v4.3", f"Expected v4.3, got {page.locator('#verPill').inner_text()}"
             assert not page.locator("#resolveExportCard").is_visible()
             assert not page.locator("#showTextChk").is_checked(), "showText should default OFF"
-            print("  [PASS] v4.1 shell loaded; Resolve card hidden on Step 1; Title overlay defaults OFF")
+            print("  [PASS] v4.3 shell loaded; Resolve card hidden on Step 1; Title overlay defaults OFF")
 
             # 1. Real folder import + Auto-Sync
             page.set_input_files("#folderFileInput", SHOWCASE_DIR)
@@ -78,6 +211,9 @@ def run_suite(url):
                 }""")
                 assert stats["bright"] > 100 and stats["mean"] > 20, f"Paused PGM black/blank at {ts}s: {stats}"
             print("  [PASS] Paused Program Monitor renders non-black frames at 0.5s, 6s, 13s, 30s")
+
+            # 2b. v4.3 Full-Screen Preview at 1440x900
+            check_fullscreen(page, "1440x900", shot="/tmp/ps-v43-fullscreen.png")
 
             # 3. Single Split button & B key splits audio clip cleanly once with NO stray legacy split marker
             assert page.locator("#splitBtn").count() == 0, "Legacy duplicate #splitBtn should be removed"
@@ -198,12 +334,16 @@ def run_suite(url):
             assert h_cam <= 34 and h_cam < h_all - 25, f"Multicam mode should collapse audio tracks: all={h_all}px, multicam={h_cam}px"
             print(f"  [PASS] 1280x800 ergonomics: Help button inline (y={help_box['y']:.0f}), timeline above fold (ruler y={ruler_box['y']:.0f}), V1 label unclipped, Multicam collapses audio ({h_all:.0f}px -> {h_cam:.0f}px)")
 
+            # v4.3 Full-Screen Preview at 1280x800
+            p2.click("#wsModeAll")
+            check_fullscreen(p2, "1280x800")
+
             ctx2.close()
             browser.close()
 
     assert len(console_errors) == 0, f"Console errors: {console_errors}"
     assert len(page_errors) == 0, f"Page errors: {page_errors}"
-    print("=== ALL v4.1 REAL-FOOTAGE E2E CHECKS PASSED (1440x900 & 1280x800 · 0 console/page errors) ===")
+    print("=== ALL v4.3 REAL-FOOTAGE E2E CHECKS PASSED (1440x900 & 1280x800 · 0 console/page errors) ===")
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()

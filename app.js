@@ -461,7 +461,7 @@
     $('mixModeMain').classList.remove('on');
     $('unusedToggleWrap').hidden = analyzed.hiddenCount === 0;
     $('showUnusedChk').checked = false;
-    $('unusedToggleLabel').textContent = 'Show unused (' + analyzed.hiddenCount + ')';
+    $('unusedToggleLabel').textContent = 'Unused (' + analyzed.hiddenCount + ')';
 
     $('exportTitleInput').value = state.title;
     $('exportSubtitleInput').value = state.subtitle;
@@ -1445,7 +1445,7 @@
         inp.select();
       };
       const rstBtn = document.createElement('button');
-      rstBtn.textContent = '↺';
+      rstBtn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M20 11a8 8 0 0 0-14.3-4.3L4 8.5\"/><path d=\"M4 4v4.5h4.5\"/><path d=\"M4 13a8 8 0 0 0 14.3 4.3L20 15.5\"/><path d=\"M20 20v-4.5h-4.5\"/></svg>";
       rstBtn.title = 'Reset offset to 0.00s';
       rstBtn.onclick = e => {
         e.stopPropagation();
@@ -1464,11 +1464,11 @@
       chkBtn.onclick = e => { e.stopPropagation(); playSyncCheck(cam); };
 
       const visBtn = document.createElement('button');
-      visBtn.textContent = '👁';
+      visBtn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>";
       visBtn.title = 'Visual Sync (works even with no original camera audio)';
       visBtn.onclick = e => { e.stopPropagation(); visualSyncCamera(cam); };
       const matchBtn = document.createElement('button');
-      matchBtn.textContent = '🎯';
+      matchBtn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"12\" cy=\"12\" r=\"7.5\"/><circle cx=\"12\" cy=\"12\" r=\"2.5\"/><path d=\"M12 2v3M12 19v3M2 12h3M19 12h3\"/></svg>";
       matchBtn.title = 'Match Playhead: lock a visual frame to the current audio playhead';
       matchBtn.onclick = e => { e.stopPropagation(); openMatchPlayheadModal(cam); };
 
@@ -1543,7 +1543,7 @@
     if (activeCam) {
       const idx = state.cameras.indexOf(activeCam) + 1;
       $('pgmBadge').textContent = 'PGM · ' + formatCamLabel(activeCam, idx - 1);
-    }
+    }    drawFsPreview();
   }
 
   function recordCameraSwitch(camId) {
@@ -1779,7 +1779,8 @@
     state.playing = false;
     state.playbackRate = 1;
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
-    $('playBtn').textContent = '▶ Play';
+    if (typeof fsState !== 'undefined' && fsState.open) { drawFsPreview(); fsShowHud(); }
+    $('playBtn').innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M7 4.8v14.4L19 12z\" fill=\"currentColor\" stroke=\"none\"/></svg><span>Play</span>";
   }
 
   function startPlayback(rate) {
@@ -1804,7 +1805,7 @@
     playStartOutTime = startSec;
     state.playing = true;
     state.playbackRate = rate || 1;
-    $('playBtn').textContent = '⏸ Pause';
+    $('playBtn').innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M7 5h3.6v14H7zM13.4 5H17v14h-3.6z\" fill=\"currentColor\" stroke=\"none\"/></svg><span>Pause</span>";
 
     src.onended = () => {
       if (activeSource === src) {
@@ -1825,9 +1826,228 @@
       updateTimeDisplay();
       if (state.cameras.length > 0) updateMulticamMonitors(false);
       updateActiveTranscriptWord();
+      if (state.cameras.length === 0) drawFsPreview();
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
+  }
+
+  // =========================================================================
+  // v4.3: Storyboard-style Full-Screen Preview (cinema overlay + native fullscreen + auto-hide HUD)
+  // =========================================================================
+  const fsState = { open: false, native: false, idleTimer: null, scrubbing: false, lastCamSig: '', raf: null };
+  const FS_ICON_PLAY = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.8v14.4L19 12z" fill="currentColor" stroke="none"/></svg>';
+  const FS_ICON_PAUSE = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z" fill="currentColor" stroke="none"/></svg>';
+
+  function fsDurationOut() { return masterCache && masterCache.duration > 0 ? masterCache.duration : (state.duration || 0); }
+  function fsOutTime() { return masterCache ? (L.mapSourceToOutput(state.playheadSrc, masterCache.segments) || 0) : state.playheadSrc; }
+
+  function drawFsPreview() {
+    if (!fsState.open) return;
+    const cv = $('fsPreviewCanvas'); if (!cv) return;
+    const ctx = cv.getContext('2d');
+    const W = cv.width, H = cv.height;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    let label = 'PGM';
+    if (state.cameras.length > 0) {
+      const cam = drawMulticamFrameOnCtx(ctx, W, H, state.playheadSrc, true);
+      if (cam) label = 'PGM · ' + formatCamLabel(cam, state.cameras.indexOf(cam));
+    } else {
+      drawExportCardFrame(ctx, W, H, fsOutTime());
+      label = 'PGM · Audio Card';
+    }
+    const lt = $('fsCamLabelText'); if (lt && lt.textContent !== label) lt.textContent = label;
+    fsUpdateHud();
+  }
+
+  function fsUpdateHud() {
+    if (!fsState.open) return;
+    const pb = $('fsPlayBtn');
+    const want = state.playing ? 'pause' : 'play';
+    if (pb.dataset.state !== want) { pb.innerHTML = state.playing ? FS_ICON_PAUSE : FS_ICON_PLAY; pb.dataset.state = want; }
+    const dur = fsDurationOut(), cur = fsOutTime();
+    $('fsTime').textContent = L.fmtTime(cur, true) + ' / ' + L.fmtTime(dur, true);
+    const frac = dur > 0 ? L.clamp(cur / dur, 0, 1) : 0;
+    $('fsScrubFill').style.width = (frac * 100) + '%';
+    $('fsScrubKnob').style.left = (frac * 100) + '%';
+    $('fsScrub').setAttribute('aria-valuenow', cur.toFixed(2));
+    // Camera switch ticks + pills
+    const sig = JSON.stringify([state.cameras.map(c => c.id + c.name), state.cameraCuts.map(c => [c.start, c.camId]), state.duration]);
+    if (sig !== fsState.lastCamSig) { fsState.lastCamSig = sig; fsBuildCamPills(); fsBuildTicks(); }
+    const activeCamId = state.cameras.length ? L.getCameraAtTime(state.cameraCuts, state.playheadSrc, state.cameras[0].id) : null;
+    for (const p of $('fsCamPills').children) p.classList.toggle('active', p.dataset.camId === activeCamId);
+    const cb = $('fsCaptionsBtn');
+    const on = !!state.captions.burnIn;
+    cb.classList.toggle('on', on); cb.classList.toggle('off', !on);
+    cb.setAttribute('aria-pressed', on ? 'true' : 'false');
+    $('fsCaptionsLbl').textContent = on ? 'CC On' : 'CC Off';
+  }
+
+  function fsBuildCamPills() {
+    const wrap = $('fsCamPills'); wrap.innerHTML = '';
+    state.cameras.forEach((cam, i) => {
+      const b = document.createElement('button');
+      b.className = 'fs-cam-pill'; b.dataset.camId = cam.id;
+      b.title = 'Switch to ' + cam.name + ' (' + (i + 1) + ')';
+      b.innerHTML = '<span class="fs-tally"></span><span class="fs-cam-num">' + (i + 1) + '</span><span class="fs-cam-name"></span>';
+      b.querySelector('.fs-cam-name').textContent = cam.name.replace(/^Cam\s*\d+\s*[—-]\s*/i, '');
+      b.onclick = () => { recordCameraSwitch(cam.id); drawFsPreview(); fsShowHud(); };
+      wrap.appendChild(b);
+    });
+    wrap.hidden = state.cameras.length === 0;
+  }
+
+  function fsBuildTicks() {
+    const wrap = $('fsScrubTicks'); wrap.innerHTML = '';
+    if (!state.cameras.length || !masterCache) return;
+    const cuts = L.normalizeCameraCuts(state.cameraCuts, state.duration, state.cameras[0].id);
+    for (let i = 1; i < cuts.length; i++) {
+      const out = L.mapSourceToOutput(cuts[i].start, masterCache.segments);
+      if (out == null || masterCache.duration <= 0) continue;
+      const cam = state.cameras.find(c => c.id === cuts[i].camId);
+      const t = document.createElement('span');
+      t.className = 'fs-tick';
+      t.style.left = (L.clamp(out / masterCache.duration, 0, 1) * 100) + '%';
+      if (cam) t.style.background = cam.color;
+      wrap.appendChild(t);
+    }
+  }
+
+  function fsShowHud() {
+    const hud = $('fsHud'); if (!hud) return;
+    hud.classList.remove('idle');
+    $('fsPreviewOverlay').classList.remove('cursor-idle');
+    clearTimeout(fsState.idleTimer);
+    if (fsState.open && state.playing && !fsState.scrubbing) {
+      fsState.idleTimer = setTimeout(() => {
+        if (fsState.open && state.playing && !fsState.scrubbing) {
+          hud.classList.add('idle');
+          $('fsPreviewOverlay').classList.add('cursor-idle');
+        }
+      }, 2500);
+    }
+  }
+
+  function openFsPreview() {
+    if (fsState.open || state.tracks.length === 0) return;
+    if (state.step !== 'edit') setStep('edit');
+    const ov = $('fsPreviewOverlay');
+    fsState.open = true;
+    ov.hidden = false;
+    document.body.classList.add('fs-preview-on');
+    fsState.lastCamSig = '';
+    // Crisp DPR-matched 16:9 buffer (at least 1920x1080)
+    const cv = $('fsPreviewCanvas');
+    const dpr = window.devicePixelRatio || 1;
+    const wantW = Math.max(1920, Math.round(window.innerWidth * dpr));
+    cv.width = Math.min(3840, wantW); cv.height = Math.round(cv.width * 9 / 16);
+    const req = ov.requestFullscreen || ov.webkitRequestFullscreen;
+    if (req && !document.fullscreenElement) {
+      try { Promise.resolve(req.call(ov)).then(() => { fsState.native = true; drawFsPreview(); }).catch(() => { fsState.native = false; }); } catch { fsState.native = false; }
+    }
+    if (state.cameras.length) updateMulticamMonitors(true);
+    drawFsPreview();
+    fsShowHud();
+    try { $('fsPlayBtn').focus({ preventScroll: true }); } catch {}
+  }
+
+  function closeFsPreview(fromNative) {
+    if (!fsState.open) return;
+    fsState.open = false;
+    clearTimeout(fsState.idleTimer);
+    const ov = $('fsPreviewOverlay');
+    ov.hidden = true;
+    $('fsHud').classList.remove('idle');
+    document.body.classList.remove('fs-preview-on');
+    const cur = document.fullscreenElement || document.webkitFullscreenElement;
+    if (!fromNative && cur && (cur === ov || ov.contains(cur))) {
+      try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch {}
+    }
+    fsState.native = false;
+    if (state.cameras.length) updateMulticamMonitors(false);
+  }
+
+  function toggleFsPreview() { if (fsState.open) closeFsPreview(); else openFsPreview(); }
+
+  function fsSeekToFraction(frac) {
+    if (!masterCache || masterCache.duration <= 0) return;
+    const out = L.clamp(frac, 0, 1) * Math.max(0, masterCache.duration - 0.01);
+    const wasPlaying = state.playing, rate = state.playbackRate;
+    state.playheadSrc = L.mapOutputToSource(out, masterCache.segments);
+    if (wasPlaying) startPlayback(rate);
+    else { drawAllPlayheads(); updateTimeDisplay(); if (state.cameras.length) updateMulticamMonitors(true); }
+    drawFsPreview();
+  }
+
+  function fsScrubEvent(e) {
+    const r = $('fsScrub').getBoundingClientRect();
+    fsSeekToFraction((e.clientX - r.left) / Math.max(1, r.width));
+  }
+
+  function initFsPreview() {
+    if (!$('fsPreviewOverlay')) return;
+    $('fsPreviewBtn').onclick = e => { e.stopPropagation(); toggleFsPreview(); };
+    $('fsPreviewTransportBtn').onclick = e => { e.stopPropagation(); toggleFsPreview(); };
+    $('pgmCanvas').addEventListener('dblclick', e => { e.preventDefault(); toggleFsPreview(); });
+    $('fsPreviewCanvas').addEventListener('dblclick', e => { e.preventDefault(); closeFsPreview(); });
+    $('fsExitBtn').onclick = () => closeFsPreview();
+    $('fsPlayBtn').onclick = () => { togglePlay(); drawFsPreview(); fsShowHud(); };
+    $('fsCaptionsBtn').onclick = () => {
+      state.captions.burnIn = !state.captions.burnIn;
+      syncCaptionControls();
+      if (state.cameras.length) updateMulticamMonitors(false);
+      drawFsPreview(); fsShowHud();
+    };
+    const scrub = $('fsScrub');
+    scrub.addEventListener('pointerdown', e => {
+      e.preventDefault(); fsState.scrubbing = true;
+      try { scrub.setPointerCapture(e.pointerId); } catch {}
+      fsScrubEvent(e);
+    });
+    scrub.addEventListener('pointermove', e => { if (fsState.scrubbing) fsScrubEvent(e); });
+    const endScrub = e => { if (!fsState.scrubbing) return; fsState.scrubbing = false; fsShowHud(); };
+    scrub.addEventListener('pointerup', endScrub);
+    scrub.addEventListener('pointercancel', endScrub);
+
+    const ov = $('fsPreviewOverlay');
+    ov.addEventListener('mousemove', fsShowHud);
+    ov.addEventListener('pointerdown', fsShowHud);
+
+    document.addEventListener('fullscreenchange', () => {
+      const cur = document.fullscreenElement || document.webkitFullscreenElement;
+      if (fsState.open && fsState.native && !cur) closeFsPreview(true);
+      else if (fsState.open) drawFsPreview();
+    });
+    window.addEventListener('resize', () => { if (fsState.open) drawFsPreview(); });
+
+    // Fullscreen keyboard handling runs BEFORE the global editor shortcuts (capture phase)
+    window.addEventListener('keydown', e => {
+      const tag = (e.target && e.target.tagName) || '';
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
+      if (!fsState.open) {
+        if ((e.key === 'f' || e.key === 'F') && !typing && !e.metaKey && !e.ctrlKey && !e.altKey && state.step === 'edit' && state.tracks.length > 0) {
+          e.preventDefault(); openFsPreview();
+        }
+        return;
+      }
+      if (typing && e.key !== 'Escape') return;
+      fsShowHud();
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeFsPreview(); return; }
+      if ((e.key === 'f' || e.key === 'F') && !e.metaKey && !e.ctrlKey) { e.preventDefault(); e.stopImmediatePropagation(); closeFsPreview(); return; }
+      if (e.code === 'Space') { e.preventDefault(); e.stopImmediatePropagation(); togglePlay(); drawFsPreview(); fsShowHud(); return; }
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && /^[1-5]$/.test(e.key) && state.cameras.length > 0) {
+        const idx = Number(e.key) - 1;
+        if (state.cameras[idx]) { e.preventDefault(); e.stopImmediatePropagation(); recordCameraSwitch(state.cameras[idx].id); drawFsPreview(); }
+        return;
+      }
+      if (e.key === 'k' || e.key === 'K') { e.preventDefault(); e.stopImmediatePropagation(); stopPlayback(); drawFsPreview(); fsShowHud(); }
+      else if (e.key === 'l' || e.key === 'L') { e.preventDefault(); e.stopImmediatePropagation(); startPlayback(state.playing ? Math.min(2, state.playbackRate + 0.5) : 1); drawFsPreview(); }
+      else if (e.key === 'j' || e.key === 'J') { e.preventDefault(); e.stopImmediatePropagation(); seekByOutputDelta(-3); drawFsPreview(); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopImmediatePropagation(); seekByOutputDelta(-5); drawFsPreview(); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); e.stopImmediatePropagation(); seekByOutputDelta(5); drawFsPreview(); }
+      else if (e.key === 'Delete' || e.key === 'Backspace' || e.key === 'b' || e.key === 'B' || e.key === 'm' || e.key === 'M') { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
   }
 
   function togglePlay() { if (state.playing) stopPlayback(); else startPlayback(1); }
@@ -1846,6 +2066,8 @@
     if (!masterCache) { $('timeDisplay').textContent = '00:00.0 / 00:00.0'; return; }
     const curOut = L.mapSourceToOutput(state.playheadSrc, masterCache.segments);
     $('timeDisplay').textContent = L.fmtTime(curOut, true) + ' / ' + L.fmtTime(masterCache.duration, true);
+    const po = $('pgmTimeOverlay'); if (po) po.textContent = L.fmtTime(curOut, true);
+    if (fsState.open) { fsUpdateHud(); if (!state.playing) fsShowHud(); }
   }
 
   // =========================================================================
@@ -2082,7 +2304,7 @@
     cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
     const ctx = cv.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#181822'; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#12151c'; ctx.fillRect(0, 0, w, h);
     if (state.duration <= 0) return;
 
     const pxPerSec = w / state.duration;
@@ -2090,13 +2312,24 @@
     let step = 600;
     for (const c of candidates) { if (c * pxPerSec >= 75) { step = c; break; } }
 
-    ctx.strokeStyle = '#35354a'; ctx.fillStyle = '#9a9ab0';
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.fillStyle = '#8b92a3';
     ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
     for (let t = 0; t <= state.duration; t += step) {
       const x = srcTimeToX(t, w);
       ctx.beginPath(); ctx.moveTo(x, h - 10); ctx.lineTo(x, h); ctx.stroke();
       ctx.fillText(L.fmtTime(t, step < 1), x + 4, 14);
     }
+    // v4.3: minor tick marks between major ruler ticks
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+    const minor = step / 5;
+    if (minor * pxPerSec >= 6) {
+      for (let t = 0; t <= state.duration + 1e-6; t += minor) {
+        const x = Math.round(srcTimeToX(t, w)) + 0.5;
+        ctx.beginPath(); ctx.moveTo(x, h - 5); ctx.lineTo(x, h); ctx.stroke();
+      }
+    }
+    ctx.restore();
 
     if (state.selection) {
       const x0 = srcTimeToX(state.selection.start, w), x1 = srcTimeToX(state.selection.end, w);
@@ -2137,8 +2370,10 @@
     }
 
     const px = srcTimeToX(state.playheadSrc, w);
-    ctx.fillStyle = '#ffb84d';
+    ctx.fillStyle = '#60a5fa';
     ctx.beginPath(); ctx.moveTo(px - 6, 0); ctx.lineTo(px + 6, 0); ctx.lineTo(px, 10); ctx.closePath(); ctx.fill();
+    ctx.save(); ctx.strokeStyle = 'rgba(96,165,250,0.95)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(px + 0.5, 8); ctx.lineTo(px + 0.5, h); ctx.stroke(); ctx.restore();
   }
 
   function drawTrackCanvas(cv, regChips, trk, w) {
@@ -2148,8 +2383,8 @@
     const ctx = cv.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    ctx.fillStyle = '#13131b'; ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = '#242433'; ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+    ctx.fillStyle = '#0c0e13'; ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)'; ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
 
     const peaks = state.peaksCache[trk.id];
     if (peaks && peaks.length > 0) {
@@ -2213,7 +2448,7 @@
     }
 
     const px = srcTimeToX(state.playheadSrc, w);
-    ctx.strokeStyle = '#ffb84d'; ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#60a5fa'; ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
     ctx.lineWidth = 1;
   }
@@ -2812,7 +3047,7 @@
       if ($('helperProxyLocalBtn')) $('helperProxyLocalBtn').disabled = !h.info.ffmpeg;
       if ($('helperRenderLocalBtn')) $('helperRenderLocalBtn').disabled = !h.info.ffmpeg;
     } else {
-      btn.textContent = '⚙ Helper';
+      btn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M4 7h9M17 7h3M4 17h3M11 17h9\"/><circle cx=\"15\" cy=\"7\" r=\"2\"/><circle cx=\"9\" cy=\"17\" r=\"2\"/></svg>Helper";
       btn.classList.remove('connected');
       $('helperStatusBox').className = 'summary-note';
       $('helperStatusBox').textContent = 'Helper not detected on http://127.0.0.1:8789 — browser-only mode is active (all core features work without it).';
@@ -2967,7 +3202,7 @@
       toast('Transcription failed: ' + err.message);
     } finally {
       $('trTranscribeBtn').disabled = false;
-      $('trTranscribeBtn').textContent = '🎙 Transcribe Dutch';
+      $('trTranscribeBtn').innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><rect x=\"9\" y=\"3\" width=\"6\" height=\"11\" rx=\"3\"/><path d=\"M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3\"/></svg>Transcribe Dutch";
     }
   }
 
@@ -3778,7 +4013,7 @@
       ctrls.className = 'trk-ctrls';
       const eyeBtn = document.createElement('button');
       eyeBtn.className = 'trk-btn' + (cam.hidden ? '' : ' on');
-      eyeBtn.textContent = cam.hidden ? '🚫' : '👁';
+      eyeBtn.innerHTML = cam.hidden ? "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M3 3l18 18M10.6 5.7A9 9 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-3 3.7M6.6 6.9A15 15 0 0 0 2.5 12S6 18.5 12 18.5a9 9 0 0 0 5.1-1.6\"/><path d=\"M9.9 9.9a3 3 0 0 0 4.2 4.2\"/></svg>" : "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>";
       eyeBtn.title = cam.hidden ? 'Show video track' : 'Hide video track';
       eyeBtn.onclick = () => { pushUndo(); cam.hidden = !cam.hidden; renderVideoTracks(); updateMulticamMonitors(false); };
 
@@ -3796,7 +4031,7 @@
 
       const syncBtn = document.createElement('button');
       syncBtn.className = 'trk-btn';
-      syncBtn.textContent = '↺';
+      syncBtn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M20 11a8 8 0 0 0-14.3-4.3L4 8.5\"/><path d=\"M4 4v4.5h4.5\"/><path d=\"M4 13a8 8 0 0 0 14.3 4.3L20 15.5\"/><path d=\"M20 20v-4.5h-4.5\"/></svg>";
       syncBtn.title = 'Smart Re-Sync (Audio Sync if available, else Visual Sync)';
       syncBtn.onclick = async () => {
         try { await syncSingleCameraSmart(cam); }
@@ -3805,7 +4040,7 @@
 
       const visBtn = document.createElement('button');
       visBtn.className = 'trk-btn';
-      visBtn.textContent = '👁Sync';
+      visBtn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg><span>Sync</span>";
       visBtn.title = 'Visual Sync (works even with no original camera audio)';
       visBtn.onclick = async () => {
         try { await visualSyncCamera(cam); }
@@ -3814,7 +4049,7 @@
 
       const matchBtn = document.createElement('button');
       matchBtn.className = 'trk-btn';
-      matchBtn.textContent = '🎯';
+      matchBtn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"12\" cy=\"12\" r=\"7.5\"/><circle cx=\"12\" cy=\"12\" r=\"2.5\"/><path d=\"M12 2v3M12 19v3M2 12h3M19 12h3\"/></svg>";
       matchBtn.title = 'Match Playhead: lock a camera frame to the audio playhead';
       matchBtn.onclick = () => openMatchPlayheadModal(cam);
 
@@ -4250,6 +4485,7 @@
 
     // Step 2: Transport, Edit & Multicam buttons
     $('playBtn').onclick = togglePlay;
+    initFsPreview();
     $('skipBackBtn').onclick = () => seekByOutputDelta(-5);
     $('skipFwdBtn').onclick = () => seekByOutputDelta(5);
     $('cutBtn').onclick = performRippleCut;
