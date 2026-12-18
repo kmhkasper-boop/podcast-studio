@@ -83,8 +83,12 @@
   let playStartOutTime = 0;
   let rafId = null;
   let pendingProjectSettings = null;
+  let pendingCameraSettings = null;
   let renderDebounceTimer = null;
   let syncCheckSources = [];
+  const deletedBuffersCache = {};
+  const deletedPeaksCache = {};
+  const deletedCamerasCache = {};
 
   const undoStack = [];
   const redoStack = [];
@@ -112,15 +116,30 @@
       cuts: state.cuts,
       splitPoints: state.splitPoints,
       tracks: state.tracks.map(t => ({
-        id: t.id, name: t.name, muted: t.muted, solo: t.solo, hidden: t.hidden,
-        gainDb: t.gainDb, autoLevel: t.autoLevel, regions: t.regions
+        id: t.id, name: t.name, muted: !!t.muted, solo: !!t.solo, hidden: !!t.hidden,
+        gainDb: Number(t.gainDb) || 0, autoLevel: !!t.autoLevel, color: t.color,
+        sourceFile: t.sourceFile, sourceChannel1Based: t.sourceChannel1Based,
+        channels: t.channels, channelCount: t.channelCount, sourceTotalChannels: t.sourceTotalChannels,
+        collapsedDualMono: t.collapsedDualMono, isMainMix: t.isMainMix, isSilent: t.isSilent,
+        rmsDb: t.rmsDb, peakDb: t.peakDb, isCustom: t.isCustom,
+        regions: t.regions || [],
+        clips: Array.isArray(t.clips) ? t.clips : null
       })),
       mastering: state.mastering,
       mixMode: state.mixMode,
       cameraCuts: state.cameraCuts,
-      cameraOffsets: state.cameras.map(c => ({ id: c.id, offsetSec: c.offsetSec, name: c.name, fit: c.fit })),
+      cameras: state.cameras.map(c => ({
+        id: c.id, name: c.name, filename: c.filename, offsetSec: Number(c.offsetSec) || 0,
+        trimIn: Number(c.trimIn) || 0, trimOut: Number(c.trimOut) || 0,
+        fadeIn: Number(c.fadeIn) || 0, fadeOut: Number(c.fadeOut) || 0,
+        hidden: !!c.hidden, showWave: !!c.showWave, fit: c.fit || 'cover',
+        color: c.color, syncConfidence: c.syncConfidence, width: c.width, height: c.height, duration: c.duration
+      })),
       transcript: state.transcript,
-      captions: state.captions
+      captions: state.captions,
+      customCues: Array.isArray(state.customCues) ? state.customCues : null,
+      selectedCueIdx: state.selectedCueIdx,
+      showSyncWave: !!state.showSyncWave
     });
   }
 
@@ -132,24 +151,65 @@
     state.mixMode = s.mixMode || 'multi';
     state.cameraCuts = s.cameraCuts || [];
     if (s.transcript) state.transcript = s.transcript;
-    if (s.captions) state.captions = Object.assign({}, state.captions, s.captions);
-    for (const saved of (s.tracks || [])) {
-      const trk = state.tracks.find(t => t.id === saved.id);
-      if (trk) {
-        trk.name = saved.name; trk.muted = saved.muted; trk.solo = saved.solo;
-        trk.hidden = saved.hidden; trk.gainDb = saved.gainDb; trk.autoLevel = saved.autoLevel;
-        trk.regions = saved.regions || [];
+    if (s.captions) { state.captions = Object.assign({}, state.captions, s.captions); syncCaptionControls(); }
+    state.customCues = Array.isArray(s.customCues) ? s.customCues : null;
+    state.selectedCueIdx = typeof s.selectedCueIdx === 'number' ? s.selectedCueIdx : -1;
+    if (typeof s.showSyncWave === 'boolean') {
+      state.showSyncWave = s.showSyncWave;
+      if ($('syncWaveToggleBtn')) $('syncWaveToggleBtn').classList.toggle('on', state.showSyncWave);
+    }
+
+    // Restore tracks list (including clip splits/trims/fades and added/removed tracks)
+    if (Array.isArray(s.tracks)) {
+      const existingById = Object.fromEntries(state.tracks.map(t => [t.id, t]));
+      for (const cur of state.tracks) {
+        if (state.buffers[cur.id]) deletedBuffersCache[cur.id] = state.buffers[cur.id];
+        if (state.peaksCache[cur.id]) deletedPeaksCache[cur.id] = state.peaksCache[cur.id];
       }
+      const nextTracks = [];
+      for (const saved of s.tracks) {
+        const trk = existingById[saved.id] ? Object.assign(existingById[saved.id], saved) : Object.assign({}, saved);
+        trk.regions = saved.regions || [];
+        trk.clips = Array.isArray(saved.clips) ? saved.clips : undefined;
+        if (!state.buffers[trk.id] && deletedBuffersCache[trk.id]) state.buffers[trk.id] = deletedBuffersCache[trk.id];
+        if (!state.peaksCache[trk.id] && deletedPeaksCache[trk.id]) state.peaksCache[trk.id] = deletedPeaksCache[trk.id];
+        nextTracks.push(trk);
+      }
+      state.tracks = nextTracks;
     }
-    for (const co of (s.cameraOffsets || [])) {
-      const cam = state.cameras.find(c => c.id === co.id);
-      if (cam) { cam.offsetSec = co.offsetSec; cam.name = co.name; cam.fit = co.fit; }
+
+    // Restore cameras list (including offsetSec, trimIn/Out, fadeIn/Out, hidden, and added/removed video tracks)
+    const camSnap = Array.isArray(s.cameras) ? s.cameras : (s.cameraOffsets || []);
+    if (camSnap.length > 0 || (Array.isArray(s.cameras) && state.cameras.length > 0)) {
+      const liveCamById = Object.fromEntries(state.cameras.map(c => [c.id, c]));
+      for (const cur of state.cameras) deletedCamerasCache[cur.id] = cur;
+      const nextCams = [];
+      for (const co of camSnap) {
+        const cam = liveCamById[co.id] || deletedCamerasCache[co.id];
+        if (cam) {
+          cam.offsetSec = Number(co.offsetSec) || 0;
+          cam.name = co.name || cam.name;
+          cam.fit = co.fit || cam.fit;
+          if ('trimIn' in co) cam.trimIn = Number(co.trimIn) || 0;
+          if ('trimOut' in co) cam.trimOut = Number(co.trimOut) || 0;
+          if ('fadeIn' in co) cam.fadeIn = Number(co.fadeIn) || 0;
+          if ('fadeOut' in co) cam.fadeOut = Number(co.fadeOut) || 0;
+          if ('hidden' in co) cam.hidden = !!co.hidden;
+          if ('showWave' in co) cam.showWave = !!co.showWave;
+          if ('syncConfidence' in co) cam.syncConfidence = co.syncConfidence;
+          nextCams.push(cam);
+        }
+      }
+      if (Array.isArray(s.cameras)) state.cameras = nextCams;
+      updateMulticamVisibility();
+      renderCameraImportCards();
     }
+
     syncMasteringControls();
     updateUndoButtons();
     rebuildMasterCache(true);
-    renderTimeline();
     refreshCaptionCues();
+    renderTimeline();
     renderTranscriptPanel();
     if (state.cameras.length > 0) { renderMultiviewTiles(); updateMulticamMonitors(true); }
   }
@@ -499,16 +559,22 @@
     if (files.length === 0) return;
     setImportBusy(true, 'Loading ' + files.length + ' camera clip(s)…');
     try {
+      if (state.tracks.length > 0 && state.cameras.length > 0) pushUndo();
       for (const f of files) {
         if (state.cameras.length >= 5) break;
         setImportBusy(true, 'Loading ' + f.name + '…');
         await addCameraFromBlob(f, f.name);
+      }
+      if (pendingCameraSettings) {
+        applySavedCamerasToState(pendingCameraSettings.cameras, pendingCameraSettings.cameraCuts);
+        pendingCameraSettings = null;
       }
       setImportBusy(false);
       toast('Added ' + Math.min(files.length, 5) + ' camera angle(s)');
       if (state.step === 'edit') {
         renderMultiviewTiles();
         renderCamLane();
+        renderVideoTracks();
         updateMulticamMonitors(true);
       }
     } catch (err) {
@@ -518,11 +584,42 @@
     }
   }
 
+  function applySavedCamerasToState(savedCams, savedCamCuts) {
+    for (const sc of (savedCams || [])) {
+      const cam = state.cameras.find(c => c.id === sc.id || (sc.filename && c.filename === sc.filename) || c.name === sc.name);
+      if (cam) {
+        cam.name = sc.name || cam.name;
+        cam.offsetSec = Number(sc.offsetSec) || 0;
+        cam.trimIn = Math.max(0, Number(sc.trimIn) || 0);
+        cam.trimOut = Math.max(0, Number(sc.trimOut) || 0);
+        cam.fadeIn = Math.max(0, Number(sc.fadeIn) || 0);
+        cam.fadeOut = Math.max(0, Number(sc.fadeOut) || 0);
+        cam.hidden = !!sc.hidden;
+        cam.showWave = !!sc.showWave;
+        cam.fit = sc.fit || cam.fit;
+        if (sc.syncConfidence) cam.syncConfidence = sc.syncConfidence;
+      }
+    }
+    if (Array.isArray(savedCamCuts) && savedCamCuts.length > 0 && state.cameras.length > 0) {
+      const camIdMap = {};
+      for (const sc of (savedCams || [])) {
+        const matched = state.cameras.find(c => c.id === sc.id || (sc.filename && c.filename === sc.filename) || c.name === sc.name);
+        if (matched) camIdMap[sc.id] = matched.id;
+      }
+      state.cameraCuts = L.normalizeCameraCuts(
+        savedCamCuts.map(cc => Object.assign({}, cc, { camId: camIdMap[cc.camId] || cc.camId })),
+        state.duration, state.cameras[0].id
+      );
+    }
+  }
+
   function removeCamera(camId) {
     const idx = state.cameras.findIndex(c => c.id === camId);
     if (idx < 0) return;
+    pushUndo();
     const [removed] = state.cameras.splice(idx, 1);
-    try { removed.videoEl.pause(); URL.revokeObjectURL(removed.url); } catch {}
+    deletedCamerasCache[removed.id] = removed;
+    try { removed.videoEl.pause(); } catch {}
     const fallback = state.cameras[0] ? state.cameras[0].id : null;
     if (!fallback) {
       state.cameraCuts = [];
@@ -536,7 +633,7 @@
     updateMulticamVisibility();
     renderCameraImportCards();
     refreshAutoSwitchMicMap();
-    if (state.step === 'edit') { renderMultiviewTiles(); renderCamLane(); updateMulticamMonitors(true); }
+    if (state.step === 'edit') { renderMultiviewTiles(); renderCamLane(); renderVideoTracks(); updateMulticamMonitors(true); }
   }
 
   function updateMulticamVisibility() {
@@ -1485,6 +1582,8 @@
         e.stopPropagation();
         if (state.tracks.length <= 1) { toast('Cannot remove the last audio track'); return; }
         pushUndo();
+        if (state.buffers[trk.id]) deletedBuffersCache[trk.id] = state.buffers[trk.id];
+        if (state.peaksCache[trk.id]) deletedPeaksCache[trk.id] = state.peaksCache[trk.id];
         state.tracks = state.tracks.filter(x => x.id !== trk.id);
         delete state.buffers[trk.id];
         rebuildMasterCache(true);
@@ -2218,21 +2317,53 @@
     if (proj.speakerToCam) state.speakerToCam = Object.assign({}, proj.speakerToCam);
     if (proj.activePresetName) state.activePresetName = proj.activePresetName;
 
-    for (const saved of proj.tracks) {
+    for (const saved of (proj.tracks || [])) {
       const trk = state.tracks.find(t => t.id === saved.id) || state.tracks.find(t => t.name === saved.name);
       if (trk) {
-        trk.name = saved.name; trk.muted = saved.muted; trk.solo = saved.solo;
-        trk.hidden = saved.hidden; trk.gainDb = saved.gainDb; trk.autoLevel = saved.autoLevel;
-        trk.regions = saved.regions || [];
+        trk.name = saved.name; trk.muted = !!saved.muted; trk.solo = !!saved.solo;
+        trk.hidden = !!saved.hidden; trk.gainDb = Number(saved.gainDb) || 0; trk.autoLevel = !!saved.autoLevel;
+        trk.regions = Array.isArray(saved.regions) ? JSON.parse(JSON.stringify(saved.regions)) : [];
+        if (Array.isArray(saved.clips) && saved.clips.length > 0) {
+          trk.clips = JSON.parse(JSON.stringify(saved.clips));
+        }
       }
     }
-    for (const sc of (proj.cameras || [])) {
-      const cam = state.cameras.find(c => c.id === sc.id || c.filename === sc.filename);
-      if (cam) { cam.name = sc.name; cam.offsetSec = sc.offsetSec; cam.fit = sc.fit; }
+    if (Array.isArray(proj.cameras) && proj.cameras.length > 0) {
+      if (state.cameras.length > 0) {
+        applySavedCamerasToState(proj.cameras, proj.cameraCuts);
+      } else {
+        pendingCameraSettings = { cameras: proj.cameras, cameraCuts: proj.cameraCuts || [] };
+      }
+    }
+    if (Array.isArray(proj.customCues) && proj.customCues.length > 0) {
+      state.customCues = JSON.parse(JSON.stringify(proj.customCues));
+      state.captionCuesCache = state.customCues;
+      state.selectedCueIdx = -1;
+    } else {
+      state.customCues = null;
+    }
+    if (typeof proj.showSyncWave === 'boolean') {
+      state.showSyncWave = proj.showSyncWave;
+      if ($('syncWaveToggleBtn')) $('syncWaveToggleBtn').classList.toggle('on', state.showSyncWave);
+    }
+    if (proj.workspaceMode && ['all', 'audio', 'multicam'].includes(proj.workspaceMode)) {
+      state.workspaceMode = proj.workspaceMode;
+      const view = $('viewEdit');
+      if (view) {
+        view.classList.remove('ws-audio', 'ws-multicam');
+        if (proj.workspaceMode === 'audio') view.classList.add('ws-audio');
+        else if (proj.workspaceMode === 'multicam') view.classList.add('ws-multicam');
+      }
+      if ($('wsModeAll')) $('wsModeAll').classList.toggle('on', proj.workspaceMode === 'all');
+      if ($('wsModeAudio')) $('wsModeAudio').classList.toggle('on', proj.workspaceMode === 'audio');
+      if ($('wsModeCam')) $('wsModeCam').classList.toggle('on', proj.workspaceMode === 'multicam');
     }
     syncMasteringControls();
     syncVisualControls();
     rebuildMasterCache(true);
+    refreshCaptionCues();
+    renderTranscriptPanel();
+    if (state.cameras.length > 0) { renderCameraImportCards(); renderMultiviewTiles(); updateMulticamMonitors(true); }
     if (state.step === 'edit') renderTimeline();
     if (state.step === 'export') { updateExportSummary(); renderExportPreview(); }
   }
@@ -2276,24 +2407,100 @@
   // =========================================================================
   // Phase 3: Optional Local Helper Client (http://127.0.0.1:8789)
   // =========================================================================
+  function getHelperToken() {
+    try { return (localStorage.getItem('podcast_studio_helper_token') || '').trim(); } catch { return ''; }
+  }
+
+  function helperHeaders(isJson) {
+    const hdrs = {};
+    const tok = getHelperToken();
+    if (tok) hdrs['X-Helper-Token'] = tok;
+    if (isJson) hdrs['Content-Type'] = 'application/json';
+    return hdrs;
+  }
+
   function updateHelperUI() {
     const h = state.helper;
     const btn = $('helperBtn');
+    const tokInp = $('helperTokenInput');
+    if (tokInp && !tokInp.value) tokInp.value = getHelperToken();
     if (h.connected && h.info) {
-      btn.textContent = '✓ Helper: Connected';
+      btn.textContent = '✓ Helper';
       btn.classList.add('connected');
       $('helperStatusBox').className = 'summary-note ok';
       const stt = (h.info.sttBackends && h.info.sttBackends.length) ? h.info.sttBackends.join(', ') : 'none yet (optional)';
       $('helperStatusBox').textContent = 'Connected to Local Helper v' + h.info.version + ' (' + h.info.arch + ') · ffmpeg: ' + (h.info.ffmpeg ? 'ready' : 'missing') + ' · Dutch STT: ' + stt;
       $('genProxiesBtn').disabled = state.cameras.length === 0 || !h.info.ffmpeg;
       $('exportHelperBtn').disabled = !h.info.ffmpeg;
+      if ($('helperProxyLocalBtn')) $('helperProxyLocalBtn').disabled = !h.info.ffmpeg;
+      if ($('helperRenderLocalBtn')) $('helperRenderLocalBtn').disabled = !h.info.ffmpeg;
     } else {
-      btn.textContent = '⚙ Local Helper (Optional)';
+      btn.textContent = '⚙ Helper';
       btn.classList.remove('connected');
       $('helperStatusBox').className = 'summary-note';
       $('helperStatusBox').textContent = 'Helper not detected on http://127.0.0.1:8789 — browser-only mode is active (all core features work without it).';
       $('genProxiesBtn').disabled = true;
       $('exportHelperBtn').disabled = true;
+      if ($('helperProxyLocalBtn')) $('helperProxyLocalBtn').disabled = true;
+      if ($('helperRenderLocalBtn')) $('helperRenderLocalBtn').disabled = true;
+    }
+  }
+
+  async function proxyLocalFolderViaHelper() {
+    const folderPath = ($('helperLocalFolderInput')?.value || '').trim();
+    const statusEl = $('helperLocalStatus');
+    if (!folderPath) { toast('Enter your local 4K shoot folder path first'); return; }
+    if (statusEl) { statusEl.hidden = false; statusEl.className = 'summary-note'; statusEl.textContent = 'Generating local 720p CFR proxies in ' + folderPath + '…'; }
+    try {
+      const r = await fetch(state.helper.url + '/api/proxy-local', {
+        method: 'POST',
+        headers: helperHeaders(true),
+        body: JSON.stringify({ folderPath })
+      });
+      const data = await r.json();
+      if (!r.ok || !data.ok) throw new Error(data.error || ('HTTP ' + r.status));
+      const count = Array.isArray(data.proxies) ? data.proxies.length : (data.count || 1);
+      if (statusEl) { statusEl.className = 'summary-note ok'; statusEl.textContent = 'Ready: ' + count + ' local 720p proxy file(s) generated on disk (source fps preserved, zero browser upload).'; }
+      toast('Generated ' + count + ' local 720p proxies!');
+    } catch (err) {
+      if (statusEl) { statusEl.className = 'summary-note'; statusEl.textContent = 'Local proxy failed: ' + err.message; }
+      toast('Local proxy failed: ' + err.message);
+    }
+  }
+
+  async function renderLocalFolderViaHelper() {
+    const folderPath = ($('helperLocalFolderInput')?.value || '').trim();
+    const statusEl = $('helperLocalStatus');
+    if (!folderPath) { toast('Enter your local 4K shoot folder path first'); return; }
+    if (statusEl) { statusEl.hidden = false; statusEl.className = 'summary-note'; statusEl.textContent = 'Rendering directly from local 4K files in ' + folderPath + '…'; }
+    try {
+      const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+      const srt = state.captions.burnIn ? L.exportSrt(state.captionCuesCache) : '';
+      const r = await fetch(state.helper.url + '/api/render-local', {
+        method: 'POST',
+        headers: helperHeaders(true),
+        body: JSON.stringify({
+          folderPath,
+          outputPath: folderPath.replace(/\/+$/, '') + '/' + safeName + ' (Native 4K).mp4',
+          overwrite: true,
+          editPlan: {
+            resolution: Number(state.visual.resolution || 2160),
+            fps: Number(state.visual.multicamFps || 24),
+            ceilingDb: Number(state.mastering.truePeakCeilingDb ?? -1.0),
+            cuts: state.cuts,
+            cameraCuts: state.cameraCuts,
+            cameras: state.cameras.map(c => ({ id: c.id, filename: c.filename, offsetSec: c.offsetSec, trimIn: c.trimIn || 0, trimOut: c.trimOut || 0, hidden: !!c.hidden })),
+            srt
+          }
+        })
+      });
+      const data = await r.json();
+      if (!r.ok || !data.ok) throw new Error(data.error || ('HTTP ' + r.status));
+      if (statusEl) { statusEl.className = 'summary-note ok'; statusEl.textContent = 'Direct 4K render saved to: ' + (data.outputPath || folderPath); }
+      toast('Direct local 4K render complete!');
+    } catch (err) {
+      if (statusEl) { statusEl.className = 'summary-note'; statusEl.textContent = 'Local 4K render failed: ' + err.message; }
+      toast('Local 4K render failed: ' + err.message);
     }
   }
 
@@ -2330,7 +2537,7 @@
         setImportBusy(true, 'Proxying ' + cam.name + ' (' + (i + 1) + '/' + state.cameras.length + ')…');
         const fd = new FormData();
         fd.append('file', cam.blob, cam.filename || 'cam.mp4');
-        const r = await fetch(state.helper.url + '/api/proxy', { method: 'POST', body: fd });
+        const r = await fetch(state.helper.url + '/api/proxy', { method: 'POST', headers: helperHeaders(false), body: fd });
         if (!r.ok) throw new Error('Proxy failed (' + r.status + ')');
         const proxyBlob = await r.blob();
         try { URL.revokeObjectURL(cam.url); } catch {}
@@ -2365,7 +2572,7 @@
       const fd = new FormData();
       fd.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'master.wav');
       fd.append('language', 'nl');
-      const r = await fetch(state.helper.url + '/api/transcribe', { method: 'POST', body: fd });
+      const r = await fetch(state.helper.url + '/api/transcribe', { method: 'POST', headers: helperHeaders(false), body: fd });
       const data = await r.json();
       if (!data.ok) {
         toast(data.installHint || data.error || 'Transcription unavailable');
@@ -2411,7 +2618,7 @@
         makeupDb: 0,
         srt
       }));
-      const r = await fetch(state.helper.url + '/api/render', { method: 'POST', body: fd });
+      const r = await fetch(state.helper.url + '/api/render', { method: 'POST', headers: helperHeaders(false), body: fd });
       if (!r.ok) throw new Error('Helper render error ' + r.status);
       const blob = await r.blob();
       const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
@@ -3081,7 +3288,7 @@
       try {
         state.transcript = L.parseTranscriptText(await cls.transcript.text());
         state.trSelection = null;
-        refreshCaptionCues();
+        if (!cls.project || !Array.isArray(state.customCues) || state.customCues.length === 0) refreshCaptionCues();
         $('transcriptPanel').hidden = false;
         renderTranscriptPanel();
         summary.push('Dutch Transcript (' + state.transcript.words.length + ' words)');
@@ -3196,7 +3403,7 @@
       eyeBtn.className = 'trk-btn' + (cam.hidden ? '' : ' on');
       eyeBtn.textContent = cam.hidden ? '🚫' : '👁';
       eyeBtn.title = cam.hidden ? 'Show video track' : 'Hide video track';
-      eyeBtn.onclick = () => { cam.hidden = !cam.hidden; renderVideoTracks(); updateMulticamMonitors(false); };
+      eyeBtn.onclick = () => { pushUndo(); cam.hidden = !cam.hidden; renderVideoTracks(); updateMulticamMonitors(false); };
 
       const syncBtn = document.createElement('button');
       syncBtn.className = 'trk-btn';
@@ -3254,7 +3461,17 @@
 
       const lbl = document.createElement('span');
       lbl.className = 'vclip-label';
-      lbl.textContent = cam.name + ' (' + (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's)';
+      const updateVLabel = () => {
+        const curVisStart = (Number(cam.offsetSec) || 0) + (Number(cam.trimIn) || 0);
+        lbl.textContent = cam.name + ' (' + (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's)';
+        if (curVisStart < 0 && visDur > 0.05) {
+          const padPct = Math.min(80, (-curVisStart / visDur) * 100);
+          lbl.style.marginLeft = 'calc(' + padPct.toFixed(3) + '% + 6px)';
+        } else {
+          lbl.style.marginLeft = '0px';
+        }
+      };
+      updateVLabel();
       bar.appendChild(lbl);
 
       if ((cam.fadeIn || 0) > 0.01) {
@@ -3282,7 +3499,7 @@
           cam.offsetSec = Math.round((origOff + dt) * 1000) / 1000;
           cam.syncConfidence = 'Manual';
           bar.style.left = (((cam.offsetSec + tIn) / state.duration) * 100) + '%';
-          lbl.textContent = cam.name + ' (' + (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's)';
+          updateVLabel();
           updateMulticamMonitors(true);
         };
         const onUp = () => {
@@ -3333,6 +3550,66 @@
     return state.customCues;
   }
 
+  function syncCaptionInspector() {
+    const cues = state.captionCuesCache || [];
+    const sel = (state.selectedCueIdx >= 0 && state.selectedCueIdx < cues.length) ? cues[state.selectedCueIdx] : null;
+    $('c1DelCueBtn').disabled = !sel;
+    const txtInp = $('c1CueTextInp');
+    if (txtInp) {
+      txtInp.disabled = !sel;
+      txtInp.value = sel ? sel.text : '';
+      txtInp.title = sel ? (L.fmtTime(sel.start, true) + ' → ' + L.fmtTime(sel.end, true) + ' — ' + sel.text) : '';
+    }
+    if (sel) {
+      $('c1CuePosSel').value = sel.pos || 'bottom';
+      $('c1CueAnimSel').value = sel.anim || 'none';
+      $('c1CueSizeInp').value = sel.fontSize || 44;
+    }
+  }
+
+  function startInlineCaptionEdit(pill, idx) {
+    if (pill.querySelector('.c1-inline-input')) return;
+    const editable = ensureEditableCues();
+    const cue = editable[idx];
+    if (!cue) return;
+    state.selectedCueIdx = idx;
+    syncCaptionInspector();
+
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = 'c1-inline-input';
+    inp.value = cue.text;
+    inp.setAttribute('aria-label', 'Edit caption cue text');
+    pill.textContent = '';
+    pill.style.overflow = 'visible';
+    pill.style.zIndex = '10';
+    pill.appendChild(inp);
+    inp.focus();
+    inp.select();
+
+    let finished = false;
+    const commit = save => {
+      if (finished) return;
+      finished = true;
+      const nextVal = inp.value.trim();
+      if (save && nextVal && nextVal !== cue.text) {
+        pushUndo();
+        cue.text = nextVal;
+        state.captionCuesCache = editable;
+      }
+      renderCaptionLane();
+      updateMulticamMonitors(false);
+    };
+    inp.onpointerdown = ev => ev.stopPropagation();
+    inp.onclick = ev => ev.stopPropagation();
+    inp.onkeydown = ev => {
+      ev.stopPropagation();
+      if (ev.key === 'Enter') { ev.preventDefault(); commit(true); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); commit(false); }
+    };
+    inp.onblur = () => commit(true);
+  }
+
   function renderCaptionLane() {
     const row = $('captionLaneRow');
     const track = $('captionLaneTrack');
@@ -3343,31 +3620,46 @@
     track.innerHTML = '';
 
     const outDur = masterCache && masterCache.duration > 0 ? masterCache.duration : state.duration;
-    $('c1DelCueBtn').disabled = state.selectedCueIdx < 0 || state.selectedCueIdx >= cues.length;
+    const overlaps = L.findCaptionOverlaps(cues);
+    const overlapSet = new Set();
+    for (const ov of overlaps) { overlapSet.add(ov.indexA); overlapSet.add(ov.indexB); }
+    if ($('c1OverlapBadge')) {
+      $('c1OverlapBadge').hidden = overlaps.length === 0;
+      $('c1OverlapBadge').textContent = '⚠ ' + overlaps.length + ' overlap' + (overlaps.length === 1 ? '' : 's');
+    }
+    if ($('c1FixOverlapBtn')) $('c1FixOverlapBtn').hidden = overlaps.length === 0;
+    syncCaptionInspector();
 
     cues.forEach((cue, idx) => {
       const pill = document.createElement('div');
-      pill.className = 'c1-pill' + (idx === state.selectedCueIdx ? ' selected' : '');
+      pill.className = 'c1-pill' + (idx === state.selectedCueIdx ? ' selected' : '') + (overlapSet.has(idx) ? ' overlap' : '');
+      pill.dataset.cueIdx = String(idx);
       pill.style.left = ((cue.start / outDur) * 100) + '%';
       pill.style.width = Math.max(1.5, ((cue.end - cue.start) / outDur) * 100) + '%';
-      pill.textContent = cue.text;
-      pill.title = L.fmtTime(cue.start, true) + ' → ' + L.fmtTime(cue.end, true) + ' · Drag to move, edges to trim, double-click to edit Dutch text';
+      pill.textContent = (overlapSet.has(idx) ? '⚠ ' : '') + cue.text;
+      pill.title = L.fmtTime(cue.start, true) + ' → ' + L.fmtTime(cue.end, true) + ' — ' + cue.text + (overlapSet.has(idx) ? ' [OVERLAP]' : '') + ' · Double-click to edit';
 
       pill.onpointerdown = e => {
         if (e.target !== pill) return;
         e.stopPropagation();
-        const editable = ensureEditableCues();
         state.selectedCueIdx = idx;
-        const selCue = editable[idx];
-        if (selCue) {
-          $('c1CuePosSel').value = selCue.pos || 'bottom';
-          $('c1CueAnimSel').value = selCue.anim || 'none';
-          $('c1CueSizeInp').value = selCue.fontSize || 44;
+        for (const p of track.querySelectorAll('.c1-pill')) {
+          p.classList.toggle('selected', Number(p.dataset.cueIdx) === idx);
         }
-        $('c1DelCueBtn').disabled = false;
+        syncCaptionInspector();
+
         const startX = e.clientX, laneW = Math.max(100, track.getBoundingClientRect().width);
-        const oStart = selCue.start, oEnd = selCue.end, dur = oEnd - oStart;
+        let moved = false, undoPushed = false;
+        let editable = null, selCue = null, oStart = cue.start, oEnd = cue.end, dur = oEnd - oStart;
         const onMove = ev => {
+          if (!moved && Math.abs(ev.clientX - startX) < 4) return;
+          if (!moved) {
+            moved = true;
+            if (!undoPushed) { pushUndo(); undoPushed = true; }
+            editable = ensureEditableCues();
+            selCue = editable[idx];
+            oStart = selCue.start; oEnd = selCue.end; dur = oEnd - oStart;
+          }
           const dt = ((ev.clientX - startX) / laneW) * outDur;
           selCue.start = Math.round(L.clamp(oStart + dt, 0, Math.max(0, outDur - dur)) * 100) / 100;
           selCue.end = Math.round((selCue.start + dur) * 100) / 100;
@@ -3378,7 +3670,8 @@
         const onUp = () => {
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
-          renderCaptionLane();
+          // Only re-render if actually dragged — keeps pill DOM alive so dblclick fires cleanly!
+          if (moved) renderCaptionLane();
         };
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
@@ -3386,14 +3679,7 @@
 
       pill.ondblclick = e => {
         e.stopPropagation();
-        const editable = ensureEditableCues();
-        const edited = window.prompt('Edit Dutch caption cue:', editable[idx].text);
-        if (edited !== null && edited.trim()) {
-          editable[idx].text = edited.trim();
-          state.captionCuesCache = editable;
-          renderCaptionLane();
-          updateMulticamMonitors(false);
-        }
+        startInlineCaptionEdit(pill, idx);
       };
 
       const mkCHandle = (cls, edge) => {
@@ -3401,11 +3687,13 @@
         h.className = cls;
         h.onpointerdown = e => {
           e.stopPropagation();
+          const startX = e.clientX, laneW = Math.max(100, track.getBoundingClientRect().width);
+          let undoPushed = false;
           const editable = ensureEditableCues();
           const selCue = editable[idx];
-          const startX = e.clientX, laneW = Math.max(100, track.getBoundingClientRect().width);
           const oStart = selCue.start, oEnd = selCue.end;
           const onMove = ev => {
+            if (!undoPushed && Math.abs(ev.clientX - startX) >= 2) { pushUndo(); undoPushed = true; }
             const dt = ((ev.clientX - startX) / laneW) * outDur;
             if (edge === 'l') selCue.start = Math.round(L.clamp(oStart + dt, 0, oEnd - 0.25) * 100) / 100;
             else selCue.end = Math.round(L.clamp(oEnd + dt, oStart + 0.25, outDur) * 100) / 100;
@@ -3569,7 +3857,7 @@
     $('skipBackBtn').onclick = () => seekByOutputDelta(-5);
     $('skipFwdBtn').onclick = () => seekByOutputDelta(5);
     $('cutBtn').onclick = performRippleCut;
-    $('splitBtn').onclick = performSplitMarker;
+    if ($('splitBtn')) $('splitBtn').onclick = splitSelectedAudioClipAtPlayhead;
     $('muteRegBtn').onclick = performTrackMuteRegion;
     $('clearSelBtn').onclick = clearSelection;
     $('undoBtn').onclick = undo;
@@ -3699,7 +3987,7 @@
       else if (e.key === 'ArrowRight') { e.preventDefault(); seekByOutputDelta(5); }
       else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); performRippleCut(); }
       else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); performTrackMuteRegion(); }
-      else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); performSplitMarker(); }
+      else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); splitSelectedAudioClipAtPlayhead(); }
       else if (e.key === 'Escape') { e.preventDefault(); clearSelection(); }
     });
 
@@ -3765,6 +4053,7 @@
     $('addAudioTrackBtn').onclick = () => $('addAudioTrackInput').click();
     $('addAudioTrackInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; addExtraAudioTrack(files); };
     $('addCaptionCueBtn').onclick = () => {
+      pushUndo();
       const editable = ensureEditableCues();
       const outT = masterCache ? (L.mapSourceToOutput(state.playheadSrc, masterCache.segments) || 0) : state.playheadSrc;
       const cue = { id: L.uid('cue'), start: Math.round(outT * 100) / 100, end: Math.round((outT + 2.5) * 100) / 100, text: 'Nieuwe ondertitel…', style: state.captions.style || 'studio', pos: 'bottom', fontSize: 44, anim: 'none' };
@@ -3778,6 +4067,7 @@
     };
     $('c1DelCueBtn').onclick = () => {
       if (state.selectedCueIdx < 0) return;
+      pushUndo();
       const editable = ensureEditableCues();
       editable.splice(state.selectedCueIdx, 1);
       state.selectedCueIdx = -1;
@@ -3785,15 +4075,34 @@
       renderCaptionLane();
       updateMulticamMonitors(false);
     };
+    if ($('c1FixOverlapBtn')) {
+      $('c1FixOverlapBtn').onclick = () => {
+        pushUndo();
+        const editable = ensureEditableCues();
+        state.customCues = L.fixCaptionOverlaps(editable);
+        state.captionCuesCache = state.customCues;
+        renderCaptionLane();
+        updateMulticamMonitors(false);
+        toast('Auto-trimmed overlapping caption cues');
+      };
+    }
     const updateSelCue = fn => {
       if (state.selectedCueIdx < 0) return;
+      pushUndo();
       const editable = ensureEditableCues();
-      if (editable[state.selectedCueIdx]) { fn(editable[state.selectedCueIdx]); state.captionCuesCache = editable; updateMulticamMonitors(false); }
+      if (editable[state.selectedCueIdx]) { fn(editable[state.selectedCueIdx]); state.captionCuesCache = editable; renderCaptionLane(); updateMulticamMonitors(false); }
     };
+    if ($('c1CueTextInp')) {
+      $('c1CueTextInp').onchange = e => {
+        const v = e.target.value.trim();
+        if (v) updateSelCue(c => { c.text = v; });
+      };
+    }
     $('c1CuePosSel').onchange = e => updateSelCue(c => { c.pos = e.target.value; });
     $('c1CueAnimSel').onchange = e => updateSelCue(c => { c.anim = e.target.value; });
     $('c1CueSizeInp').onchange = e => updateSelCue(c => { c.fontSize = Number(e.target.value) || 44; });
     $('c1ApplyAllBtn').onclick = () => {
+      pushUndo();
       const editable = ensureEditableCues();
       const pos = $('c1CuePosSel').value, anim = $('c1CueAnimSel').value, fs = Number($('c1CueSizeInp').value) || 44;
       editable.forEach(c => { c.pos = pos; c.anim = anim; c.fontSize = fs; c.style = state.captions.style || 'studio'; });
@@ -3801,10 +4110,18 @@
       updateMulticamMonitors(false);
       toast('Applied caption style to all ' + editable.length + ' cues');
     };
-    window.addEventListener('keydown', e => {
-      if (state.step !== 'edit' || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
-      if ((e.key === 'b' || e.key === 'B') && !e.metaKey && !e.ctrlKey) { e.preventDefault(); splitSelectedAudioClipAtPlayhead(); }
-    });
+    if ($('helperSaveTokenBtn')) {
+      $('helperSaveTokenBtn').onclick = () => {
+        const tok = ($('helperTokenInput')?.value || '').trim();
+        try {
+          if (tok) localStorage.setItem('podcast_studio_helper_token', tok);
+          else localStorage.removeItem('podcast_studio_helper_token');
+        } catch {}
+        toast(tok ? 'Saved Helper Auth Token' : 'Cleared Helper Auth Token');
+      };
+    }
+    if ($('helperProxyLocalBtn')) $('helperProxyLocalBtn').onclick = proxyLocalFolderViaHelper;
+    if ($('helperRenderLocalBtn')) $('helperRenderLocalBtn').onclick = renderLocalFolderViaHelper;
     if ($('exportSplitWavsBtn')) $('exportSplitWavsBtn').onclick = exportSplitMicWavs;
 
     $('asTabMulti').onclick = () => setAutoSwitchTab('multi');
@@ -3864,12 +4181,18 @@
         sourceInfo: state.sourceInfo, mastering: state.mastering, exportMode: state.exportMode, activePresetName: state.activePresetName,
         tracks: state.tracks.map(t => ({
           id: t.id, name: t.name, muted: t.muted, solo: t.solo, hidden: t.hidden,
-          isSilent: t.isSilent, isMainMix: t.isMainMix, gainDb: t.gainDb, autoLevel: t.autoLevel, regions: t.regions
+          isSilent: t.isSilent, isMainMix: t.isMainMix, gainDb: t.gainDb, autoLevel: t.autoLevel, regions: t.regions,
+          clips: t.clips || null
         })),
         cuts: state.cuts,
+        splitPoints: state.splitPoints,
+        customCues: state.customCues,
+        captionCues: state.captionCuesCache,
+        workspaceMode: state.workspaceMode,
         cameras: state.cameras.map(c => ({
           id: c.id, name: c.name, width: c.width, height: c.height, duration: c.duration,
-          offsetSec: c.offsetSec, syncConfidence: c.syncConfidence, trueDemoOffsetSec: c.trueDemoOffsetSec
+          offsetSec: c.offsetSec, syncConfidence: c.syncConfidence, trueDemoOffsetSec: c.trueDemoOffsetSec,
+          trimIn: c.trimIn || 0, trimOut: c.trimOut || 0, fadeIn: c.fadeIn || 0, fadeOut: c.fadeOut || 0, hidden: !!c.hidden
         })),
         cameraCuts: state.cameraCuts,
         activeTrackId: state.activeTrackId,
@@ -3911,6 +4234,10 @@
       setWorkspaceMode,
       splitSelectedAudioClipAtPlayhead,
       exportAss: () => exportAssFile(),
+      undo,
+      redo,
+      serializeProject: () => L.serializeProject(state),
+      applyLoadedProject: json => applyLoadedProject(typeof json === 'string' ? L.deserializeProject(json) : json),
       seekSrc: t => { state.playheadSrc = L.clamp(t, 0, state.duration); drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); },
       exportMp4,
       exportWav

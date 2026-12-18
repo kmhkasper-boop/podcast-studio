@@ -1753,6 +1753,26 @@
       }
     }
 
+    // v4.1: Bridge short silence pauses (<= 0.85s) between identical speakers so short opening words
+    // (like "Zeker!" at 11.0s before a 0.25s-0.75s breath) stay attached to the turn onset!
+    const maxBridgeFrames = Math.max(1, Math.round(0.85 / winSec));
+    let pStart = -1;
+    for (let f = 0; f <= numFrames; f++) {
+      const isSil = f < numFrames && smoothed[f] < 0;
+      if (isSil && pStart < 0) pStart = f;
+      else if (!isSil && pStart >= 0) {
+        const pLen = f - pStart;
+        if (pLen <= maxBridgeFrames && pStart > 0 && f < numFrames) {
+          const prevLbl = smoothed[pStart - 1];
+          const nextLbl = smoothed[f];
+          if (prevLbl >= 0 && prevLbl < K && prevLbl === nextLbl) {
+            for (let j = pStart; j < f; j++) smoothed[j] = prevLbl;
+          }
+        }
+        pStart = -1;
+      }
+    }
+
     const orderMap = new Map();
     const letters = ['A', 'B', 'C', 'D'];
     for (let f = 0; f < numFrames; f++) {
@@ -1802,8 +1822,19 @@
     const fallback = wideCamId || Object.values(speakerToCam || {}).find(Boolean) || null;
     if (!fallback) return [];
 
+    // v4.1: Merge same-speaker turns separated by brief silence (<= 1.0s) so camera switches snap to first word
+    const mergedTurns = [];
+    for (const t of (turns || [])) {
+      const prev = mergedTurns[mergedTurns.length - 1];
+      if (prev && t.speakerId && prev.speakerId === t.speakerId && (t.start - prev.end) <= 1.0) {
+        prev.end = t.end;
+      } else if (t.speakerId) {
+        mergedTurns.push({ start: t.start, end: t.end, speakerId: t.speakerId });
+      }
+    }
+
     const hold = clamp(Number(minHoldSec ?? 3.5), 1.0, 15);
-    for (const turn of (turns || [])) {
+    for (const turn of mergedTurns) {
       const dur = turn.end - turn.start;
       let target = null;
       if (turn.speakerId === 'overlap' && wideCamId && dur >= 0.75) target = wideCamId;
@@ -2033,11 +2064,15 @@
     const includeCameraStack = opts.includeCameraStack !== false;
     const duration = Math.max(0.1, Number(state.duration || 0));
     const cuts = normalizeCuts(state.cuts || [], duration);
-    const cameras = Array.isArray(state.cameras) ? state.cameras : [];
-    const camById = Object.fromEntries(cameras.map(c => [c.id, c]));
+    const allCameras = Array.isArray(state.cameras) ? state.cameras : [];
+    const visibleCameras = allCameras.filter(c => !c.hidden);
+    const cameras = visibleCameras.length > 0 ? visibleCameras : allCameras;
+    const camById = Object.fromEntries(allCameras.map(c => [c.id, c]));
     const fallbackCamId = cameras[0] ? cameras[0].id : null;
     const { segments: keptAudioSegs, outputDuration } = computeKeptSegments(duration, cuts);
-    const cues = buildCaptionCues(state.transcript?.words || [], cuts, duration);
+    const cues = (Array.isArray(state.customCues) && state.customCues.length > 0)
+      ? state.customCues.slice().sort((a, b) => a.start - b.start)
+      : buildCaptionCues(state.transcript?.words || [], cuts, duration);
 
     const v1Markers = [];
     for (const cue of cues) {
@@ -2069,9 +2104,36 @@
       const { segments: camSegs } = getEffectiveCameraSegments(duration, cuts, state.cameraCuts || [], fallbackCamId);
       const v1Children = [];
       for (const seg of camSegs) {
-        const cam = camById[seg.camId] || cameras[0];
-        const durFrames = Math.max(1, Math.round(seg.duration * fps));
-        const srcStartSec = Math.max(0, seg.sourceStart - (Number(cam.offsetSec) || 0));
+        let cam = camById[seg.camId] || cameras[0];
+        if (cam.hidden && cameras[0]) cam = cameras[0];
+        const tIn = Number(cam.trimIn) || 0, tOut = Number(cam.trimOut) || 0;
+        const off = Number(cam.offsetSec) || 0;
+        const camVisStart = off + tIn;
+        const camVisEnd = off + Math.max(0.1, (cam.duration || duration) - tOut);
+        const effS0 = Math.max(seg.sourceStart, camVisStart);
+        const effS1 = Math.min(seg.sourceEnd, camVisEnd);
+        const leadGap = effS0 - seg.sourceStart;
+        const trailGap = seg.sourceEnd - effS1;
+        if (effS1 - effS0 < 1e-3) {
+          v1Children.push({
+            OTIO_SCHEMA: 'Gap.1',
+            name: 'Trimmed Gap',
+            source_range: otioTR(0, Math.max(1, Math.round(seg.duration * fps)), fps),
+            effects: [], markers: [], metadata: {}
+          });
+          continue;
+        }
+        if (leadGap > 1e-3) {
+          v1Children.push({
+            OTIO_SCHEMA: 'Gap.1',
+            name: 'Trim Lead Gap',
+            source_range: otioTR(0, Math.max(1, Math.round(leadGap * fps)), fps),
+            effects: [], markers: [], metadata: {}
+          });
+        }
+        const effDur = effS1 - effS0;
+        const durFrames = Math.max(1, Math.round(effDur * fps));
+        const srcStartSec = Math.max(tIn, effS0 - off);
         const srcStartFrames = Math.round(srcStartSec * fps);
         const availFrames = Math.max(srcStartFrames + durFrames, Math.round((cam.duration || duration) * fps));
         v1Children.push({
@@ -2082,12 +2144,27 @@
             OTIO_SCHEMA: 'ExternalReference.1',
             target_url: cam.filename || (cam.name + '.mp4'),
             available_range: otioTR(0, availFrames, fps),
-            metadata: { offsetSec: Number(cam.offsetSec) || 0 }
+            metadata: { offsetSec: off, trimIn: tIn, trimOut: tOut }
           },
           effects: [],
           markers: [],
-          metadata: { camId: cam.id, outStart: seg.outStart, outEnd: seg.outEnd }
+          metadata: {
+            camId: cam.id,
+            outStart: seg.outStart + leadGap,
+            outEnd: seg.outStart + leadGap + effDur,
+            trimIn: tIn, trimOut: tOut,
+            fadeIn: Number(cam.fadeIn) || 0,
+            fadeOut: Number(cam.fadeOut) || 0
+          }
         });
+        if (trailGap > 1e-3) {
+          v1Children.push({
+            OTIO_SCHEMA: 'Gap.1',
+            name: 'Trim Trail Gap',
+            source_range: otioTR(0, Math.max(1, Math.round(trailGap * fps)), fps),
+            effects: [], markers: [], metadata: {}
+          });
+        }
       }
       tracks.push({
         OTIO_SCHEMA: 'Track.1',
@@ -2103,9 +2180,24 @@
       if (includeCameraStack) {
         cameras.forEach((cam, idx) => {
           const stackChildren = [];
+          const tIn = Number(cam.trimIn) || 0, tOut = Number(cam.trimOut) || 0;
+          const off = Number(cam.offsetSec) || 0;
+          const camVisStart = off + tIn;
+          const camVisEnd = off + Math.max(0.1, (cam.duration || duration) - tOut);
           for (const seg of keptAudioSegs) {
-            const durFrames = Math.max(1, Math.round(seg.duration * fps));
-            const srcStartSec = Math.max(0, seg.sourceStart - (Number(cam.offsetSec) || 0));
+            const effS0 = Math.max(seg.sourceStart, camVisStart);
+            const effS1 = Math.min(seg.sourceEnd, camVisEnd);
+            const leadGap = effS0 - seg.sourceStart;
+            const trailGap = seg.sourceEnd - effS1;
+            if (effS1 - effS0 < 1e-3) {
+              stackChildren.push({ OTIO_SCHEMA: 'Gap.1', name: 'Trimmed Gap', source_range: otioTR(0, Math.max(1, Math.round(seg.duration * fps)), fps), effects: [], markers: [], metadata: {} });
+              continue;
+            }
+            if (leadGap > 1e-3) {
+              stackChildren.push({ OTIO_SCHEMA: 'Gap.1', name: 'Trim Lead Gap', source_range: otioTR(0, Math.max(1, Math.round(leadGap * fps)), fps), effects: [], markers: [], metadata: {} });
+            }
+            const durFrames = Math.max(1, Math.round((effS1 - effS0) * fps));
+            const srcStartSec = Math.max(tIn, effS0 - off);
             const srcStartFrames = Math.round(srcStartSec * fps);
             const availFrames = Math.max(srcStartFrames + durFrames, Math.round((cam.duration || duration) * fps));
             stackChildren.push({
@@ -2116,12 +2208,15 @@
                 OTIO_SCHEMA: 'ExternalReference.1',
                 target_url: cam.filename || (cam.name + '.mp4'),
                 available_range: otioTR(0, availFrames, fps),
-                metadata: { offsetSec: Number(cam.offsetSec) || 0 }
+                metadata: { offsetSec: off, trimIn: tIn, trimOut: tOut }
               },
               effects: [],
               markers: [],
-              metadata: { camId: cam.id, stackLayer: idx + 2 }
+              metadata: { camId: cam.id, stackLayer: idx + 2, trimIn: tIn, trimOut: tOut, fadeIn: Number(cam.fadeIn) || 0, fadeOut: Number(cam.fadeOut) || 0 }
             });
+            if (trailGap > 1e-3) {
+              stackChildren.push({ OTIO_SCHEMA: 'Gap.1', name: 'Trim Trail Gap', source_range: otioTR(0, Math.max(1, Math.round(trailGap * fps)), fps), effects: [], markers: [], metadata: {} });
+            }
           }
           tracks.push({
             OTIO_SCHEMA: 'Track.1',
@@ -2193,46 +2288,74 @@
       const srcCh1 = trk.sourceChannel1Based || (Array.isArray(trk.channels) && trk.channels.length ? (trk.channels[0] + 1) : (idx + 1));
       const availFrames = Math.max(1, Math.round(duration * fps));
       const aChildren = [];
+      const trkClips = ensureTrackClips(trk, duration).slice().sort((a, b) => a.start - b.start);
+      let cursorOut = 0;
       for (const seg of keptAudioSegs) {
-        const subs = splitSegByRegions(seg, trk.regions || []);
-        for (const sub of subs) {
-          const sFrames = Math.round(sub.sourceStart * fps);
-          const dFrames = Math.max(1, Math.round(sub.duration * fps));
-          const isMuted = sub.regionMode === 'mute';
-          const isDucked = sub.regionMode === 'duck';
-          const clipMarkers = [];
-          if (isMuted || isDucked) {
-            clipMarkers.push({
-              OTIO_SCHEMA: 'Marker.1',
-              name: (isDucked ? 'Duck -18 dB' : 'Mute -60 dB') + ' (' + trk.name + ')',
-              color: 'ORANGE',
-              marked_range: otioTR(sFrames, dFrames, fps),
-              metadata: { mode: sub.regionMode }
-            });
-          }
-          aChildren.push({
-            OTIO_SCHEMA: 'Clip.1',
-            name: trk.name || ('Audio ' + (idx + 1)),
-            enabled: !isMuted,
-            source_range: otioTR(sFrames, dFrames, fps),
-            media_reference: {
-              OTIO_SCHEMA: 'ExternalReference.1',
-              target_url: targetUrl,
-              available_range: otioTR(0, availFrames, fps),
-              metadata: {
-                source_channel_1based: srcCh1,
-                Resolve_OTIO: { ChannelMapping: srcCh1 }
-              }
-            },
-            effects: [],
-            markers: clipMarkers,
-            metadata: {
-              trackId: trk.id,
-              gainDb: isMuted ? -60 : (isDucked ? -18 : (Number(trk.gainDb) || 0)),
-              source_channel_1based: srcCh1,
-              Resolve_OTIO: { VolumeDb: isMuted ? -60 : (isDucked ? -18 : (Number(trk.gainDb) || 0)), ChannelMapping: srcCh1 }
+        for (const cl of trkClips) {
+          const ov0 = Math.max(seg.sourceStart, Number(cl.start) || 0);
+          const ov1 = Math.min(seg.sourceEnd, (Number(cl.start) || 0) + (Number(cl.duration) || 0));
+          if (ov1 - ov0 < 1e-3) continue;
+          const subSeg = {
+            sourceStart: ov0,
+            sourceEnd: ov1,
+            outStart: seg.outStart + (ov0 - seg.sourceStart),
+            outEnd: seg.outStart + (ov1 - seg.sourceStart),
+            duration: ov1 - ov0
+          };
+          const subs = splitSegByRegions(subSeg, trk.regions || []);
+          for (const sub of subs) {
+            if (sub.outStart > cursorOut + 1e-3) {
+              aChildren.push({
+                OTIO_SCHEMA: 'Gap.1',
+                name: 'Audio Gap',
+                source_range: otioTR(0, Math.max(1, Math.round((sub.outStart - cursorOut) * fps)), fps),
+                effects: [], markers: [], metadata: {}
+              });
             }
-          });
+            const srcStartSec = Math.max(0, (Number(cl.srcStart) || 0) + (sub.sourceStart - (Number(cl.start) || 0)));
+            const sFrames = Math.round(srcStartSec * fps);
+            const dFrames = Math.max(1, Math.round(sub.duration * fps));
+            const isMuted = sub.regionMode === 'mute';
+            const isDucked = sub.regionMode === 'duck';
+            const effGainDb = isMuted ? -60 : (isDucked ? -18 : ((Number(trk.gainDb) || 0) + (Number(cl.gainDb) || 0)));
+            const clipMarkers = [];
+            if (isMuted || isDucked) {
+              clipMarkers.push({
+                OTIO_SCHEMA: 'Marker.1',
+                name: (isDucked ? 'Duck -18 dB' : 'Mute -60 dB') + ' (' + trk.name + ')',
+                color: 'ORANGE',
+                marked_range: otioTR(sFrames, dFrames, fps),
+                metadata: { mode: sub.regionMode }
+              });
+            }
+            aChildren.push({
+              OTIO_SCHEMA: 'Clip.1',
+              name: trk.name || ('Audio ' + (idx + 1)),
+              enabled: !isMuted,
+              source_range: otioTR(sFrames, dFrames, fps),
+              media_reference: {
+                OTIO_SCHEMA: 'ExternalReference.1',
+                target_url: targetUrl,
+                available_range: otioTR(0, availFrames, fps),
+                metadata: {
+                  source_channel_1based: srcCh1,
+                  Resolve_OTIO: { ChannelMapping: srcCh1 }
+                }
+              },
+              effects: [],
+              markers: clipMarkers,
+              metadata: {
+                trackId: trk.id,
+                clipId: cl.id,
+                gainDb: effGainDb,
+                fadeIn: Number(cl.fadeIn) || 0,
+                fadeOut: Number(cl.fadeOut) || 0,
+                source_channel_1based: srcCh1,
+                Resolve_OTIO: { VolumeDb: effGainDb, ChannelMapping: srcCh1 }
+              }
+            });
+            cursorOut = sub.outEnd;
+          }
         }
       }
       tracks.push({
@@ -2260,7 +2383,7 @@
         metadata: {}
       },
       metadata: {
-        generator: 'Podcast Studio v4.0',
+        generator: 'Podcast Studio v4.1',
         fps,
         resolution: Number(state.visual?.resolution || 1080),
         mastering: state.mastering || { masterMode: 'limiter', truePeakCeilingDb: -1.0, highPass80: true }
@@ -2277,11 +2400,15 @@
     const resH = Number(state.visual?.resolution || 1080);
     const resW = resH === 2160 ? 3840 : (resH === 720 ? 1280 : 1920);
     const cuts = normalizeCuts(state.cuts || [], duration);
-    const cameras = Array.isArray(state.cameras) ? state.cameras : [];
-    const camById = Object.fromEntries(cameras.map(c => [c.id, c]));
+    const allCameras = Array.isArray(state.cameras) ? state.cameras : [];
+    const visibleCameras = allCameras.filter(c => !c.hidden);
+    const cameras = visibleCameras.length > 0 ? visibleCameras : allCameras;
+    const camById = Object.fromEntries(allCameras.map(c => [c.id, c]));
     const fallbackCamId = cameras[0] ? cameras[0].id : null;
     const { segments: keptAudioSegs, outputDuration } = computeKeptSegments(duration, cuts);
-    const cues = buildCaptionCues(state.transcript?.words || [], cuts, duration);
+    const cues = (Array.isArray(state.customCues) && state.customCues.length > 0)
+      ? state.customCues.slice().sort((a, b) => a.start - b.start)
+      : buildCaptionCues(state.transcript?.words || [], cuts, duration);
 
     const fStr = sec => Math.max(0, Math.round(sec * fps)) + '/' + fps + 's';
     const dStr = sec => Math.max(1, Math.round(sec * fps)) + '/' + fps + 's';
@@ -2318,15 +2445,24 @@
     if (cameras.length > 0) {
       const { segments: camSegs } = getEffectiveCameraSegments(duration, cuts, state.cameraCuts || [], fallbackCamId);
       camSegs.forEach((seg, idx) => {
-        const cam = camById[seg.camId] || cameras[0];
+        let cam = camById[seg.camId] || cameras[0];
+        if (cam.hidden && cameras[0]) cam = cameras[0];
         const rid = camAssetRef[cam.id];
-        const srcStartSec = Math.max(0, seg.sourceStart - (Number(cam.offsetSec) || 0));
+        const tIn = Number(cam.trimIn) || 0, tOut = Number(cam.trimOut) || 0;
+        const off = Number(cam.offsetSec) || 0;
+        const camVisStart = off + tIn;
+        const camVisEnd = off + Math.max(0.1, (cam.duration || duration) - tOut);
+        const effS0 = Math.max(seg.sourceStart, camVisStart);
+        const effS1 = Math.min(seg.sourceEnd, camVisEnd);
+        const leadGap = Math.max(0, effS0 - seg.sourceStart);
+        const effDur = Math.max(0.04, effS1 - effS0);
+        const srcStartSec = Math.max(tIn, effS0 - off);
         const nested = [];
 
         for (const cue of cues) {
           if (cue.start >= seg.outStart - 1e-3 && cue.start < seg.outEnd - 1e-3) {
-            const relStart = srcStartSec + (cue.start - seg.outStart);
-            nested.push('            <marker start="' + fStr(relStart) + '" duration="' + dStr(cue.end - cue.start) + '" value="' + xmlEscape(cue.text) + '"/>');
+            const relStart = srcStartSec + (cue.start - (seg.outStart + leadGap));
+            nested.push('            <marker start="' + fStr(Math.max(0, relStart)) + '" duration="' + dStr(cue.end - cue.start) + '" value="' + xmlEscape(cue.text) + '"/>');
           }
         }
 
@@ -2334,10 +2470,18 @@
           if (includeCameraStack) {
             cameras.forEach((scam, sIdx) => {
               const srid = camAssetRef[scam.id];
+              const sIn = Number(scam.trimIn) || 0, sOut = Number(scam.trimOut) || 0;
+              const sOff = Number(scam.offsetSec) || 0;
+              const sVisStart = sOff + sIn;
+              const sVisEnd = sOff + Math.max(0.1, (scam.duration || duration) - sOut);
               for (const kseg of keptAudioSegs) {
-                const sStart = Math.max(0, kseg.sourceStart - (Number(scam.offsetSec) || 0));
+                const sv0 = Math.max(kseg.sourceStart, sVisStart);
+                const sv1 = Math.min(kseg.sourceEnd, sVisEnd);
+                if (sv1 - sv0 < 1e-3) continue;
+                const sStart = Math.max(sIn, sv0 - sOff);
+                const sLead = sv0 - kseg.sourceStart;
                 nested.push(
-                  '            <asset-clip ref="' + srid + '" lane="' + (sIdx + 1) + '" offset="' + fStr(srcStartSec + kseg.outStart) + '" name="' + xmlEscape(scam.name || ('Cam ' + (sIdx + 1))) + '" start="' + fStr(sStart) + '" duration="' + dStr(kseg.duration) + '" enabled="0"/>'
+                  '            <asset-clip ref="' + srid + '" lane="' + (sIdx + 1) + '" offset="' + fStr(Math.max(0, srcStartSec + kseg.outStart + sLead - leadGap)) + '" name="' + xmlEscape(scam.name || ('Cam ' + (sIdx + 1))) + '" start="' + fStr(sStart) + '" duration="' + dStr(sv1 - sv0) + '" enabled="0"/>'
                 );
               }
             });
@@ -2346,34 +2490,50 @@
             const fn = trk.sourceFile || state.sourceFileName || 'master.wav';
             const arid = audioAssetByFile[fn];
             const srcCh1 = trk.sourceChannel1Based || (Array.isArray(trk.channels) && trk.channels.length ? (trk.channels[0] + 1) : (aIdx + 1));
+            const trkClips = ensureTrackClips(trk, duration).slice().sort((a, b) => a.start - b.start);
             for (const kseg of keptAudioSegs) {
-              const pts = [kseg.sourceStart, kseg.sourceEnd];
-              for (const reg of (trk.regions || [])) {
-                if (reg.start > kseg.sourceStart + 1e-4 && reg.start < kseg.sourceEnd - 1e-4) pts.push(reg.start);
-                if (reg.end > kseg.sourceStart + 1e-4 && reg.end < kseg.sourceEnd - 1e-4) pts.push(reg.end);
-              }
-              pts.sort((a, b) => a - b);
-              for (let pi = 0; pi < pts.length - 1; pi++) {
-                const s0 = pts[pi], s1 = pts[pi + 1];
-                if (s1 - s0 < 1e-3) continue;
-                const mid = (s0 + s1) * 0.5;
-                let regMode = null;
+              for (const cl of trkClips) {
+                const ov0 = Math.max(kseg.sourceStart, Number(cl.start) || 0);
+                const ov1 = Math.min(kseg.sourceEnd, (Number(cl.start) || 0) + (Number(cl.duration) || 0));
+                if (ov1 - ov0 < 1e-3) continue;
+                const pts = [ov0, ov1];
                 for (const reg of (trk.regions || [])) {
-                  if (mid >= reg.start && mid <= reg.end) regMode = (reg.mode === 'duck' && regMode !== 'mute') ? 'duck' : 'mute';
+                  if (reg.start > ov0 + 1e-4 && reg.start < ov1 - 1e-4) pts.push(reg.start);
+                  if (reg.end > ov0 + 1e-4 && reg.end < ov1 - 1e-4) pts.push(reg.end);
                 }
-                const outOff = srcStartSec + kseg.outStart + (s0 - kseg.sourceStart);
-                const enabledAttr = regMode === 'mute' ? ' enabled="0"' : '';
-                const inner = ['              <audio-channel-source srcCh="' + srcCh1 + '" role="dialogue"/>'];
-                if (regMode === 'mute') {
-                  inner.push('              <adjust-volume amount="-60dB"/>');
-                  inner.push('              <marker start="' + fStr(s0) + '" duration="' + dStr(s1 - s0) + '" value="Mute -60 dB (' + xmlEscape(trk.name) + ')"/>');
-                } else if (regMode === 'duck') {
-                  inner.push('              <adjust-volume amount="-18dB"/>');
-                  inner.push('              <marker start="' + fStr(s0) + '" duration="' + dStr(s1 - s0) + '" value="Duck -18 dB (' + xmlEscape(trk.name) + ')"/>');
+                pts.sort((a, b) => a - b);
+                for (let pi = 0; pi < pts.length - 1; pi++) {
+                  const s0 = pts[pi], s1 = pts[pi + 1];
+                  if (s1 - s0 < 1e-3) continue;
+                  const mid = (s0 + s1) * 0.5;
+                  let regMode = null;
+                  for (const reg of (trk.regions || [])) {
+                    if (mid >= reg.start && mid <= reg.end) regMode = (reg.mode === 'duck' && regMode !== 'mute') ? 'duck' : 'mute';
+                  }
+                  const srcMediaStart = Math.max(0, (Number(cl.srcStart) || 0) + (s0 - (Number(cl.start) || 0)));
+                  const outOff = srcStartSec + kseg.outStart + (s0 - kseg.sourceStart) - leadGap;
+                  const enabledAttr = regMode === 'mute' ? ' enabled="0"' : '';
+                  const inner = ['              <audio-channel-source srcCh="' + srcCh1 + '" role="dialogue"/>'];
+                  if (regMode === 'mute') {
+                    inner.push('              <adjust-volume amount="-60dB"/>');
+                    inner.push('              <marker start="' + fStr(srcMediaStart) + '" duration="' + dStr(s1 - s0) + '" value="Mute -60 dB (' + xmlEscape(trk.name) + ')"/>');
+                  } else if (regMode === 'duck') {
+                    inner.push('              <adjust-volume amount="-18dB"/>');
+                    inner.push('              <marker start="' + fStr(srcMediaStart) + '" duration="' + dStr(s1 - s0) + '" value="Duck -18 dB (' + xmlEscape(trk.name) + ')"/>');
+                  } else if (Math.abs((Number(trk.gainDb) || 0) + (Number(cl.gainDb) || 0)) > 0.05) {
+                    const gDb = Math.round(((Number(trk.gainDb) || 0) + (Number(cl.gainDb) || 0)) * 10) / 10;
+                    inner.push('              <adjust-volume amount="' + gDb + 'dB"/>');
+                  }
+                  if ((Number(cl.fadeIn) || 0) > 0.01) {
+                    inner.push('              <fadeIn type="easeInOut" duration="' + dStr(cl.fadeIn) + '"/>');
+                  }
+                  if ((Number(cl.fadeOut) || 0) > 0.01) {
+                    inner.push('              <fadeOut type="easeInOut" duration="' + dStr(cl.fadeOut) + '"/>');
+                  }
+                  nested.push(
+                    '            <asset-clip ref="' + arid + '" lane="' + (-(aIdx + 1)) + '" role="dialogue" offset="' + fStr(Math.max(0, outOff)) + '" name="' + xmlEscape(trk.name || ('Audio ' + (aIdx + 1))) + '" start="' + fStr(srcMediaStart) + '" duration="' + dStr(s1 - s0) + '"' + enabledAttr + '>\n' + inner.join('\n') + '\n            </asset-clip>'
+                  );
                 }
-                nested.push(
-                  '            <asset-clip ref="' + arid + '" lane="' + (-(aIdx + 1)) + '" role="dialogue" offset="' + fStr(outOff) + '" name="' + xmlEscape(trk.name || ('Audio ' + (aIdx + 1))) + '" start="' + fStr(s0) + '" duration="' + dStr(s1 - s0) + '"' + enabledAttr + '>\n' + inner.join('\n') + '\n            </asset-clip>'
-                );
               }
             }
           });
@@ -2381,11 +2541,11 @@
 
         if (nested.length > 0) {
           spineItems.push(
-            '          <asset-clip ref="' + rid + '" offset="' + tcStr(seg.outStart) + '" name="' + xmlEscape(cam.name || 'Camera') + '" start="' + fStr(srcStartSec) + '" duration="' + dStr(seg.duration) + '">\n' + nested.join('\n') + '\n          </asset-clip>'
+            '          <asset-clip ref="' + rid + '" offset="' + tcStr(seg.outStart + leadGap) + '" name="' + xmlEscape(cam.name || 'Camera') + '" start="' + fStr(srcStartSec) + '" duration="' + dStr(effDur) + '">\n' + nested.join('\n') + '\n          </asset-clip>'
           );
         } else {
           spineItems.push(
-            '          <asset-clip ref="' + rid + '" offset="' + tcStr(seg.outStart) + '" name="' + xmlEscape(cam.name || 'Camera') + '" start="' + fStr(srcStartSec) + '" duration="' + dStr(seg.duration) + '"/>'
+            '          <asset-clip ref="' + rid + '" offset="' + tcStr(seg.outStart + leadGap) + '" name="' + xmlEscape(cam.name || 'Camera') + '" start="' + fStr(srcStartSec) + '" duration="' + dStr(effDur) + '"/>'
           );
         }
       });
@@ -2447,9 +2607,22 @@
       tracks: (state.tracks || []).map(t => ({
         id: t.id, name: t.name, muted: !!t.muted, solo: !!t.solo, hidden: !!t.hidden,
         gainDb: Number(t.gainDb) || 0, autoLevel: !!t.autoLevel, color: t.color,
+        sourceFile: t.sourceFile || undefined,
+        sourceChannel1Based: t.sourceChannel1Based || undefined,
+        channels: Array.isArray(t.channels) ? t.channels.slice() : undefined,
+        isCustom: !!t.isCustom || undefined,
         regions: (t.regions || []).map(r => ({
           id: r.id, start: Math.round(r.start * 1000) / 1000, end: Math.round(r.end * 1000) / 1000, depthDb: Number(r.depthDb)
-        }))
+        })),
+        clips: Array.isArray(t.clips) && t.clips.length > 0 ? t.clips.map(cl => ({
+          id: cl.id,
+          start: Math.round((Number(cl.start) || 0) * 1000) / 1000,
+          srcStart: Math.round((Number(cl.srcStart) || 0) * 1000) / 1000,
+          duration: Math.round((Number(cl.duration) || 0) * 1000) / 1000,
+          fadeIn: Math.round((Number(cl.fadeIn) || 0) * 1000) / 1000,
+          fadeOut: Math.round((Number(cl.fadeOut) || 0) * 1000) / 1000,
+          gainDb: Number(cl.gainDb) || 0
+        })) : undefined
       })),
       mastering: {
         masterMode: state.mastering?.masterMode || 'limiter',
@@ -2461,6 +2634,12 @@
       cameras: (state.cameras || []).map(c => ({
         id: c.id, name: c.name, filename: c.filename || '',
         offsetSec: Math.round((Number(c.offsetSec) || 0) * 1000) / 1000,
+        trimIn: Math.round((Number(c.trimIn) || 0) * 1000) / 1000,
+        trimOut: Math.round((Number(c.trimOut) || 0) * 1000) / 1000,
+        fadeIn: Math.round((Number(c.fadeIn) || 0) * 1000) / 1000,
+        fadeOut: Math.round((Number(c.fadeOut) || 0) * 1000) / 1000,
+        hidden: !!c.hidden,
+        showWave: !!c.showWave,
         fit: c.fit || 'cover', width: c.width || 0, height: c.height || 0,
         duration: c.duration || 0, syncConfidence: c.syncConfidence || null,
         color: c.color
@@ -2476,6 +2655,19 @@
         style: state.captions?.style || 'studio',
         burnIn: !!state.captions?.burnIn
       },
+      customCues: Array.isArray(state.customCues) ? state.customCues.map(q => ({
+        id: q.id || uid('cue'),
+        start: Math.round((Number(q.start) || 0) * 1000) / 1000,
+        end: Math.round((Number(q.end) || 0) * 1000) / 1000,
+        text: String(q.text || ''),
+        speaker: q.speaker || '',
+        style: q.style || state.captions?.style || 'studio',
+        pos: q.pos || 'bottom',
+        fontSize: Number(q.fontSize) || 44,
+        anim: q.anim || 'none'
+      })) : null,
+      workspaceMode: state.workspaceMode || 'all',
+      showSyncWave: !!state.showSyncWave,
       autoSwitch: {
         wideCamId: state.autoSwitch?.wideCamId || '',
         minHoldSec: Number(state.autoSwitch?.minHoldSec ?? 2.5),
@@ -2488,7 +2680,7 @@
         logoPos: state.visual?.logoPos || 'top-right',
         logoSize: Number(state.visual?.logoSize ?? 16),
         logoOpacity: Number(state.visual?.logoOpacity ?? 95),
-        showText: state.visual?.showText !== false,
+        showText: !!state.visual?.showText,
         showWaveform: state.visual?.showWaveform !== false,
         resolution: Number(state.visual?.resolution ?? 1080),
         multicamFps: Number(state.visual?.multicamFps ?? 24)
@@ -2511,9 +2703,22 @@
       tracks: Array.isArray(obj.tracks) ? obj.tracks.map(t => ({
         id: String(t.id), name: String(t.name || 'Track'), muted: !!t.muted, solo: !!t.solo, hidden: !!t.hidden,
         gainDb: Number(t.gainDb) || 0, autoLevel: !!t.autoLevel, color: t.color || TRACK_COLORS[0],
+        sourceFile: t.sourceFile || undefined,
+        sourceChannel1Based: t.sourceChannel1Based || undefined,
+        channels: Array.isArray(t.channels) ? t.channels.slice() : undefined,
+        isCustom: !!t.isCustom || undefined,
         regions: Array.isArray(t.regions) ? t.regions.map(r => ({
           id: r.id || uid('reg'), start: Number(r.start) || 0, end: Number(r.end) || 0, depthDb: Number(r.depthDb ?? -60)
-        })) : []
+        })) : [],
+        clips: Array.isArray(t.clips) && t.clips.length > 0 ? t.clips.map(cl => ({
+          id: cl.id || uid('clip'),
+          start: Number(cl.start) || 0,
+          srcStart: Number(cl.srcStart) || 0,
+          duration: Math.max(0.05, Number(cl.duration) || 0.1),
+          fadeIn: Math.max(0, Number(cl.fadeIn) || 0),
+          fadeOut: Math.max(0, Number(cl.fadeOut) || 0),
+          gainDb: Number(cl.gainDb) || 0
+        })) : undefined
       })) : [],
       mastering: {
         masterMode: isV1 ? 'limiter' : (obj.mastering?.masterMode || 'limiter'),
@@ -2527,6 +2732,12 @@
         name: String(c.name || ('Cam ' + (idx + 1))),
         filename: String(c.filename || ''),
         offsetSec: Number(c.offsetSec) || 0,
+        trimIn: Math.max(0, Number(c.trimIn) || 0),
+        trimOut: Math.max(0, Number(c.trimOut) || 0),
+        fadeIn: Math.max(0, Number(c.fadeIn) || 0),
+        fadeOut: Math.max(0, Number(c.fadeOut) || 0),
+        hidden: !!c.hidden,
+        showWave: !!c.showWave,
         fit: c.fit || 'cover',
         width: Number(c.width) || 0,
         height: Number(c.height) || 0,
@@ -2545,6 +2756,19 @@
         style: obj.captions?.style || 'studio',
         burnIn: !!obj.captions?.burnIn
       },
+      customCues: Array.isArray(obj.customCues) ? obj.customCues.map(q => ({
+        id: q.id || uid('cue'),
+        start: Math.max(0, Number(q.start) || 0),
+        end: Math.max(0.1, Number(q.end) || 0.5),
+        text: String(q.text || ''),
+        speaker: String(q.speaker || ''),
+        style: q.style || obj.captions?.style || 'studio',
+        pos: q.pos || 'bottom',
+        fontSize: Number(q.fontSize) || 44,
+        anim: q.anim || 'none'
+      })) : null,
+      workspaceMode: obj.workspaceMode || 'all',
+      showSyncWave: !!obj.showSyncWave,
       autoSwitch: {
         wideCamId: String(obj.autoSwitch?.wideCamId || ''),
         minHoldSec: Number(obj.autoSwitch?.minHoldSec ?? 2.5),
@@ -2557,7 +2781,7 @@
         logoPos: obj.visual?.logoPos || 'top-right',
         logoSize: Number(obj.visual?.logoSize ?? 16),
         logoOpacity: Number(obj.visual?.logoOpacity ?? 95),
-        showText: obj.visual?.showText !== false,
+        showText: !!obj.visual?.showText,
         showWaveform: obj.visual?.showWaveform !== false,
         resolution: Number(obj.visual?.resolution ?? 1080),
         multicamFps: Number(obj.visual?.multicamFps ?? 24)
@@ -2673,6 +2897,35 @@
   }
 
 
+  function findCaptionOverlaps(cues) {
+    if (!Array.isArray(cues) || cues.length < 2) return [];
+    const indexed = cues.map((c, idx) => ({ idx, start: Number(c.start) || 0, end: Number(c.end) || 0 }))
+      .sort((a, b) => a.start - b.start);
+    const overlaps = [];
+    for (let i = 0; i < indexed.length - 1; i++) {
+      const a = indexed[i], b = indexed[i + 1];
+      if (a.end > b.start + 0.01) {
+        overlaps.push({ indexA: a.idx, indexB: b.idx, overlapSec: Math.round((a.end - b.start) * 100) / 100 });
+      }
+    }
+    return overlaps;
+  }
+
+  function fixCaptionOverlaps(cues) {
+    if (!Array.isArray(cues) || cues.length < 2) return cues || [];
+    const out = cues.map(c => Object.assign({}, c)).sort((a, b) => a.start - b.start);
+    for (let i = 0; i < out.length - 1; i++) {
+      if (out[i].end > out[i + 1].start - 0.01) {
+        out[i].end = Math.round(Math.max(out[i].start + 0.15, out[i + 1].start - 0.02) * 100) / 100;
+        if (out[i].end > out[i + 1].start) {
+          out[i + 1].start = Math.round((out[i].end + 0.02) * 100) / 100;
+          if (out[i + 1].end <= out[i + 1].start + 0.15) out[i + 1].end = Math.round((out[i + 1].start + 0.25) * 100) / 100;
+        }
+      }
+    }
+    return out;
+  }
+
   return {
     SCHEMA_VERSION,
     TRACK_COLORS,
@@ -2728,6 +2981,8 @@
     trimClip,
     setClipFade,
     exportAss,
+    findCaptionOverlaps,
+    fixCaptionOverlaps,
     serializeProject,
     deserializeProject
   };

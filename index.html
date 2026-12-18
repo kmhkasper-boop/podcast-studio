@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio">🎙</span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v4.0</span>
+    <span class="pill ver" id="verPill">v4.1</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -27,7 +27,7 @@
     <div class="spacer"></div>
 
     <button id="presetsBtn" title="Reusable Show Presets (logo, Clean Limiter, captions, cameras)">⭐ Presets</button>
-    <button id="helperBtn" class="helper-pill" title="Optional Local Helper (ffmpeg proxies, Dutch Whisper STT, 4K render)">⚙ Local Helper (Optional)</button>
+    <button id="helperBtn" class="helper-pill" title="Optional Local Helper (ffmpeg proxies, Dutch Whisper STT, 4K local folder render)">⚙ Helper</button>
     <button id="saveProjBtn" title="Save edits &amp; settings (.podcast.json)" disabled>💾 Save</button>
     <button id="loadProjBtn" title="Smart Load: .podcast.json project, .podcast-preset.json Show Preset, or .srt/.vtt/.json transcript">📂 Load</button>
     <input id="loadProjInput" type="file" accept=".json,.podcast.json,.podcast-preset.json,.srt,.vtt" hidden>
@@ -151,7 +151,6 @@
 
         <div class="tool-group">
           <button id="cutBtn" title="Ripple-cut selected range across all tracks &amp; cameras (Delete / Backspace)" disabled>✂ Cut out</button>
-          <button id="splitBtn" title="Add split marker at playhead (B)">┃ Split</button>
           <button id="muteRegBtn" title="Silence or duck selected range on the active track only (M)" disabled>🔇 Silence on track</button>
           <select id="muteDepthSel" title="Silence / duck depth for per-track regions" aria-label="Per-track silence depth">
             <option value="-60">-60 dB (Mute)</option>
@@ -372,6 +371,8 @@
             <div class="trk-title-row">
               <span class="trk-dot" style="background:#f59e0b"></span>
               <strong>C1 — Captions</strong>
+              <span id="c1OverlapBadge" class="c1-overlap-badge" hidden></span>
+              <button id="c1FixOverlapBtn" class="trk-btn" hidden title="Auto-trim overlapping caption cues">Fix Overlaps</button>
             </div>
             <div class="cap-lane-ctrls">
               <select id="c1CuePosSel" title="Caption position"><option value="bottom">Bottom</option><option value="top">Top</option></select>
@@ -379,6 +380,9 @@
               <input id="c1CueSizeInp" type="number" min="24" max="84" value="44" title="Caption font size" style="width:48px">
               <button id="c1ApplyAllBtn" class="trk-btn" title="Apply style, position, size & animation to all cues">Apply all</button>
               <button id="c1DelCueBtn" class="trk-btn danger" title="Delete selected caption cue" disabled>✕</button>
+            </div>
+            <div class="c1-inspector-row">
+              <input id="c1CueTextInp" type="text" placeholder="Click a cue to inspect/edit text (or double-click pill)…" aria-label="Selected caption cue text" disabled>
             </div>
           </div>
           <div id="captionLaneTrack" class="caption-lane-track"></div>
@@ -623,6 +627,24 @@
 2. Optional Dutch STT:
    Apple Silicon Mac: pip3 install mlx-whisper
    Intel / Linux / Win: pip3 install faster-whisper</pre>
+        <div class="helper-local-box">
+          <div class="form-row" style="margin-bottom:10px">
+            <label for="helperTokenInput">Helper Auth Token (<code>X-Helper-Token</code>)</label>
+            <div class="inline-row">
+              <input id="helperTokenInput" type="password" placeholder="Paste token from ~/Library/Application Support/PodcastStudioHelper/token" style="flex:1;min-width:220px">
+              <button id="helperSaveTokenBtn">Save Token</button>
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom:8px">
+            <label for="helperLocalFolderInput">Local 4K Shoot Folder (Zero-Upload Proxy &amp; Render Mode)</label>
+            <input id="helperLocalFolderInput" type="text" placeholder="/Volumes/T7/Episode-12-4K" style="width:100%">
+          </div>
+          <div class="inline-row">
+            <button id="helperProxyLocalBtn" class="accent2" disabled title="Generate local 720p CFR proxies on disk preserving source fps">📁 Local 720p Proxies</button>
+            <button id="helperRenderLocalBtn" class="accent2" disabled title="Render directly from local 4K source files via ffmpeg">🎬 Direct Local 4K Render</button>
+          </div>
+          <div id="helperLocalStatus" class="summary-note" hidden style="margin-top:8px"></div>
+        </div>
         <div class="inline-row" style="margin-top:12px">
           <button id="helperReconnectBtn" class="primary">🔄 Check Connection Now</button>
         </div>
@@ -634,7 +656,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v4.0 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v4.1 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -666,7 +688,7 @@
           <div><kbd>←</kbd> / <kbd>→</kbd> Jump ±5 seconds</div>
           <div><kbd>Delete</kbd> / <kbd>Backspace</kbd> Ripple-cut selection</div>
           <div><kbd>M</kbd> Silence/duck selection on active track</div>
-          <div><kbd>B</kbd> Drop split marker at playhead</div>
+          <div><kbd>B</kbd> Split selected audio clip at playhead</div>
           <div><kbd>⌘Z</kbd> / <kbd>⌘⇧Z</kbd> Undo / Redo</div>
           <div><kbd>⌘</kbd> + Wheel Zoom timeline</div>
           <div><kbd>Esc</kbd> Clear selection</div>

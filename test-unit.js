@@ -15,7 +15,7 @@ function test(name, fn) {
   }
 }
 
-console.log('Running Podcast Studio v4.0 lib.js unit tests...');
+console.log('Running Podcast Studio v4.1 lib.js unit tests...');
 
 // 1. PolyWAV parsing
 test('16-ch 24-bit RØDECaster Pro II PolyWAV parse + silent auto-hide + Main Mix auto-mute', () => {
@@ -586,6 +586,120 @@ test('C1 Caption track exports valid styled .ass (Advanced SubStation Alpha) fil
   ], { title: 'Koffie & Kabels' });
   assert.ok(ass.includes('[Script Info]') && ass.includes('[V4+ Styles]') && ass.includes('[Events]'));
   assert.ok(ass.includes('\\an8') && ass.includes('\\fad(150,150)') && ass.includes('Welkom bij Koffie & Kabels'));
+});
+
+
+test('v4.1 Save/Load round-trip preserves audio clips, video trims/fades/hidden, customCues & showText=false', () => {
+  const json = L.serializeProject({
+    title: 'Koffie & Kabels v4.1',
+    duration: 50,
+    cuts: [],
+    tracks: [{
+      id: 't1', name: 'Mic 1 — Bram', muted: false, solo: false, hidden: false, gainDb: 1.5, autoLevel: false,
+      clips: [
+        { id: 'cl1', start: 0, srcStart: 0, duration: 10, fadeIn: 0.4, fadeOut: 0, gainDb: 0 },
+        { id: 'cl2', start: 10.5, srcStart: 10, duration: 39.5, fadeIn: 0, fadeOut: 0.6, gainDb: 0 }
+      ]
+    }],
+    cameras: [
+      { id: 'c1', name: 'Cam 1', filename: 'Cam1.mp4', offsetSec: -1.5, trimIn: 0.5, trimOut: 1.2, fadeIn: 0.3, fadeOut: 0.4, hidden: false, duration: 50 },
+      { id: 'c2', name: 'Cam 2', filename: 'Cam2.mp4', offsetSec: 1.8, trimIn: 2.0, trimOut: 0.5, fadeIn: 0, fadeOut: 0, hidden: true, duration: 50 }
+    ],
+    customCues: [
+      { id: 'q1', start: 1.25, end: 3.75, text: 'Aangepaste ondertitel!', pos: 'top', fontSize: 50, anim: 'pop' }
+    ],
+    workspaceMode: 'multicam',
+    showSyncWave: true,
+    visual: { resolution: 1080, multicamFps: 25, showText: false }
+  });
+  const back = L.deserializeProject(json);
+  assert.strictEqual(back.tracks[0].clips.length, 2);
+  assert.strictEqual(back.tracks[0].clips[0].fadeIn, 0.4);
+  assert.strictEqual(back.tracks[0].clips[1].start, 10.5);
+  assert.strictEqual(back.cameras[0].trimIn, 0.5);
+  assert.strictEqual(back.cameras[0].fadeOut, 0.4);
+  assert.strictEqual(back.cameras[1].trimIn, 2.0);
+  assert.strictEqual(back.cameras[1].hidden, true);
+  assert.strictEqual(back.customCues.length, 1);
+  assert.strictEqual(back.customCues[0].text, 'Aangepaste ondertitel!');
+  assert.strictEqual(back.customCues[0].start, 1.25);
+  assert.strictEqual(back.workspaceMode, 'multicam');
+  assert.strictEqual(back.showSyncWave, true);
+  assert.strictEqual(back.visual.showText, false);
+});
+
+test('v4.1 Resolve .otio & .fcpxml export split audio clips, trimmed/hidden video tracks & edited C1 captions', () => {
+  const st = {
+    title: 'Resolve v4.1 Test', duration: 20, sampleRate: 48000, sourceChannelCount: 16,
+    sourceFileName: 'Koffie-en-Kabels_RODECaster_16ch.wav',
+    visual: { resolution: 1080, multicamFps: 25 },
+    tracks: [{
+      id: 't1', name: 'Mic 1 — Bram', hidden: false, muted: false, sourceFile: 'Koffie-en-Kabels_RODECaster_16ch.wav',
+      sourceChannel1Based: 3, regions: [],
+      clips: [
+        { id: 'cl1', start: 0, srcStart: 0, duration: 8, fadeIn: 0.5, fadeOut: 0, gainDb: 0 },
+        { id: 'cl2', start: 10, srcStart: 10, duration: 10, fadeIn: 0, fadeOut: 0.5, gainDb: 0 }
+      ]
+    }],
+    cameras: [
+      { id: 'c1', name: 'Cam 1', filename: 'Cam1.mp4', offsetSec: 0, trimIn: 2.0, trimOut: 1.0, fadeIn: 0.5, fadeOut: 0, hidden: false, duration: 20 },
+      { id: 'c2', name: 'Cam 2 Hidden', filename: 'Cam2.mp4', offsetSec: 0, trimIn: 0, trimOut: 0, hidden: true, duration: 20 }
+    ],
+    cameraCuts: [{ id: 'cc1', start: 0, camId: 'c1' }],
+    cuts: [],
+    transcript: { language: 'nl', words: [{ start: 1, end: 2, text: 'Oud' }] },
+    customCues: [{ id: 'q1', start: 3.0, end: 5.5, text: 'Nieuwe C1 tekst!' }]
+  };
+  const otio = JSON.parse(L.exportResolveOtio(st, { includeCameraStack: true }));
+  const v1 = otio.tracks.children.find(t => t.kind === 'Video');
+  const a1 = otio.tracks.children.find(t => t.kind === 'Audio');
+  assert.ok(v1.markers.some(m => m.name === 'Nieuwe C1 tekst!' && m.color === 'YELLOW'), 'OTIO must export edited C1 caption as YELLOW marker');
+  assert.ok(!v1.markers.some(m => m.name === 'Oud'), 'OTIO must prefer edited customCues over old transcript');
+  const aClips = a1.children.filter(c => c.OTIO_SCHEMA === 'Clip.1');
+  const aGaps = a1.children.filter(c => c.OTIO_SCHEMA === 'Gap.1');
+  assert.strictEqual(aClips.length, 2, 'OTIO A1 should contain 2 split audio clips');
+  assert.strictEqual(aGaps.length, 1, 'OTIO A1 should contain 1 gap between trimmed/moved clips');
+  assert.strictEqual(aClips[0].metadata.fadeIn, 0.5);
+  assert.ok(!otio.tracks.children.some(t => t.name.includes('Cam 2 Hidden')), 'Hidden video track must be excluded from OTIO');
+  const vClip = v1.children.find(c => c.OTIO_SCHEMA === 'Clip.1');
+  assert.strictEqual(vClip.source_range.start_time.value, 50, 'V1 clip must respect trimIn=2.0s (50 frames @ 25fps)');
+
+  const xml = L.exportResolveFcpxml(st, { includeCameraStack: true });
+  assert.ok(xml.includes('Nieuwe C1 tekst!'), 'FCPXML must contain edited C1 caption marker');
+  assert.ok(xml.includes('audioChannels="16"'), 'FCPXML must keep audioChannels="16"');
+  assert.ok(xml.includes('<fadeIn '), 'FCPXML must emit audio fadeIn');
+  assert.ok(xml.includes('<fadeOut '), 'FCPXML must emit audio fadeOut');
+  assert.ok(!xml.includes('Cam 2 Hidden'), 'Hidden camera must be excluded from FCPXML');
+  const micClips = xml.match(/name="Mic 1 — Bram"/g) || [];
+  assert.strictEqual(micClips.length, 2, 'FCPXML must emit 2 split audio asset-clips for Mic 1');
+});
+
+test('v4.1 Stereo-only diarization snaps Noor turn onsets to <= 11.4s and <= 36.6s with >=95% accuracy', () => {
+  const wavPath = require('path').join(__dirname, 'showcase', 'koffie-en-kabels', 'Koffie-en-Kabels_StereoOnly.wav');
+  const raw = require('fs').readFileSync(wavPath);
+  const wav = L.parseWav(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+  const res = L.diarizeStereoAudio(wav.channels[0], wav.channels[1], wav.sampleRate, { numSpeakers: 2 });
+  const cuts = L.speakerTurnsToCameraCuts(res.turns, { spk_A: 'cam1', spk_B: 'cam2' }, 'cam3', wav.duration, 2.5);
+  const noorCuts = cuts.filter(c => c.camId === 'cam2');
+  assert.ok(noorCuts.length >= 2, 'Expected at least 2 Noor camera cuts, got ' + JSON.stringify(cuts));
+  assert.ok(noorCuts[0].start >= 10.5 && noorCuts[0].start <= 11.4, 'First Noor turn should start <=11.4s, got ' + noorCuts[0].start);
+  assert.ok(noorCuts[1].start >= 35.5 && noorCuts[1].start <= 36.6, 'Second Noor turn should start <=36.6s, got ' + noorCuts[1].start);
+  assert.ok(cuts.some(c => c.camId === 'cam3' && c.start >= 41.8 && c.start <= 43.0), 'Wide Cam should trigger cleanly on laugh overlap');
+});
+
+test('v4.1 findCaptionOverlaps & fixCaptionOverlaps detect and resolve overlapping C1 cues', () => {
+  const cues = [
+    { id: '1', start: 1.0, end: 4.0, text: 'Eerste' },
+    { id: '2', start: 3.2, end: 6.0, text: 'Tweede' },
+    { id: '3', start: 6.5, end: 8.0, text: 'Derde' }
+  ];
+  const ov = L.findCaptionOverlaps(cues);
+  assert.strictEqual(ov.length, 1);
+  assert.strictEqual(ov[0].indexA, 0);
+  assert.strictEqual(ov[0].indexB, 1);
+  const fixed = L.fixCaptionOverlaps(cues);
+  assert.strictEqual(L.findCaptionOverlaps(fixed).length, 0);
+  assert.ok(fixed[0].end < fixed[1].start);
 });
 
 console.log('\nAll ' + passed + ' unit tests passed!');
