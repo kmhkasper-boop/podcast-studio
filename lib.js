@@ -7,8 +7,8 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const SCHEMA_VERSION = 'podcast-studio-v2';
-  const SUPPORTED_SCHEMAS = ['podcast-studio-v1', 'podcast-studio-v2'];
+  const SCHEMA_VERSION = 'podcast-studio-v3';
+  const SUPPORTED_SCHEMAS = ['podcast-studio-v1', 'podcast-studio-v2', 'podcast-studio-v3'];
   const TRACK_COLORS = ['#ffb84d', '#6aa8ff', '#4fd18b', '#b67cff', '#ff7b9c', '#5ce1e6', '#ff9f68', '#a3e635', '#f472b6', '#94a3b8'];
   const CAM_COLORS = ['#ff6b6b', '#6aa8ff', '#4fd18b', '#ffb84d', '#b67cff'];
 
@@ -1278,6 +1278,478 @@
   }
 
   // =========================================================================
+  // 8b. Phase 3: Text-Based Editing, Dutch Transcript & Captions Engine
+  // =========================================================================
+  const DUTCH_FILLERS = ['uh', 'uhm', 'eh', 'ehm', 'wacht', 'even', 'opnieuw'];
+
+  function generateDemoTranscript() {
+    // Realistic 14-second Dutch podcast transcript aligned to generateDemoEpisode()
+    // Includes a blooper phrase ("uh, wacht even, die zin opnieuw") at 6.25-7.05s!
+    const raw = [
+      // Host intro (0.5 - 4.4s)
+      [0.50, 0.90, 'Welkom'], [0.90, 1.15, 'bij'], [1.15, 1.50, 'onze'], [1.50, 2.05, 'nieuwe'],
+      [2.05, 2.65, 'podcast'], [2.65, 3.05, 'vanuit'], [3.05, 3.40, 'de'], [3.40, 4.30, 'studio.'],
+      // Guest reply (4.6 - 6.2s)
+      [4.65, 5.10, 'Super'], [5.10, 5.55, 'leuk'], [5.55, 5.85, 'om'], [5.85, 6.20, 'hier'],
+      // Blooper / cough region (6.25 - 7.05s) — ideal to test Cut Selected Text!
+      [6.25, 6.45, 'uh,'], [6.45, 6.68, 'wacht'], [6.68, 6.86, 'even,'], [6.86, 7.05, 'opnieuw'],
+      // Guest continues (7.10 - 8.80s)
+      [7.10, 7.45, 'te'], [7.45, 7.85, 'zijn'], [7.85, 8.20, 'en'], [8.20, 8.80, 'bijpraten!'],
+      // Simultaneous laughter / overlap (8.9 - 10.6s)
+      [8.95, 9.50, 'Haha,'], [9.50, 9.95, 'precies,'], [9.95, 10.60, 'geweldig!'],
+      // Host outro (10.8 - 13.5s)
+      [10.85, 11.30, 'Laten'], [11.30, 11.55, 'we'], [11.55, 12.10, 'meteen'], [12.10, 12.55, 'van'],
+      [12.55, 13.40, 'start gaan.']
+    ];
+    return {
+      language: 'nl',
+      words: raw.map((r, i) => ({ id: 'w_' + (i + 1), start: r[0], end: r[1], text: r[2] }))
+    };
+  }
+
+  function isWordCut(word, cuts) {
+    if (!cuts || cuts.length === 0) return false;
+    const mid = (word.start + word.end) * 0.5;
+    for (let i = 0; i < cuts.length; i++) {
+      if (mid >= cuts[i].start - 0.01 && mid <= cuts[i].end + 0.01) return true;
+    }
+    return false;
+  }
+
+  function detectFillerWordRanges(words, cuts) {
+    if (!Array.isArray(words) || words.length === 0) return [];
+    const out = [];
+    let i = 0;
+    while (i < words.length) {
+      const w = words[i];
+      const clean = w.text.toLowerCase().replace(/[^a-zà-ÿ0-9]/gi, '');
+      if (!isWordCut(w, cuts) && DUTCH_FILLERS.includes(clean)) {
+        let j = i;
+        while (j + 1 < words.length && !isWordCut(words[j + 1], cuts)) {
+          const nxt = words[j + 1].text.toLowerCase().replace(/[^a-zà-ÿ0-9]/gi, '');
+          if (DUTCH_FILLERS.includes(nxt) && words[j + 1].start - words[j].end < 0.5) j++;
+          else break;
+        }
+        out.push({
+          startIdx: i, endIdx: j,
+          start: words[i].start, end: words[j].end,
+          label: words.slice(i, j + 1).map(x => x.text).join(' ')
+        });
+        i = j + 1;
+      } else {
+        i++;
+      }
+    }
+    return out;
+  }
+
+  function parseSrtTime(s) {
+    const m = String(s).trim().match(/(?:(\d+):)?(\d+):(\d+)[,.](\d+)/);
+    if (!m) return 0;
+    return (Number(m[1] || 0) * 3600) + (Number(m[2]) * 60) + Number(m[3]) + Number(m[4].padEnd(3, '0').slice(0, 3)) / 1000;
+  }
+
+  function parseTranscriptText(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return { language: 'nl', words: [] };
+    // JSON (Whisper or Podcast Studio format)
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      const obj = JSON.parse(trimmed);
+      const rawWords = Array.isArray(obj) ? obj : (Array.isArray(obj.words) ? obj.words : []);
+      if (rawWords.length > 0) {
+        return {
+          language: obj.language || 'nl',
+          words: rawWords.map((w, i) => ({
+            id: w.id || ('w_' + (i + 1)),
+            start: Number(w.start) || 0,
+            end: Number(w.end) || (Number(w.start) || 0) + 0.25,
+            text: String(w.text || w.word || '').trim()
+          })).filter(w => w.text)
+        };
+      }
+      if (Array.isArray(obj.segments)) {
+        const words = [];
+        for (const seg of obj.segments) {
+          const toks = String(seg.text || '').trim().split(/\s+/).filter(Boolean);
+          const s0 = Number(seg.start) || 0, s1 = Number(seg.end) || s0 + 1;
+          const dt = (s1 - s0) / Math.max(1, toks.length);
+          toks.forEach((tok, idx) => words.push({ id: 'w_' + (words.length + 1), start: s0 + idx * dt, end: s0 + (idx + 1) * dt, text: tok }));
+        }
+        return { language: obj.language || 'nl', words };
+      }
+    }
+    // SRT / WebVTT
+    const blocks = trimmed.replace(/^WEBVTT[^\n]*\n+/i, '').split(/\r?\n\r?\n+/);
+    const words = [];
+    for (const blk of blocks) {
+      const lines = blk.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      const tLineIdx = lines.findIndex(l => l.includes('-->'));
+      if (tLineIdx < 0) continue;
+      const [a, b] = lines[tLineIdx].split('-->');
+      const s0 = parseSrtTime(a), s1 = parseSrtTime(b);
+      const cueTxt = lines.slice(tLineIdx + 1).join(' ').replace(/<[^>]+>/g, '').trim();
+      const toks = cueTxt.split(/\s+/).filter(Boolean);
+      const dt = Math.max(0.05, (s1 - s0) / Math.max(1, toks.length));
+      toks.forEach((tok, idx) => {
+        words.push({
+          id: 'w_' + (words.length + 1),
+          start: Math.round((s0 + idx * dt) * 1000) / 1000,
+          end: Math.round((s0 + (idx + 1) * dt) * 1000) / 1000,
+          text: tok
+        });
+      });
+    }
+    return { language: 'nl', words };
+  }
+
+  function buildCaptionCues(words, cuts, totalDuration, opts) {
+    opts = opts || {};
+    const maxChars = opts.maxChars || 42;
+    const maxWords = opts.maxWords || 8;
+    const maxGap = opts.maxGapSec || 0.75;
+    if (!Array.isArray(words) || words.length === 0) return [];
+
+    const { segments } = computeKeptSegments(totalDuration || 3600, cuts || []);
+    const kept = [];
+    for (const w of words) {
+      if (isWordCut(w, cuts)) continue;
+      const outStart = mapSourceToOutput(w.start, segments);
+      const outEnd = Math.max(outStart + 0.08, mapSourceToOutput(w.end, segments));
+      kept.push({ id: w.id, start: outStart, end: outEnd, text: w.text });
+    }
+
+    const cues = [];
+    let cur = null;
+    for (const w of kept) {
+      const nextText = cur ? (cur.text + ' ' + w.text) : w.text;
+      const gap = cur ? (w.start - cur.end) : 0;
+      const endSentence = cur && /[.!?]$/.test(cur.text);
+      if (!cur || nextText.length > maxChars || cur.words.length >= maxWords || gap > maxGap || endSentence) {
+        if (cur) cues.push(cur);
+        cur = { id: 'cue_' + (cues.length + 1), start: w.start, end: w.end, text: w.text, words: [w] };
+      } else {
+        cur.end = w.end;
+        cur.text = nextText;
+        cur.words.push(w);
+      }
+    }
+    if (cur) cues.push(cur);
+    return cues;
+  }
+
+  function fmtSrtTime(sec, sep) {
+    if (!isFinite(sec) || sec < 0) sec = 0;
+    const ms = Math.round(sec * 1000);
+    const h = Math.floor(ms / 3600000);
+    const m = Math.floor((ms % 3600000) / 60000);
+    const s = Math.floor((ms % 60000) / 1000);
+    const r = ms % 1000;
+    const pad = (n, d) => String(n).padStart(d || 2, '0');
+    return pad(h) + ':' + pad(m) + ':' + pad(s) + (sep || ',') + pad(r, 3);
+  }
+
+  function exportSrt(cues) {
+    return (cues || []).map((c, i) =>
+      (i + 1) + '\n' + fmtSrtTime(c.start, ',') + ' --> ' + fmtSrtTime(c.end, ',') + '\n' + c.text + '\n'
+    ).join('\n');
+  }
+
+  function exportVtt(cues) {
+    return 'WEBVTT\n\n' + (cues || []).map((c, i) =>
+      (i + 1) + '\n' + fmtSrtTime(c.start, '.') + ' --> ' + fmtSrtTime(c.end, '.') + '\n' + c.text + '\n'
+    ).join('\n');
+  }
+
+  // =========================================================================
+  // 8c. Phase 4: Pure-JS Stereo Speaker Diarization (Smart Auto-Switch)
+  // =========================================================================
+  function goertzelPower(samples, offset, len, freqHz, sampleRate) {
+    const k = Math.round((len * freqHz) / sampleRate);
+    const w = (2 * Math.PI * k) / len;
+    const coeff = 2 * Math.cos(w);
+    let s0 = 0, s1 = 0, s2 = 0;
+    for (let i = 0; i < len; i++) {
+      // Hann window reduces spectral leakage
+      const win = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (len - 1));
+      s0 = samples[offset + i] * win + coeff * s1 - s2;
+      s2 = s1; s1 = s0;
+    }
+    return Math.max(1e-12, s1 * s1 + s2 * s2 - coeff * s1 * s2);
+  }
+
+  function diarizeStereoAudio(left, right, sampleRate, opts) {
+    opts = opts || {};
+    const numSpeakers = clamp(Math.round(Number(opts.numSpeakers || 2)), 2, 4);
+    const winSec = Number(opts.windowSec || 0.25);
+    const thresholdDb = Number(opts.thresholdDb ?? -42);
+    const len = left.length;
+    const duration = len / sampleRate;
+    const winSamples = Math.max(256, Math.round(sampleRate * winSec));
+    const numFrames = Math.floor(len / winSamples);
+    if (numFrames < 2) return { speakers: [], turns: [], frames: [] };
+
+    // Downsample / mono mix once
+    const mono = new Float32Array(len);
+    const chR = right || left;
+    for (let i = 0; i < len; i++) mono[i] = 0.5 * (left[i] + chR[i]);
+
+    // 6 log-spaced speech bands + spectral centroid + spectral tilt
+    const bandFreqs = [130, 230, 400, 720, 1350, 2600];
+    const voicedIndices = [];
+    const features = [];
+    const frameLabels = new Int32Array(numFrames).fill(-1); // -1 = silence
+
+    // Use a 512-sample subwindow at ~8 kHz stride for fast, crisp Goertzel spectral features
+    const dsStride = Math.max(1, Math.round(sampleRate / 8000));
+    const dsSr = sampleRate / dsStride;
+    const dsLen = Math.min(512, Math.floor(winSamples / dsStride));
+    const tmpBuf = new Float32Array(dsLen);
+
+    for (let f = 0; f < numFrames; f++) {
+      const s0 = f * winSamples;
+      let sumSq = 0, zcr = 0;
+      for (let i = 0; i < winSamples; i++) {
+        const v = mono[s0 + i];
+        sumSq += v * v;
+        if (i > 0 && ((v >= 0) !== (mono[s0 + i - 1] >= 0))) zcr++;
+      }
+      const rmsDb = linToDb(Math.sqrt(sumSq / winSamples));
+      if (rmsDb < thresholdDb) continue;
+
+      // Copy downsampled slice for spectral feature extraction
+      for (let i = 0; i < dsLen; i++) tmpBuf[i] = mono[s0 + i * dsStride];
+
+      const energies = new Float64Array(bandFreqs.length);
+      let totalE = 0, weightedF = 0;
+      for (let b = 0; b < bandFreqs.length; b++) {
+        const e = goertzelPower(tmpBuf, 0, dsLen, bandFreqs[b], dsSr);
+        energies[b] = e;
+        totalE += e;
+        weightedF += e * Math.log2(bandFreqs[b]);
+      }
+      const logTot = Math.log10(totalE + 1e-12);
+      const feat = new Float64Array(8);
+      for (let b = 0; b < bandFreqs.length; b++) {
+        feat[b] = Math.log10(energies[b] + 1e-12) - logTot; // relative spectral shape (volume-invariant!)
+      }
+      feat[6] = weightedF / Math.max(1e-12, totalE); // log spectral centroid
+      const lowE = energies[0] + energies[1];
+      const highE = energies[3] + energies[4] + energies[5];
+      feat[7] = Math.log10((highE + 1e-12) / (lowE + 1e-12)); // spectral tilt
+      voicedIndices.push(f);
+      features.push(feat);
+    }
+
+    if (voicedIndices.length === 0) return { speakers: [], turns: [], frames: [] };
+    const K = Math.min(numSpeakers, voicedIndices.length);
+    const D = 8;
+
+    // Standardize features (zero mean, unit std)
+    const mean = new Float64Array(D), std = new Float64Array(D);
+    for (const v of features) for (let d = 0; d < D; d++) mean[d] += v[d];
+    for (let d = 0; d < D; d++) mean[d] /= features.length;
+    for (const v of features) for (let d = 0; d < D; d++) { const x = v[d] - mean[d]; std[d] += x * x; }
+    for (let d = 0; d < D; d++) std[d] = Math.sqrt(std[d] / features.length) || 1;
+    const norm = features.map(v => {
+      const n = new Float64Array(D);
+      for (let d = 0; d < D; d++) n[d] = (v[d] - mean[d]) / std[d];
+      return n;
+    });
+
+    const distSq = (a, b) => { let s = 0; for (let d = 0; d < D; d++) { const x = a[d] - b[d]; s += x * x; } return s; };
+
+    // Deterministic k-means++ initialization (first centroid = lowest spectral centroid frame)
+    let firstIdx = 0;
+    for (let i = 1; i < features.length; i++) if (features[i][6] < features[firstIdx][6]) firstIdx = i;
+    const centroids = [Float64Array.from(norm[firstIdx])];
+    while (centroids.length < K) {
+      let bestIdx = 0, bestD = -1;
+      for (let i = 0; i < norm.length; i++) {
+        let minD = Infinity;
+        for (const c of centroids) { const d = distSq(norm[i], c); if (d < minD) minD = d; }
+        if (minD > bestD) { bestD = minD; bestIdx = i; }
+      }
+      centroids.push(Float64Array.from(norm[bestIdx]));
+    }
+
+    // K-means iterations
+    const assign = new Int32Array(norm.length);
+    for (let iter = 0; iter < 25; iter++) {
+      let changed = false;
+      for (let i = 0; i < norm.length; i++) {
+        let bestK = 0, bestD = Infinity;
+        for (let k = 0; k < K; k++) {
+          const d = distSq(norm[i], centroids[k]);
+          if (d < bestD) { bestD = d; bestK = k; }
+        }
+        if (assign[i] !== bestK) { assign[i] = bestK; changed = true; }
+      }
+      if (!changed && iter > 0) break;
+      const sums = Array.from({ length: K }, () => new Float64Array(D));
+      const counts = new Int32Array(K);
+      for (let i = 0; i < norm.length; i++) {
+        const k = assign[i]; counts[k]++;
+        for (let d = 0; d < D; d++) sums[k][d] += norm[i][d];
+      }
+      for (let k = 0; k < K; k++) {
+        if (counts[k] > 0) for (let d = 0; d < D; d++) centroids[k][d] = sums[k][d] / counts[k];
+      }
+    }
+
+    // Map cluster IDs to frameLabels & smooth with 5-frame median filter on voiced frames
+    for (let i = 0; i < voicedIndices.length; i++) frameLabels[voicedIndices[i]] = assign[i];
+    const smoothed = new Int32Array(frameLabels);
+    for (let f = 0; f < numFrames; f++) {
+      if (frameLabels[f] < 0) continue;
+      const counts = new Int32Array(K);
+      for (let j = Math.max(0, f - 2); j <= Math.min(numFrames - 1, f + 2); j++) {
+        if (frameLabels[j] >= 0) counts[frameLabels[j]]++;
+      }
+      let bestK = frameLabels[f], bestC = -1;
+      for (let k = 0; k < K; k++) if (counts[k] > bestC) { bestC = counts[k]; bestK = k; }
+      smoothed[f] = bestK;
+    }
+
+    // Re-number speakers in order of first appearance -> spk_A, spk_B, ...
+    const orderMap = new Map();
+    const letters = ['A', 'B', 'C', 'D'];
+    for (let f = 0; f < numFrames; f++) {
+      const k = smoothed[f];
+      if (k >= 0 && !orderMap.has(k)) orderMap.set(k, orderMap.size);
+    }
+
+    const turns = [];
+    let curSpk = null, curStart = 0;
+    for (let f = 0; f < numFrames; f++) {
+      const spkIdx = smoothed[f] >= 0 ? orderMap.get(smoothed[f]) : -1;
+      const spkId = spkIdx >= 0 ? ('spk_' + letters[spkIdx]) : null;
+      const t = f * winSec;
+      if (spkId !== curSpk) {
+        if (f > 0) turns.push({ start: Math.round(curStart * 100) / 100, end: Math.round(t * 100) / 100, speakerId: curSpk });
+        curSpk = spkId;
+        curStart = t;
+      }
+    }
+    turns.push({ start: Math.round(curStart * 100) / 100, end: Math.round(duration * 100) / 100, speakerId: curSpk });
+
+    // Compute speaker stats & best 2-second sample window for "Listen" button
+    const totalVoicedSec = turns.filter(t => t.speakerId).reduce((a, t) => a + (t.end - t.start), 0) || 1;
+    const speakers = [];
+    for (let i = 0; i < orderMap.size; i++) {
+      const id = 'spk_' + letters[i];
+      const spkTurns = turns.filter(t => t.speakerId === id);
+      const talkSec = spkTurns.reduce((a, t) => a + (t.end - t.start), 0);
+      const longest = spkTurns.slice().sort((a, b) => (b.end - b.start) - (a.end - a.start))[0] || { start: 0, end: 2 };
+      speakers.push({
+        id,
+        name: 'Speaker ' + letters[i],
+        talkSec: Math.round(talkSec * 10) / 10,
+        talkPct: Math.round((talkSec / totalVoicedSec) * 100),
+        sampleStart: longest.start,
+        sampleEnd: Math.min(longest.end, longest.start + 2.2)
+      });
+    }
+
+    return { speakers, turns };
+  }
+
+  function speakerTurnsToCameraCuts(turns, speakerToCam, wideCamId, totalDuration, minHoldSec) {
+    minHoldSec = clamp(Number(minHoldSec ?? 2.0), 0.5, 15);
+    const cuts = [];
+    let currentCam = null, lastSwitch = -999;
+    const fallback = wideCamId || Object.values(speakerToCam || {}).find(Boolean) || null;
+    if (!fallback) return [];
+
+    for (const turn of (turns || [])) {
+      const dur = turn.end - turn.start;
+      let target = null;
+      if (turn.speakerId && speakerToCam[turn.speakerId]) target = speakerToCam[turn.speakerId];
+      else if (!turn.speakerId && wideCamId && dur >= 1.5) target = wideCamId;
+      if (!target) continue;
+
+      if (!currentCam) {
+        currentCam = target;
+        cuts.push({ id: uid('cc'), start: 0, camId: currentCam });
+        lastSwitch = 0;
+      } else if (target !== currentCam && (turn.start - lastSwitch) >= minHoldSec) {
+        currentCam = target;
+        cuts.push({ id: uid('cc'), start: Math.round(turn.start * 100) / 100, camId: currentCam });
+        lastSwitch = turn.start;
+      }
+    }
+    return normalizeCameraCuts(cuts, totalDuration, fallback);
+  }
+
+  // =========================================================================
+  // 8d. Phase 4: Reusable Show Presets
+  // =========================================================================
+  const PRESET_SCHEMA = 'podcast-studio-preset-v1';
+  const BUILTIN_PRESETS = [
+    {
+      id: 'preset_studio_talkshow',
+      builtin: true,
+      name: 'Studio Talkshow (1080p · Clean Limiter)',
+      mastering: { masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 },
+      visual: { bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: true, showWaveform: true, resolution: 1080, multicamFps: 24 },
+      captions: { style: 'studio', burnIn: true },
+      cameraNames: ['Cam 1 — Host', 'Cam 2 — Guest', 'Cam 3 — Wide'],
+      cameraFit: 'cover',
+      logoDataUrl: null
+    }
+  ];
+
+  function serializePreset(preset) {
+    return JSON.stringify({
+      schema: PRESET_SCHEMA,
+      savedAt: new Date().toISOString(),
+      id: preset.id || uid('preset'),
+      name: String(preset.name || 'Untitled Show Preset'),
+      mastering: preset.mastering || { masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 },
+      visual: preset.visual || { bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: true, showWaveform: true, resolution: 1080, multicamFps: 24 },
+      captions: preset.captions || { style: 'studio', burnIn: true },
+      cameraNames: Array.isArray(preset.cameraNames) ? preset.cameraNames : [],
+      cameraFit: preset.cameraFit || 'cover',
+      micToCam: preset.micToCam || {},
+      speakerToCam: preset.speakerToCam || {},
+      logoDataUrl: preset.logoDataUrl || null
+    }, null, 2);
+  }
+
+  function deserializePreset(text) {
+    const obj = typeof text === 'string' ? JSON.parse(text) : text;
+    if (!obj || obj.schema !== PRESET_SCHEMA) {
+      throw new Error('Not a valid Podcast Studio Show Preset file.');
+    }
+    return {
+      id: obj.id || uid('preset'),
+      builtin: false,
+      name: String(obj.name || 'Imported Preset'),
+      mastering: Object.assign({ masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 }, obj.mastering || {}),
+      visual: Object.assign({ bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: true, showWaveform: true, resolution: 1080, multicamFps: 24 }, obj.visual || {}),
+      captions: Object.assign({ style: 'studio', burnIn: true }, obj.captions || {}),
+      cameraNames: Array.isArray(obj.cameraNames) ? obj.cameraNames : [],
+      cameraFit: obj.cameraFit || 'cover',
+      micToCam: obj.micToCam || {},
+      speakerToCam: obj.speakerToCam || {},
+      activePresetName: String(obj.activePresetName || ''),
+      transcript: obj.transcript && Array.isArray(obj.transcript.words) ? obj.transcript : { language: 'nl', words: [] },
+      captions: {
+        style: obj.captions?.style || 'studio',
+        burnIn: !!obj.captions?.burnIn
+      },
+      speakerToCam: obj.speakerToCam || {},
+      activePresetName: String(obj.activePresetName || ''),
+      transcript: obj.transcript && Array.isArray(obj.transcript.words) ? obj.transcript : { language: 'nl', words: [] },
+      captions: {
+        style: obj.captions?.style || 'studio',
+        burnIn: !!obj.captions?.burnIn
+      },
+      speakerToCam: obj.speakerToCam || {},
+      logoDataUrl: obj.logoDataUrl || null
+    };
+  }
+
+  // =========================================================================
   // 9. Project Serialization (.podcast.json v2, backward-compatible with v1)
   // =========================================================================
   function serializeProject(state) {
@@ -1313,6 +1785,13 @@
         id: cc.id, start: Math.round(cc.start * 1000) / 1000, camId: cc.camId
       })),
       micToCam: state.micToCam || {},
+      speakerToCam: state.speakerToCam || {},
+      activePresetName: state.activePresetName || '',
+      transcript: state.transcript || { language: 'nl', words: [] },
+      captions: {
+        style: state.captions?.style || 'studio',
+        burnIn: !!state.captions?.burnIn
+      },
       autoSwitch: {
         wideCamId: state.autoSwitch?.wideCamId || '',
         minHoldSec: Number(state.autoSwitch?.minHoldSec ?? 2.5),
@@ -1375,6 +1854,13 @@
         id: cc.id || uid('cc'), start: Number(cc.start) || 0, camId: String(cc.camId)
       })) : [],
       micToCam: obj.micToCam || {},
+      speakerToCam: obj.speakerToCam || {},
+      activePresetName: String(obj.activePresetName || ''),
+      transcript: obj.transcript && Array.isArray(obj.transcript.words) ? obj.transcript : { language: 'nl', words: [] },
+      captions: {
+        style: obj.captions?.style || 'studio',
+        burnIn: !!obj.captions?.burnIn
+      },
       autoSwitch: {
         wideCamId: String(obj.autoSwitch?.wideCamId || ''),
         minHoldSec: Number(obj.autoSwitch?.minHoldSec ?? 2.5),
@@ -1427,6 +1913,19 @@
     autoSwitchFromMics,
     computeWaveformPeaks,
     generateDemoEpisode,
+    generateDemoTranscript,
+    isWordCut,
+    detectFillerWordRanges,
+    parseTranscriptText,
+    buildCaptionCues,
+    exportSrt,
+    exportVtt,
+    diarizeStereoAudio,
+    speakerTurnsToCameraCuts,
+    PRESET_SCHEMA,
+    BUILTIN_PRESETS,
+    serializePreset,
+    deserializePreset,
     serializeProject,
     deserializeProject
   };

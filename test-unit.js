@@ -237,4 +237,97 @@ test('.podcast.json v2 round-trip + v1 backward compatibility', () => {
   assert.strictEqual(backV1.mastering.masterMode, 'limiter');
 });
 
+
+// 7. Phase 3: Text-based editing, Dutch transcript, filler detection & caption re-timing
+test('Demo Dutch transcript detects blooper fillers and re-times captions accurately after ripple cut', () => {
+  const tr = L.generateDemoTranscript();
+  assert.strictEqual(tr.language, 'nl');
+  assert.ok(tr.words.length >= 20);
+  const fillers = L.detectFillerWordRanges(tr.words, []);
+  assert.ok(fillers.length >= 1, 'Expected blooper filler range');
+  assert.ok(fillers[0].label.toLowerCase().includes('uh'), fillers[0]);
+
+  // Cut out the blooper range [6.25, 7.05] (0.80s)
+  const cuts = [{ id: 'c1', start: 6.25, end: 7.05 }];
+  const cues = L.buildCaptionCues(tr.words, cuts, 14.0);
+  const allTxt = cues.map(c => c.text).join(' ');
+  assert.ok(!allTxt.includes('wacht'), 'Cut blooper words must be omitted from captions: ' + allTxt);
+  // Last cue ("Laten we meteen van start gaan.") originally ended at 13.40s -> after 0.80s cut, ends at ~12.60s!
+  const lastCue = cues[cues.length - 1];
+  assert.ok(Math.abs(lastCue.end - 12.60) < 0.05, 'Expected shifted caption end ~12.60s, got ' + lastCue.end);
+
+  // SRT & VTT export + SRT re-parse round-trip
+  const srt = L.exportSrt(cues);
+  const vtt = L.exportVtt(cues);
+  assert.ok(srt.includes('-->') && srt.includes('Welkom'));
+  assert.ok(vtt.startsWith('WEBVTT') && vtt.includes('Welkom'));
+  const reparsed = L.parseTranscriptText(srt);
+  assert.ok(reparsed.words.length >= 15);
+});
+
+// 8. Phase 4: Pure-JS Stereo Speaker Diarization (>85% accuracy on two distinct voices in 1 stereo file)
+test('Pure-JS stereo diarization separates low & high voices in single stereo file with >85% accuracy', () => {
+  const sr = 24000, dur = 12.0, len = sr * dur;
+  const stereo = new Float32Array(len);
+  // Speaker A (low male-like formants: 130 Hz + 260 Hz) at 0.25-3.75s and 7.75-11.75s
+  // Speaker B (high female-like formants: 380 Hz + 1140 Hz + 2280 Hz) at 4.0-7.5s
+  for (let i = 0; i < len; i++) {
+    const t = i / sr;
+    const syll = 0.55 + 0.45 * Math.sin(2 * Math.PI * 3.0 * t);
+    if ((t >= 0.25 && t <= 3.75) || (t >= 7.75 && t <= 11.75)) {
+      stereo[i] = 0.25 * syll * (0.75 * Math.sin(2 * Math.PI * 130 * t) + 0.25 * Math.sin(2 * Math.PI * 260 * t));
+    } else if (t >= 4.0 && t <= 7.5) {
+      stereo[i] = 0.22 * syll * (0.40 * Math.sin(2 * Math.PI * 380 * t) + 0.35 * Math.sin(2 * Math.PI * 1140 * t) + 0.25 * Math.sin(2 * Math.PI * 2280 * t));
+    }
+  }
+
+  const res = L.diarizeStereoAudio(stereo, stereo, sr, { numSpeakers: 2, windowSec: 0.25, thresholdDb: -42 });
+  assert.strictEqual(res.speakers.length, 2, 'Expected 2 detected speakers');
+
+  // Verify accuracy across ground-truth regions
+  let correct = 0, total = 0;
+  const labelAt = (sec) => {
+    const turn = res.turns.find(u => sec >= u.start && sec < u.end);
+    return turn ? turn.speakerId : null;
+  };
+  for (let t = 0.5; t < 11.5; t += 0.25) {
+    if (t > 3.7 && t < 4.1) continue;
+    if (t > 7.4 && t < 7.8) continue;
+    const truth = (t >= 4.1 && t <= 7.4) ? 'spk_B' : 'spk_A';
+    if (labelAt(t) === truth) correct++;
+    total++;
+  }
+  const acc = correct / total;
+  assert.ok(acc >= 0.85, 'Diarization accuracy too low: ' + (acc * 100).toFixed(1) + '%');
+
+  const camCuts = L.speakerTurnsToCameraCuts(res.turns, { spk_A: 'cam_1', spk_B: 'cam_2' }, 'cam_3', dur, 1.5);
+  assert.ok(camCuts.length >= 3, 'Expected >=3 camera cuts from diarization: ' + JSON.stringify(camCuts));
+  assert.strictEqual(L.getCameraAtTime(camCuts, 2.0), 'cam_1');
+  assert.strictEqual(L.getCameraAtTime(camCuts, 5.5), 'cam_2');
+  assert.strictEqual(L.getCameraAtTime(camCuts, 9.5), 'cam_1');
+});
+
+// 9. Phase 4: Show Presets & v1/v2/v3 Project Compatibility
+test('Show Preset serialize/deserialize + v1/v2/v3 project schema compatibility', () => {
+  const p = L.BUILTIN_PRESETS[0];
+  const backP = L.deserializePreset(L.serializePreset(Object.assign({}, p, { name: 'My Dutch Show', logoDataUrl: 'data:image/png;base64,AAAA' })));
+  assert.strictEqual(backP.name, 'My Dutch Show');
+  assert.strictEqual(backP.mastering.masterMode, 'limiter');
+  assert.strictEqual(backP.logoDataUrl, 'data:image/png;base64,AAAA');
+
+  const v3 = L.serializeProject({
+    title: 'V3 Test',
+    cuts: [], tracks: [],
+    transcript: L.generateDemoTranscript(),
+    captions: { style: 'bold', burnIn: true },
+    speakerToCam: { spk_A: 'cam_1', spk_B: 'cam_2' },
+    activePresetName: 'My Dutch Show'
+  });
+  const backV3 = L.deserializeProject(v3);
+  assert.strictEqual(backV3.schema, 'podcast-studio-v3');
+  assert.strictEqual(backV3.captions.style, 'bold');
+  assert.strictEqual(backV3.transcript.words.length, L.generateDemoTranscript().words.length);
+  assert.strictEqual(backV3.activePresetName, 'My Dutch Show');
+});
+
 console.log('\nAll ' + passed + ' unit tests passed!');

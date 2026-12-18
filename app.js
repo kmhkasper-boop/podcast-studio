@@ -46,6 +46,14 @@
       overlapSec: 1.0
     },
     exportMode: 'card', // 'multicam' | 'card'
+    helper: { url: 'http://127.0.0.1:8789', connected: false, info: null },
+    transcript: { language: 'nl', words: [] },
+    trSelection: null,
+    captions: { style: 'studio', burnIn: true },
+    captionCuesCache: [],
+    diarization: { speakers: [], turns: [] },
+    speakerToCam: {},
+    activePresetName: '',
     visual: {
       bgPreset: 'midnight',
       bgFit: 'cover',
@@ -104,7 +112,9 @@
       mastering: state.mastering,
       mixMode: state.mixMode,
       cameraCuts: state.cameraCuts,
-      cameraOffsets: state.cameras.map(c => ({ id: c.id, offsetSec: c.offsetSec, name: c.name, fit: c.fit }))
+      cameraOffsets: state.cameras.map(c => ({ id: c.id, offsetSec: c.offsetSec, name: c.name, fit: c.fit })),
+      transcript: state.transcript,
+      captions: state.captions
     });
   }
 
@@ -115,6 +125,8 @@
     state.mastering = Object.assign({}, state.mastering, s.mastering || {});
     state.mixMode = s.mixMode || 'multi';
     state.cameraCuts = s.cameraCuts || [];
+    if (s.transcript) state.transcript = s.transcript;
+    if (s.captions) state.captions = Object.assign({}, state.captions, s.captions);
     for (const saved of (s.tracks || [])) {
       const trk = state.tracks.find(t => t.id === saved.id);
       if (trk) {
@@ -131,6 +143,8 @@
     updateUndoButtons();
     rebuildMasterCache(true);
     renderTimeline();
+    refreshCaptionCues();
+    renderTranscriptPanel();
     if (state.cameras.length > 0) { renderMultiviewTiles(); updateMulticamMonitors(true); }
   }
 
@@ -304,7 +318,12 @@
       $('exportSubtitleInput').value = state.subtitle;
       loadAnalyzedSession(demo.analyzed, demo.wavData.sampleRate, demo.wavData.duration, demo.analyzed.layoutName + ' · 24-bit 48.0 kHz');
       setImportBusy(false);
-      toast('Loaded audio demo — try cutting or muting the cough at 00:06.3 on Mic 1!');
+      state.transcript = L.generateDemoTranscript();
+      state.trSelection = null;
+      refreshCaptionCues();
+      $('transcriptPanel').hidden = false;
+      renderTranscriptPanel();
+      toast('Loaded audio demo + Dutch transcript — try cutting the blooper text or muting the cough!');
       setStep('edit');
     }, 20);
   }
@@ -716,7 +735,12 @@
       }
 
       setImportBusy(false);
-      toast('Loaded 3-Cam Demo! Click "Auto-Sync All" to align the offset cameras, then try Auto-Switch or keys 1–3.');
+      state.transcript = L.generateDemoTranscript();
+      state.trSelection = null;
+      refreshCaptionCues();
+      $('transcriptPanel').hidden = false;
+      renderTranscriptPanel();
+      toast('Loaded 3-Cam Demo + Dutch transcript! Try Auto-Sync, text-cutting the blooper, or Auto-Switch.');
       setStep('edit');
     } catch (err) {
       setImportBusy(false);
@@ -858,7 +882,11 @@
       ctx.fillText(cam.name + ' — outside clip range (' + L.fmtTime(srcTime, true) + ')', W / 2, H / 2);
     }
 
-    if (includeOverlays) drawCardOverlays(ctx, W, H, null, false);
+    if (includeOverlays) {
+      drawCardOverlays(ctx, W, H, null, false);
+      const outT = masterCache ? L.mapSourceToOutput(srcTime, masterCache.segments) : srcTime;
+      drawCaptionOnCtx(ctx, W, H, outT);
+    }
     return cam;
   }
 
@@ -1167,8 +1195,10 @@
         inputPeakDb: mastered.inputPeakDb, outputPeakDb: mastered.outputPeakDb,
         gainAppliedDb: mastered.gainAppliedDb, maxGainReductionDb: mastered.maxGainReductionDb
       };
+      refreshCaptionCues();
       updateLoudnessBadge();
       updateTimeDisplay();
+      if (state.step === 'edit') renderTranscriptPanel();
       if (state.step === 'export') { updateExportSummary(); renderExportPreview(); }
     };
     if (immediate) run();
@@ -1241,6 +1271,7 @@
       drawAllPlayheads();
       updateTimeDisplay();
       if (state.cameras.length > 0) updateMulticamMonitors(false);
+      updateActiveTranscriptWord();
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
@@ -1760,6 +1791,7 @@
       }
     }
     drawCardOverlays(ctx, W, H, outTime, true);
+    drawCaptionOnCtx(ctx, W, H, outTime);
   }
 
   async function renderExportPreview() {
@@ -1993,6 +2025,10 @@
     if (proj.cameraCuts && proj.cameraCuts.length) state.cameraCuts = proj.cameraCuts;
     if (proj.micToCam) state.micToCam = Object.assign({}, proj.micToCam);
     if (proj.autoSwitch) state.autoSwitch = Object.assign({}, state.autoSwitch, proj.autoSwitch);
+    if (proj.transcript && Array.isArray(proj.transcript.words)) state.transcript = proj.transcript;
+    if (proj.captions) { state.captions = Object.assign({}, state.captions, proj.captions); syncCaptionControls(); }
+    if (proj.speakerToCam) state.speakerToCam = Object.assign({}, proj.speakerToCam);
+    if (proj.activePresetName) state.activePresetName = proj.activePresetName;
 
     for (const saved of proj.tracks) {
       const trk = state.tracks.find(t => t.id === saved.id) || state.tracks.find(t => t.name === saved.name);
@@ -2047,6 +2083,643 @@
     const reader = new FileReader();
     reader.onload = () => { const img = new Image(); img.onload = () => cb(img); img.src = reader.result; };
     reader.readAsDataURL(file);
+  }
+
+  // =========================================================================
+  // Phase 3: Optional Local Helper Client (http://127.0.0.1:8789)
+  // =========================================================================
+  function updateHelperUI() {
+    const h = state.helper;
+    const btn = $('helperBtn');
+    if (h.connected && h.info) {
+      btn.textContent = '✓ Helper: Connected';
+      btn.classList.add('connected');
+      $('helperStatusBox').className = 'summary-note ok';
+      const stt = (h.info.sttBackends && h.info.sttBackends.length) ? h.info.sttBackends.join(', ') : 'none yet (optional)';
+      $('helperStatusBox').textContent = 'Connected to Local Helper v' + h.info.version + ' (' + h.info.arch + ') · ffmpeg: ' + (h.info.ffmpeg ? 'ready' : 'missing') + ' · Dutch STT: ' + stt;
+      $('genProxiesBtn').disabled = state.cameras.length === 0 || !h.info.ffmpeg;
+      $('exportHelperBtn').disabled = !h.info.ffmpeg;
+    } else {
+      btn.textContent = '⚙ Local Helper (Optional)';
+      btn.classList.remove('connected');
+      $('helperStatusBox').className = 'summary-note';
+      $('helperStatusBox').textContent = 'Helper not detected on http://127.0.0.1:8789 — browser-only mode is active (all core features work without it).';
+      $('genProxiesBtn').disabled = true;
+      $('exportHelperBtn').disabled = true;
+    }
+  }
+
+  async function checkHelperHealth(silent) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1400);
+      const r = await fetch(state.helper.url + '/api/health', { signal: ctrl.signal });
+      clearTimeout(timer);
+      if (r.ok) {
+        const info = await r.json();
+        state.helper.connected = !!info.ok;
+        state.helper.info = info;
+        try { localStorage.setItem('ps_helper_enabled', '1'); } catch {}
+        updateHelperUI();
+        if (!silent) toast('Connected to Local Helper v' + info.version);
+        return true;
+      }
+    } catch {}
+    state.helper.connected = false;
+    state.helper.info = null;
+    updateHelperUI();
+    if (!silent) toast('Local Helper not running on 127.0.0.1:8789 (optional)');
+    return false;
+  }
+
+  async function generateProxiesViaHelper() {
+    if (!state.helper.connected || state.cameras.length === 0) return;
+    setImportBusy(true, 'Generating 720p CFR proxies via Local Helper…');
+    try {
+      for (let i = 0; i < state.cameras.length; i++) {
+        const cam = state.cameras[i];
+        if (!cam.blob) continue;
+        setImportBusy(true, 'Proxying ' + cam.name + ' (' + (i + 1) + '/' + state.cameras.length + ')…');
+        const fd = new FormData();
+        fd.append('file', cam.blob, cam.filename || 'cam.mp4');
+        const r = await fetch(state.helper.url + '/api/proxy', { method: 'POST', body: fd });
+        if (!r.ok) throw new Error('Proxy failed (' + r.status + ')');
+        const proxyBlob = await r.blob();
+        try { URL.revokeObjectURL(cam.url); } catch {}
+        cam.blob = proxyBlob;
+        cam.url = URL.createObjectURL(proxyBlob);
+        cam.videoEl.src = cam.url;
+        await new Promise(res => { cam.videoEl.onloadeddata = res; setTimeout(res, 3000); });
+        cam.width = cam.videoEl.videoWidth || 1280;
+        cam.height = cam.videoEl.videoHeight || 720;
+      }
+      renderCameraImportCards();
+      setImportBusy(false);
+      toast('Generated 720p CFR proxies for ' + state.cameras.length + ' camera(s)!');
+    } catch (err) {
+      setImportBusy(false);
+      toast('Proxy generation failed: ' + err.message);
+    }
+  }
+
+  async function transcribeDutchViaHelper() {
+    if (!state.helper.connected) {
+      $('helperModal').hidden = false;
+      toast('Connect Local Helper for offline Dutch Whisper STT, or click Import to load .srt/.vtt/.json');
+      return;
+    }
+    rebuildMasterCache(true);
+    if (!masterCache || masterCache.duration <= 0) return;
+    $('trTranscribeBtn').disabled = true;
+    $('trTranscribeBtn').textContent = '⏳ Transcribing (nl)…';
+    try {
+      const wavBuf = L.encodeWav(masterCache.left, masterCache.right, masterCache.sampleRate, 16);
+      const fd = new FormData();
+      fd.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'master.wav');
+      fd.append('language', 'nl');
+      const r = await fetch(state.helper.url + '/api/transcribe', { method: 'POST', body: fd });
+      const data = await r.json();
+      if (!data.ok) {
+        toast(data.installHint || data.error || 'Transcription unavailable');
+        return;
+      }
+      pushUndo();
+      state.transcript = {
+        language: data.language || 'nl',
+        words: (data.words || []).map((w, i) => ({ id: 'w_' + (i + 1), start: w.start, end: w.end, text: w.text }))
+      };
+      refreshCaptionCues();
+      renderTranscriptPanel();
+      toast('Transcribed ' + state.transcript.words.length + ' Dutch words (' + data.backend + ')!');
+    } catch (err) {
+      toast('Transcription failed: ' + err.message);
+    } finally {
+      $('trTranscribeBtn').disabled = false;
+      $('trTranscribeBtn').textContent = '🎙 Transcribe Dutch';
+    }
+  }
+
+  async function renderViaHelper() {
+    if (!state.helper.connected) { $('helperModal').hidden = false; return; }
+    rebuildMasterCache(true);
+    if (!masterCache || masterCache.duration <= 0) return;
+    $('exportHelperBtn').disabled = true;
+    $('exportProgWrap').hidden = false;
+    $('exportProgBar').value = 0.25;
+    $('exportProgText').textContent = 'Rendering native MP4 via Local Helper (ffmpeg Clean Limiter)…';
+    try {
+      const wavBuf = L.encodeWav(masterCache.left, masterCache.right, masterCache.sampleRate, 16);
+      const fd = new FormData();
+      fd.append('audio', new Blob([wavBuf], { type: 'audio/wav' }), 'master.wav');
+      if (state.cameras.length > 0 && state.exportMode === 'multicam' && state.cameras[0].blob) {
+        fd.append('video', state.cameras[0].blob, state.cameras[0].filename || 'cam.mp4');
+      }
+      const srt = state.captions.burnIn ? L.exportSrt(state.captionCuesCache) : '';
+      fd.append('plan', JSON.stringify({
+        resolution: Number(state.visual.resolution || 1080),
+        fps: Number(state.visual.multicamFps || 24),
+        ceilingDb: Number(state.mastering.truePeakCeilingDb ?? -1.0),
+        highPass80: false,
+        makeupDb: 0,
+        srt
+      }));
+      const r = await fetch(state.helper.url + '/api/render', { method: 'POST', body: fd });
+      if (!r.ok) throw new Error('Helper render error ' + r.status);
+      const blob = await r.blob();
+      const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+      triggerDownload(blob, safeName + ' (Native).mp4');
+      $('exportProgBar').value = 1;
+      $('exportProgText').textContent = 'Done! Downloaded native MP4.';
+      toast('Native Helper render complete!');
+    } catch (err) {
+      toast('Helper render failed: ' + err.message);
+    } finally {
+      $('exportHelperBtn').disabled = !state.helper.connected;
+    }
+  }
+
+  // =========================================================================
+  // Phase 3: Interactive Dutch Transcript & Burned-In Captions
+  // =========================================================================
+  function refreshCaptionCues() {
+    state.captionCuesCache = L.buildCaptionCues(state.transcript.words, state.cuts, state.duration);
+  }
+
+  function syncCaptionControls() {
+    $('capStyleSel').value = state.captions.style || 'studio';
+    $('exportCapStyleSel').value = state.captions.style || 'studio';
+    $('capBurnChk').checked = !!state.captions.burnIn;
+    $('exportBurnChk').checked = !!state.captions.burnIn;
+  }
+
+  function drawCaptionOnCtx(ctx, W, H, outTime) {
+    if (!state.captions.burnIn || !state.captionCuesCache || state.captionCuesCache.length === 0) return;
+    const cue = state.captionCuesCache.find(c => outTime >= c.start - 0.02 && outTime <= c.end + 0.05);
+    if (!cue || !cue.text) return;
+
+    const style = state.captions.style || 'studio';
+    const fontSize = Math.round(H * (style === 'bold' ? 0.048 : 0.040));
+    const maxW = W * 0.86;
+    ctx.save();
+    ctx.font = (style === 'minimal' ? '500 ' : '700 ') + fontSize + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const words = cue.text.split(/\s+/);
+    const lines = [];
+    let line = '';
+    for (const w of words) {
+      const test = line ? (line + ' ' + w) : w;
+      if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = w; }
+      else line = test;
+    }
+    if (line) lines.push(line);
+
+    const lineH = Math.round(fontSize * 1.28);
+    const totalH = lines.length * lineH;
+    const centerY = Math.round(H * 0.86) - (totalH / 2) + (lineH / 2);
+
+    if (style === 'studio') {
+      let maxLineW = 0;
+      for (const l of lines) maxLineW = Math.max(maxLineW, ctx.measureText(l).width);
+      const padX = Math.round(fontSize * 0.55), padY = Math.round(fontSize * 0.30);
+      const bx = (W - maxLineW) / 2 - padX;
+      const by = centerY - lineH / 2 - padY;
+      ctx.fillStyle = 'rgba(12, 12, 20, 0.78)';
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(bx, by, maxLineW + padX * 2, totalH + padY * 2, Math.round(fontSize * 0.35));
+      else ctx.rect(bx, by, maxLineW + padX * 2, totalH + padY * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      lines.forEach((l, i) => ctx.fillText(l, W / 2, centerY + i * lineH));
+    } else if (style === 'bold') {
+      ctx.lineWidth = Math.max(3, Math.round(fontSize * 0.16));
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
+      ctx.lineJoin = 'round';
+      ctx.fillStyle = '#ffffff';
+      lines.forEach((l, i) => {
+        ctx.strokeText(l, W / 2, centerY + i * lineH);
+        ctx.fillText(l, W / 2, centerY + i * lineH);
+      });
+    } else {
+      ctx.shadowColor = 'rgba(0,0,0,0.85)';
+      ctx.shadowBlur = Math.round(fontSize * 0.25);
+      ctx.fillStyle = 'rgba(245, 245, 250, 0.95)';
+      lines.forEach((l, i) => ctx.fillText(l, W / 2, centerY + i * lineH));
+    }
+    ctx.restore();
+  }
+
+  function renderTranscriptPanel() {
+    const flow = $('trWordsFlow');
+    const fillersBar = $('trFillersBar');
+    if (!flow) return;
+    const words = state.transcript.words || [];
+    const q = ($('trSearchInput').value || '').trim().toLowerCase();
+
+    if (words.length === 0) {
+      flow.innerHTML = '<span class="muted">No transcript yet — click <strong>🎙 Transcribe Dutch</strong> (Local Helper) or <strong>📂 Import</strong> an .srt/.vtt/.json file.</span>';
+      fillersBar.hidden = true;
+      $('trCutBtn').disabled = true;
+      return;
+    }
+
+    const fillers = L.detectFillerWordRanges(words, state.cuts);
+    fillersBar.innerHTML = '';
+    if (fillers.length > 0) {
+      fillersBar.hidden = false;
+      const lbl = document.createElement('span');
+      lbl.className = 'muted';
+      lbl.textContent = 'Detected fillers / bloopers (click to select):';
+      fillersBar.appendChild(lbl);
+      for (const f of fillers) {
+        const chip = document.createElement('button');
+        chip.className = 'filler-chip';
+        chip.textContent = '✂ "' + f.label + '" (' + L.fmtTime(f.start, true) + ')';
+        chip.onclick = () => {
+          state.trSelection = { startIdx: f.startIdx, endIdx: f.endIdx };
+          renderTranscriptPanel();
+        };
+        fillersBar.appendChild(chip);
+      }
+    } else {
+      fillersBar.hidden = true;
+    }
+
+    flow.innerHTML = '';
+    let dragging = false, anchorIdx = -1;
+    const sel = state.trSelection;
+    $('trCutBtn').disabled = !sel;
+
+    words.forEach((w, idx) => {
+      const cut = L.isWordCut(w, state.cuts);
+      const sp = document.createElement('span');
+      sp.className = 'tr-word' +
+        (cut ? ' cut' : '') +
+        (sel && idx >= sel.startIdx && idx <= sel.endIdx ? ' selected' : '') +
+        (q && w.text.toLowerCase().includes(q) ? ' match' : '');
+      sp.dataset.idx = String(idx);
+      sp.textContent = w.text;
+      sp.title = cut
+        ? 'Cut word — click to restore this cut'
+        : (L.fmtTime(w.start, true) + ' · Click to seek, Shift+click or drag to select, double-click to edit spelling');
+
+      sp.onpointerdown = e => {
+        if (cut) {
+          const mid = (w.start + w.end) * 0.5;
+          pushUndo();
+          state.cuts = state.cuts.filter(c => !(mid >= c.start - 0.01 && mid <= c.end + 0.01));
+          rebuildMasterCache(true);
+          renderTimeline();
+          renderTranscriptPanel();
+          toast('Restored cut text');
+          return;
+        }
+        if (e.shiftKey && state.trSelection) {
+          state.trSelection = {
+            startIdx: Math.min(state.trSelection.startIdx, idx),
+            endIdx: Math.max(state.trSelection.endIdx, idx)
+          };
+          renderTranscriptPanel();
+          return;
+        }
+        dragging = true;
+        anchorIdx = idx;
+        state.trSelection = { startIdx: idx, endIdx: idx };
+        state.playheadSrc = w.start;
+        drawAllPlayheads();
+        updateTimeDisplay();
+        updateMulticamMonitors(true);
+        $('trCutBtn').disabled = false;
+      };
+      sp.onpointerenter = () => {
+        if (!dragging || anchorIdx < 0) return;
+        state.trSelection = { startIdx: Math.min(anchorIdx, idx), endIdx: Math.max(anchorIdx, idx) };
+        for (const el of flow.querySelectorAll('.tr-word')) {
+          const i = Number(el.dataset.idx);
+          el.classList.toggle('selected', i >= state.trSelection.startIdx && i <= state.trSelection.endIdx);
+        }
+      };
+      sp.ondblclick = e => {
+        e.stopPropagation();
+        const edited = window.prompt('Edit word spelling:', w.text);
+        if (edited && edited.trim() && edited.trim() !== w.text) {
+          pushUndo();
+          w.text = edited.trim();
+          refreshCaptionCues();
+          renderTranscriptPanel();
+          if (state.step === 'export') renderExportPreview();
+        }
+      };
+      flow.appendChild(sp);
+    });
+
+    const endDrag = () => { if (dragging) { dragging = false; renderTranscriptPanel(); } };
+    window.addEventListener('pointerup', endDrag, { once: true });
+    updateActiveTranscriptWord();
+  }
+
+  function updateActiveTranscriptWord() {
+    const flow = $('trWordsFlow');
+    if (!flow || $('transcriptPanel').hidden) return;
+    const t = state.playheadSrc;
+    const words = state.transcript.words || [];
+    for (const el of flow.querySelectorAll('.tr-word')) {
+      const w = words[Number(el.dataset.idx)];
+      el.classList.toggle('active', !!(w && t >= w.start && t <= w.end));
+    }
+  }
+
+  function cutSelectedTranscriptWords() {
+    const sel = state.trSelection;
+    const words = state.transcript.words || [];
+    if (!sel || words.length === 0) return;
+    const wStart = words[L.clamp(sel.startIdx, 0, words.length - 1)];
+    const wEnd = words[L.clamp(sel.endIdx, 0, words.length - 1)];
+    if (!wStart || !wEnd) return;
+    stopPlayback();
+    pushUndo();
+    const start = Math.max(0, wStart.start - 0.02);
+    const end = Math.min(state.duration, wEnd.end + 0.02);
+    state.cuts = L.normalizeCuts([...state.cuts, { id: L.uid('cut'), start, end }], state.duration);
+    state.trSelection = null;
+    rebuildMasterCache(true);
+    renderTimeline();
+    renderTranscriptPanel();
+    toast('Cut selected text (' + (end - start).toFixed(2) + 's) across audio & cameras');
+  }
+
+  function exportSrtFile() {
+    refreshCaptionCues();
+    if (state.captionCuesCache.length === 0) { toast('No transcript words to export'); return ''; }
+    const srt = L.exportSrt(state.captionCuesCache);
+    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    triggerDownload(new Blob([srt], { type: 'text/plain;charset=utf-8' }), safeName + '.srt');
+    toast('Downloaded ' + safeName + '.srt (' + state.captionCuesCache.length + ' Dutch cues)');
+    return srt;
+  }
+
+  function exportVttFile() {
+    refreshCaptionCues();
+    if (state.captionCuesCache.length === 0) { toast('No transcript words to export'); return ''; }
+    const vtt = L.exportVtt(state.captionCuesCache);
+    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    triggerDownload(new Blob([vtt], { type: 'text/vtt;charset=utf-8' }), safeName + '.vtt');
+    toast('Downloaded ' + safeName + '.vtt');
+    return vtt;
+  }
+
+  // =========================================================================
+  // Phase 4: Smart Stereo-Only Auto-Camera Switching (Diarization + Motion Assist)
+  // =========================================================================
+  function setAutoSwitchTab(tab) {
+    const isStereo = tab === 'stereo';
+    $('asTabMulti').classList.toggle('on', !isStereo);
+    $('asTabStereo').classList.toggle('on', isStereo);
+    $('asMultiPane').hidden = isStereo;
+    $('asStereoPane').hidden = !isStereo;
+  }
+
+  async function computeCameraMotionScores(turns) {
+    const scores = {};
+    if (state.cameras.length < 2 || !turns || turns.length === 0) return scores;
+    const cv = document.createElement('canvas');
+    cv.width = 48; cv.height = 27;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    for (const cam of state.cameras) scores[cam.id] = {};
+    const sampleTurns = turns.filter(t => t.speakerId && (t.end - t.start) >= 0.8).slice(0, 6);
+
+    for (const turn of sampleTurns) {
+      const tA = turn.start + 0.25, tB = Math.min(turn.end - 0.1, tA + 0.5);
+      for (const cam of state.cameras) {
+        if (tA - cam.offsetSec < 0 || tB - cam.offsetSec > cam.duration) continue;
+        await seekVideo(cam.videoEl, tA - cam.offsetSec);
+        ctx.drawImage(cam.videoEl, 0, 0, 48, 27);
+        const dA = ctx.getImageData(0, 0, 48, 27).data;
+        await seekVideo(cam.videoEl, tB - cam.offsetSec);
+        ctx.drawImage(cam.videoEl, 0, 0, 48, 27);
+        const dB = ctx.getImageData(0, 0, 48, 27).data;
+        let diff = 0;
+        for (let i = 0; i < dA.length; i += 4) diff += Math.abs(dA[i] - dB[i]);
+        scores[cam.id][turn.speakerId] = (scores[cam.id][turn.speakerId] || 0) + diff;
+      }
+    }
+    return scores;
+  }
+
+  async function runStereoDiarization() {
+    if (state.tracks.length === 0) return null;
+    $('diarizeStatus').textContent = 'Analyzing voiceprints across stereo mix…';
+    const numSpeakers = Number($('stereoNumSpkSel').value) || 2;
+    const master = getMasterMonoForSync();
+    const res = L.diarizeStereoAudio(master.samples, master.samples, master.sr, { numSpeakers, windowSec: 0.25, thresholdDb: -42 });
+    state.diarization = res;
+
+    if ($('motionAssistChk').checked && state.cameras.length >= 2) {
+      try { await computeCameraMotionScores(res.turns); } catch {}
+    }
+
+    res.speakers.forEach((spk, idx) => {
+      if (!state.speakerToCam[spk.id] && state.cameras[idx]) state.speakerToCam[spk.id] = state.cameras[idx].id;
+    });
+
+    renderStereoSpeakerRows();
+    $('diarizeStatus').textContent = 'Detected ' + res.speakers.length + ' speaker(s) in ' + res.turns.length + ' turns — listen & map each to a camera.';
+    toast('Stereo diarization detected ' + res.speakers.length + ' speaker(s)!');
+    return res;
+  }
+
+  function playSpeakerSample(spk) {
+    stopPlayback();
+    const ctx = ensureAudioCtx();
+    const master = getMasterMonoForSync();
+    const s0 = Math.max(0, Math.floor(spk.sampleStart * master.sr));
+    const s1 = Math.min(master.samples.length, Math.floor(spk.sampleEnd * master.sr));
+    if (s1 <= s0) return;
+    const buf = ctx.createBuffer(1, s1 - s0, master.sr);
+    buf.getChannelData(0).set(master.samples.subarray(s0, s1));
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start(0);
+    toast('Playing 2s sample of ' + spk.name);
+  }
+
+  function renderStereoSpeakerRows() {
+    const rows = $('stereoSpkRows');
+    const wideSel = $('stereoWideSel');
+    rows.innerHTML = '';
+    wideSel.innerHTML = '<option value="">None</option>';
+    state.cameras.forEach((c, i) => {
+      const opt = document.createElement('option');
+      opt.value = c.id; opt.textContent = 'Cam ' + (i + 1) + ' — ' + c.name;
+      wideSel.appendChild(opt);
+    });
+    if (state.cameras.length >= 3) wideSel.value = state.cameras[2].id;
+
+    const spks = state.diarization.speakers || [];
+    $('stereoApplyRow').hidden = spks.length === 0;
+    for (const spk of spks) {
+      const item = document.createElement('div');
+      item.className = 'mic-map-item';
+      const lbl = document.createElement('span');
+      lbl.innerHTML = '<strong>' + spk.name + '</strong> <span class="muted">(' + spk.talkPct + '%)</span>';
+      const playBtn = document.createElement('button');
+      playBtn.className = 'trk-btn';
+      playBtn.textContent = '🔊 Listen';
+      playBtn.onclick = () => playSpeakerSample(spk);
+      const sel = document.createElement('select');
+      sel.innerHTML = '<option value="">Unassigned</option>';
+      state.cameras.forEach((c, ci) => {
+        const opt = document.createElement('option');
+        opt.value = c.id; opt.textContent = 'Cam ' + (ci + 1) + ' (' + c.name + ')';
+        sel.appendChild(opt);
+      });
+      sel.value = state.speakerToCam[spk.id] || '';
+      sel.onchange = () => { state.speakerToCam[spk.id] = sel.value; };
+      item.append(lbl, playBtn, sel);
+      rows.appendChild(item);
+    }
+  }
+
+  function applyStereoCameraCuts() {
+    if (state.cameras.length === 0 || !state.diarization.turns.length) return [];
+    pushUndo();
+    const wideId = $('stereoWideSel').value || null;
+    const minHold = Number($('stereoMinHold').value) || 2.0;
+    const cuts = L.speakerTurnsToCameraCuts(state.diarization.turns, state.speakerToCam, wideId, state.duration, minHold);
+    if (cuts.length === 0) { toast('Assign at least one speaker to a camera first'); return []; }
+    state.cameraCuts = cuts;
+    renderCamLane();
+    updateMulticamMonitors(false);
+    toast('Generated ' + cuts.length + ' camera cuts from stereo diarization!');
+    return cuts;
+  }
+
+  // =========================================================================
+  // Phase 4: Reusable Show Presets (localStorage + .podcast-preset.json)
+  // =========================================================================
+  const PRESETS_KEY = 'podcast_studio_presets_v1';
+
+  function loadAllPresets() {
+    let custom = [];
+    try {
+      const raw = localStorage.getItem(PRESETS_KEY);
+      if (raw) custom = JSON.parse(raw);
+    } catch {}
+    return [...L.BUILTIN_PRESETS, ...(Array.isArray(custom) ? custom : [])];
+  }
+
+  function saveCustomPresets(customList) {
+    try { localStorage.setItem(PRESETS_KEY, JSON.stringify(customList)); } catch {}
+  }
+
+  function buildCurrentPresetObject(name) {
+    let logoDataUrl = null;
+    if (state.visual.logoImage && state.visual.logoImage.src && state.visual.logoImage.src.startsWith('data:')) {
+      logoDataUrl = state.visual.logoImage.src;
+    }
+    return {
+      id: L.uid('preset'),
+      builtin: false,
+      name: (name || '').trim() || (state.title + ' Preset'),
+      mastering: Object.assign({}, state.mastering),
+      visual: {
+        bgPreset: state.visual.bgPreset, bgFit: state.visual.bgFit,
+        logoPos: state.visual.logoPos, logoSize: state.visual.logoSize, logoOpacity: state.visual.logoOpacity,
+        showText: state.visual.showText, showWaveform: state.visual.showWaveform,
+        resolution: state.visual.resolution, multicamFps: state.visual.multicamFps
+      },
+      captions: Object.assign({}, state.captions),
+      cameraNames: state.cameras.map(c => c.name),
+      cameraFit: state.cameras[0] ? state.cameras[0].fit : 'cover',
+      micToCam: Object.assign({}, state.micToCam),
+      speakerToCam: Object.assign({}, state.speakerToCam),
+      logoDataUrl
+    };
+  }
+
+  function saveCurrentAsPreset(name) {
+    const preset = buildCurrentPresetObject(name);
+    const custom = loadAllPresets().filter(p => !p.builtin && p.name !== preset.name);
+    custom.push(preset);
+    saveCustomPresets(custom);
+    state.activePresetName = preset.name;
+    renderPresetsUI();
+    toast('Saved Show Preset "' + preset.name + '"');
+    return preset;
+  }
+
+  function applyPreset(preset) {
+    if (!preset) return;
+    state.activePresetName = preset.name;
+    state.mastering = Object.assign({}, state.mastering, preset.mastering || {});
+    state.visual = Object.assign({}, state.visual, preset.visual || {});
+    state.captions = Object.assign({}, state.captions, preset.captions || {});
+    if (preset.cameraNames && preset.cameraNames.length) {
+      state.cameras.forEach((c, i) => {
+        if (preset.cameraNames[i]) c.name = preset.cameraNames[i];
+        if (preset.cameraFit) c.fit = preset.cameraFit;
+      });
+    }
+    if (preset.logoDataUrl) {
+      const img = new Image();
+      img.onload = () => {
+        state.visual.logoImage = img;
+        $('logoClearBtn').hidden = false;
+        if (state.step === 'export') renderExportPreview();
+      };
+      img.src = preset.logoDataUrl;
+    }
+    syncMasteringControls();
+    syncVisualControls();
+    syncCaptionControls();
+    rebuildMasterCache(true);
+    if (state.cameras.length > 0) { renderCameraImportCards(); renderMultiviewTiles(); renderCamLane(); }
+    if (state.step === 'export') { updateExportSummary(); renderExportPreview(); }
+    toast('Applied Show Preset "' + preset.name + '"');
+  }
+
+  function renderPresetsUI() {
+    const all = loadAllPresets();
+    const list = $('presetsList');
+    const sel = $('exportPresetSel');
+    if (sel) {
+      sel.innerHTML = '<option value="">⭐ Apply Show Preset…</option>';
+      for (const p of all) {
+        const opt = document.createElement('option');
+        opt.value = p.id; opt.textContent = p.name;
+        sel.appendChild(opt);
+      }
+    }
+    if (!list) return;
+    list.innerHTML = '';
+    for (const p of all) {
+      const row = document.createElement('div');
+      row.className = 'preset-item';
+      const meta = document.createElement('div');
+      meta.className = 'preset-item-meta';
+      meta.innerHTML = '<div class="preset-item-name">' + p.name + (p.builtin ? ' <span class="pill">Built-in</span>' : '') + '</div>' +
+        '<div class="preset-item-sub">' + (p.visual?.resolution || 1080) + 'p · ' + (p.mastering?.masterMode || 'limiter') + ' (' + (p.mastering?.truePeakCeilingDb ?? -1.0) + ' dBTP) · Captions: ' + (p.captions?.style || 'studio') + '</div>';
+      const applyBtn = document.createElement('button');
+      applyBtn.className = 'primary';
+      applyBtn.textContent = 'Apply';
+      applyBtn.onclick = () => { applyPreset(p); $('presetsModal').hidden = true; };
+      row.append(meta, applyBtn);
+      if (!p.builtin) {
+        const delBtn = document.createElement('button');
+        delBtn.className = 'danger';
+        delBtn.textContent = '✕';
+        delBtn.onclick = () => {
+          const remaining = loadAllPresets().filter(x => !x.builtin && x.id !== p.id);
+          saveCustomPresets(remaining);
+          renderPresetsUI();
+          toast('Deleted preset "' + p.name + '"');
+        };
+        row.appendChild(delBtn);
+      }
+      list.appendChild(row);
+    }
   }
 
   function init() {
@@ -2244,6 +2917,94 @@
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }
 
+    // Phase 3 & 4 Event Listeners
+    $('helperBtn').onclick = () => { $('helperModal').hidden = false; checkHelperHealth(true); };
+    $('helperCloseBtn').onclick = () => { $('helperModal').hidden = true; };
+    $('helperModal').onclick = e => { if (e.target === $('helperModal')) $('helperModal').hidden = true; };
+    $('helperReconnectBtn').onclick = () => checkHelperHealth(false);
+    $('genProxiesBtn').onclick = generateProxiesViaHelper;
+    $('exportHelperBtn').onclick = renderViaHelper;
+
+    $('transcriptToggleBtn').onclick = () => {
+      const p = $('transcriptPanel');
+      p.hidden = !p.hidden;
+      if (!p.hidden) renderTranscriptPanel();
+    };
+    $('trSearchInput').oninput = renderTranscriptPanel;
+    $('trTranscribeBtn').onclick = transcribeDutchViaHelper;
+    $('trImportBtn').onclick = () => $('trImportInput').click();
+    $('trImportInput').onchange = async e => {
+      const f = e.target.files[0]; e.target.value = '';
+      if (!f) return;
+      try {
+        pushUndo();
+        state.transcript = L.parseTranscriptText(await f.text());
+        state.trSelection = null;
+        refreshCaptionCues();
+        $('transcriptPanel').hidden = false;
+        renderTranscriptPanel();
+        toast('Imported ' + state.transcript.words.length + ' words from ' + f.name);
+      } catch (err) { toast('Transcript import failed: ' + err.message); }
+    };
+    $('trCutBtn').onclick = cutSelectedTranscriptWords;
+    $('capStyleSel').onchange = e => { state.captions.style = e.target.value; syncCaptionControls(); updateMulticamMonitors(false); if (state.step === 'export') renderExportPreview(); };
+    $('exportCapStyleSel').onchange = e => { state.captions.style = e.target.value; syncCaptionControls(); renderExportPreview(); };
+    $('capBurnChk').onchange = e => { state.captions.burnIn = e.target.checked; syncCaptionControls(); updateMulticamMonitors(false); if (state.step === 'export') renderExportPreview(); };
+    $('exportBurnChk').onchange = e => { state.captions.burnIn = e.target.checked; syncCaptionControls(); renderExportPreview(); };
+    $('exportSrtBtn').onclick = exportSrtFile;
+    $('exportVttBtn').onclick = exportVttFile;
+
+    $('asTabMulti').onclick = () => setAutoSwitchTab('multi');
+    $('asTabStereo').onclick = () => setAutoSwitchTab('stereo');
+    $('runDiarizeBtn').onclick = runStereoDiarization;
+    $('runStereoSwitchBtn').onclick = applyStereoCameraCuts;
+    const origAsClick = $('autoSwitchToggleBtn').onclick;
+    $('autoSwitchToggleBtn').onclick = () => {
+      origAsClick();
+      if (!$('autoSwitchPanel').hidden) {
+        const activeMics = state.tracks.filter(t => !t.hidden && !t.isMainMix && !t.muted);
+        setAutoSwitchTab(activeMics.length <= 1 ? 'stereo' : 'multi');
+      }
+    };
+
+    $('presetsBtn').onclick = () => { renderPresetsUI(); $('presetsModal').hidden = false; };
+    $('presetsCloseBtn').onclick = () => { $('presetsModal').hidden = true; };
+    $('presetsModal').onclick = e => { if (e.target === $('presetsModal')) $('presetsModal').hidden = true; };
+    $('savePresetBtn').onclick = () => {
+      saveCurrentAsPreset($('presetNameInput').value);
+      $('presetNameInput').value = '';
+    };
+    $('exportPresetBtn').onclick = () => {
+      const p = buildCurrentPresetObject($('presetNameInput').value || state.activePresetName || state.title);
+      const json = L.serializePreset(p);
+      triggerDownload(new Blob([json], { type: 'application/json' }), p.name.replace(/[\\/:*?"<>|]+/g, ' ') + '.podcast-preset.json');
+      toast('Exported preset "' + p.name + '"');
+    };
+    $('importPresetBtn').onclick = () => $('importPresetInput').click();
+    $('importPresetInput').onchange = async e => {
+      const f = e.target.files[0]; e.target.value = '';
+      if (!f) return;
+      try {
+        const p = L.deserializePreset(await f.text());
+        const custom = loadAllPresets().filter(x => !x.builtin && x.name !== p.name);
+        custom.push(p);
+        saveCustomPresets(custom);
+        applyPreset(p);
+        renderPresetsUI();
+      } catch (err) { toast('Preset import failed: ' + err.message); }
+    };
+    $('exportPresetSel').onchange = e => {
+      const id = e.target.value; e.target.value = '';
+      if (!id) return;
+      const p = loadAllPresets().find(x => x.id === id);
+      if (p) applyPreset(p);
+    };
+
+    renderPresetsUI();
+    updateHelperUI();
+    const wantsHelper = location.search.includes('helper=1') || (function () { try { return localStorage.getItem('ps_helper_enabled') === '1'; } catch { return false; } })();
+    if (wantsHelper) checkHelperHealth(true);
+
     window.__podcastStudio = {
       getState: () => ({
         step: state.step, title: state.title, duration: state.duration, sampleRate: state.sampleRate,
@@ -2279,6 +3040,17 @@
       syncAllCameras,
       runAutoSwitch,
       switchCamera: recordCameraSwitch,
+      transcript: () => state.transcript,
+      captionCues: () => state.captionCuesCache,
+      selectTranscriptRange: (a, b) => { state.trSelection = { startIdx: a, endIdx: b }; renderTranscriptPanel(); },
+      cutSelectedTranscriptWords,
+      getExportSrt: () => { refreshCaptionCues(); return L.exportSrt(state.captionCuesCache); },
+      runStereoDiarization,
+      applyStereoCameraCuts,
+      saveCurrentAsPreset,
+      applyPreset,
+      loadAllPresets,
+      checkHelperHealth,
       exportMp4,
       exportWav
     };

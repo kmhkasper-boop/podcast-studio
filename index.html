@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio">🎙</span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v2.0</span>
+    <span class="pill ver" id="verPill">v3.0</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -26,8 +26,10 @@
 
     <div class="spacer"></div>
 
-    <button id="saveProjBtn" title="Save edits &amp; settings (.podcast.json)" disabled>💾 Save Project</button>
-    <button id="loadProjBtn" title="Load a saved .podcast.json project">📂 Load Project</button>
+    <button id="presetsBtn" title="Reusable Show Presets (logo, Clean Limiter, captions, cameras)">⭐ Presets</button>
+    <button id="helperBtn" class="helper-pill" title="Optional Local Helper (ffmpeg proxies, Dutch Whisper STT, 4K render)">⚙ Local Helper (Optional)</button>
+    <button id="saveProjBtn" title="Save edits &amp; settings (.podcast.json)" disabled>💾 Save</button>
+    <button id="loadProjBtn" title="Load a saved .podcast.json project">📂 Load</button>
     <input id="loadProjInput" type="file" accept=".json,.podcast.json" hidden>
     <button id="helpBtn" title="Volunteer Quick-Start Guide &amp; Shortcuts">? Help</button>
   </header>
@@ -38,7 +40,7 @@
       <div class="import-wrap">
         <div class="import-hero">
           <h1>Edit audio &amp; multicam podcasts cleanly in your browser</h1>
-          <p class="muted">Drop a <strong>RØDECaster Pro II PolyWAV</strong> (14, 16, or 20 ch), multiple mic WAVs, or stereo audio — and optionally add up to <strong>5 camera angles</strong> (Sony FX3, Canon, iPhone, mixed HD/4K). 100% private &amp; local.</p>
+          <p class="muted">Drop a <strong>RØDECaster Pro II PolyWAV</strong> (14, 16, or 20 ch), multiple mic WAVs, or stereo audio — and optionally add up to <strong>5 camera angles</strong>. Includes Clean Limiter, Dutch text-based editing, stereo auto-switch, and show presets.</p>
         </div>
 
         <div class="import-grid">
@@ -71,7 +73,7 @@
           <button id="chooseFilesBtn" class="primary">📁 Choose Audio File(s)</button>
           <button id="chooseCamsBtn">📹 Add Camera Clip(s)</button>
           <button id="loadDemoBtn">🎧 Load Audio Demo</button>
-          <button id="loadMulticamDemoBtn" class="accent2">🎬 Load Multicam Demo (3 Cams)</button>
+          <button id="loadMulticamDemoBtn" class="accent2">🎬 Load Multicam Demo (3 Cams + Dutch Transcript)</button>
         </div>
 
         <div id="importProgress" class="import-progress" hidden>
@@ -96,7 +98,10 @@
               <h2 style="margin:0">Loaded Camera Angles (<span id="camCountLbl">0</span>/5)</h2>
               <div class="muted" style="font-size:12px">Auto-sync aligns every camera's scratch audio to your master track.</div>
             </div>
-            <button id="syncAllBtnStep1" class="accent2">🔄 Sync All Cameras</button>
+            <div class="inline-row">
+              <button id="genProxiesBtn" title="Requires Local Helper (ffmpeg 720p CFR proxies for heavy 4K/VFR footage)" disabled>⚡ Generate 720p Proxies</button>
+              <button id="syncAllBtnStep1" class="accent2">🔄 Sync All Cameras</button>
+            </div>
           </div>
           <div id="camCardsGrid" class="cam-cards-grid"></div>
         </div>
@@ -131,6 +136,7 @@
         <div class="tool-group">
           <button id="undoBtn" title="Undo (⌘Z)" disabled>↶</button>
           <button id="redoBtn" title="Redo (⌘⇧Z)" disabled>↷</button>
+          <button id="transcriptToggleBtn" title="Toggle Dutch Transcript &amp; Captions text-based editor">📝 Transcript</button>
         </div>
 
         <div class="spacer"></div>
@@ -194,7 +200,7 @@
         </label>
       </div>
 
-      <!-- Phase 2: Multicam Monitor & Live 1-5 Switcher Panel -->
+      <!-- Phase 2 & 4: Multicam Monitor, Live 1-5 Switcher & Auto-Switch (Multitrack + Stereo Diarization) -->
       <div id="multicamPanel" class="multicam-panel" hidden>
         <div class="mc-top">
           <div class="mc-pgm-col">
@@ -209,21 +215,25 @@
               <span class="muted" style="font-size:12px">Press <kbd>1</kbd>–<kbd>5</kbd> (or click a camera) while playing or paused to record cuts</span>
               <div class="spacer"></div>
               <button id="syncAllBtn" class="accent2" title="Auto-align all cameras to master audio via waveform correlation">🔄 Auto-Sync All</button>
-              <button id="autoSwitchToggleBtn" title="Automatically switch cameras from RØDECaster mic activity">🤖 Auto-Switch from Mics</button>
+              <button id="autoSwitchToggleBtn" title="Auto-switch cameras from RØDECaster mics OR Stereo speaker diarization">🤖 Auto-Switch</button>
             </div>
             <div id="multiviewGrid" class="multiview-grid"></div>
           </div>
         </div>
 
-        <!-- Collapsible Auto-Switch from Mics Drawer -->
+        <!-- Collapsible 2-Tab Auto-Switch Drawer (Multitrack Mics + Stereo Diarization) -->
         <div id="autoSwitchPanel" class="autoswitch-panel" hidden>
           <div class="autoswitch-head">
-            <strong>🤖 Multitrack Auto-Camera Switching (RØDECaster Mic → Camera)</strong>
+            <div class="seg">
+              <button id="asTabMulti" class="on">🎚 From Multitrack Mics</button>
+              <button id="asTabStereo">🧠 From Stereo Audio (Smart Diarization)</button>
+            </div>
             <div class="spacer"></div>
-            <button id="runAutoSwitchBtn" class="primary">✨ Generate Camera Cuts</button>
             <button id="closeAutoSwitchBtn" aria-label="Close">✕</button>
           </div>
-          <div class="autoswitch-body">
+
+          <!-- Tab A: Multitrack Mic Mapping -->
+          <div id="asMultiPane" class="autoswitch-body">
             <div id="micMapRows" class="mic-map-rows"></div>
             <div class="autoswitch-opts">
               <label class="inline-ctrl"><span class="muted">Wide / Safety Cam</span>
@@ -232,19 +242,75 @@
               <label class="inline-ctrl"><span class="muted">Min Hold (s)</span>
                 <input id="minHoldInput" type="number" min="0.5" max="15" step="0.5" value="2.5" style="width:66px">
               </label>
-              <label class="inline-ctrl"><span class="muted">Activity Threshold (dB)</span>
+              <label class="inline-ctrl"><span class="muted">Threshold (dB)</span>
                 <input id="threshDbInput" type="number" min="-65" max="-15" step="2" value="-42" style="width:66px">
               </label>
               <label class="inline-ctrl"><span class="muted">Overlap → Wide (s)</span>
                 <input id="overlapSecInput" type="number" min="0.3" max="5" step="0.1" value="1.0" style="width:66px">
               </label>
+              <div class="spacer"></div>
+              <button id="runAutoSwitchBtn" class="primary">✨ Generate Camera Cuts</button>
+            </div>
+          </div>
+
+          <!-- Tab B: Phase 4 Smart Stereo Speaker Diarization -->
+          <div id="asStereoPane" class="autoswitch-body" hidden>
+            <div class="autoswitch-opts">
+              <label class="inline-ctrl"><span class="muted">Speakers</span>
+                <select id="stereoNumSpkSel">
+                  <option value="2" selected>2 Speakers</option>
+                  <option value="3">3 Speakers</option>
+                  <option value="4">4 Speakers</option>
+                </select>
+              </label>
+              <label class="chk" title="Correlates subtle camera visual motion with each detected speaker to suggest camera matches">
+                <input type="checkbox" id="motionAssistChk" checked> Visual Motion Assist
+              </label>
+              <button id="runDiarizeBtn" class="accent2">🔍 Analyze Speakers (Stereo)</button>
+              <span id="diarizeStatus" class="muted" style="font-size:12px">Works on any stereo/mono recording — no separate mics required.</span>
+            </div>
+            <div id="stereoSpkRows" class="mic-map-rows"></div>
+            <div id="stereoApplyRow" class="autoswitch-opts" hidden>
+              <label class="inline-ctrl"><span class="muted">Silence → Wide</span>
+                <select id="stereoWideSel"></select>
+              </label>
+              <label class="inline-ctrl"><span class="muted">Min Hold (s)</span>
+                <input id="stereoMinHold" type="number" min="0.5" max="15" step="0.5" value="2.0" style="width:66px">
+              </label>
+              <div class="spacer"></div>
+              <button id="runStereoSwitchBtn" class="primary">✨ Generate Camera Cuts</button>
             </div>
           </div>
         </div>
       </div>
 
+      <!-- Phase 3: Interactive Dutch Transcript & Captions Panel -->
+      <div id="transcriptPanel" class="transcript-panel" hidden>
+        <div class="tr-head">
+          <strong>📝 Transcript &amp; Dutch Captions</strong>
+          <input id="trSearchInput" type="text" placeholder="Search words…" style="width:150px">
+          <button id="trTranscribeBtn" class="accent2" title="Run local Dutch Whisper STT via Local Helper (or import .srt/.vtt/.json)">🎙 Transcribe Dutch</button>
+          <button id="trImportBtn" title="Import .srt, .vtt, or Whisper .json transcript">📂 Import</button>
+          <input id="trImportInput" type="file" accept=".srt,.vtt,.json" hidden>
+          <button id="trCutBtn" class="danger" title="Ripple-cut selected words across all audio tracks &amp; cameras" disabled>✂ Cut Selected Text</button>
+          <div class="spacer"></div>
+          <label class="inline-ctrl"><span class="muted">Style</span>
+            <select id="capStyleSel" aria-label="Caption style">
+              <option value="studio" selected>Studio Clean</option>
+              <option value="bold">Broadcast Bold</option>
+              <option value="minimal">Minimal Subtitle</option>
+            </select>
+          </label>
+          <label class="chk" title="Preview &amp; burn Dutch captions into exported video">
+            <input type="checkbox" id="capBurnChk" checked> Burn Captions
+          </label>
+        </div>
+        <div id="trFillersBar" class="tr-fillers" hidden></div>
+        <div id="trWordsFlow" class="tr-words-flow"></div>
+      </div>
+
       <div class="edit-hint muted" id="editHint">
-        💡 <strong>Tip:</strong> Drag on any waveform to select a region, then press <code>Delete</code> to ripple-cut across all tracks (and cameras), or <code>M</code> to silence a cough on the selected track only. With cameras loaded, press <code>1</code>–<code>5</code> to switch angles live.
+        💡 <strong>Tip:</strong> Drag on any waveform (or select words in <strong>📝 Transcript</strong>) and cut non-destructively across all tracks &amp; cameras. Press <code>M</code> to silence a cough on one mic, or <code>1</code>–<code>5</code> to switch cameras live.
       </div>
 
       <div id="timelineWrap" class="timeline-wrap">
@@ -259,7 +325,6 @@
           </div>
         </div>
 
-        <!-- Camera Cuts Lane (visible when cameras loaded) -->
         <div id="camLaneRow" class="cam-lane-row" hidden>
           <div class="cam-lane-head">
             <span>🎥 Camera Cuts</span>
@@ -330,7 +395,12 @@
 
         <div class="export-controls-col">
           <div class="card">
-            <h3 id="visualCardHeading">Visual Card &amp; Overlays</h3>
+            <div class="card-head">
+              <h3 id="visualCardHeading">Visual Card, Logo &amp; Captions</h3>
+              <select id="exportPresetSel" aria-label="Quick apply show preset" title="Apply a Show Preset">
+                <option value="">⭐ Apply Show Preset…</option>
+              </select>
+            </div>
 
             <div id="cardOnlyBgControls">
               <div class="form-row">
@@ -379,12 +449,18 @@
             </div>
 
             <div class="form-row">
-              <label>Title &amp; Subtitle</label>
+              <label>Title, Subtitle &amp; Dutch Captions</label>
               <input id="exportTitleInput" type="text" placeholder="Episode title…">
-              <input id="exportSubtitleInput" type="text" placeholder="Optional subtitle (e.g. Guest name, date)…">
+              <input id="exportSubtitleInput" type="text" placeholder="Optional subtitle…">
               <div class="inline-row">
-                <label class="chk"><input type="checkbox" id="showTextChk" checked> Show title overlay</label>
-                <label class="chk" id="showWaveWrap"><input type="checkbox" id="showWaveChk" checked> Animated audio waveform</label>
+                <label class="chk"><input type="checkbox" id="showTextChk" checked> Title overlay</label>
+                <label class="chk" id="showWaveWrap"><input type="checkbox" id="showWaveChk" checked> Waveform</label>
+                <label class="chk"><input type="checkbox" id="exportBurnChk" checked> Burn captions</label>
+                <select id="exportCapStyleSel" aria-label="Export caption style">
+                  <option value="studio">Studio Clean</option>
+                  <option value="bold">Broadcast Bold</option>
+                  <option value="minimal">Minimal Subtitle</option>
+                </select>
               </div>
             </div>
           </div>
@@ -397,6 +473,7 @@
                 <select id="mp4ResSel" aria-label="MP4 resolution">
                   <option value="1080">1080p (1920×1080)</option>
                   <option value="720">720p (1280×720) · faster</option>
+                  <option value="2160">4K UHD (3840×2160 · Helper)</option>
                 </select>
               </label>
               <label class="inline-ctrl" id="mcFpsWrap" hidden>
@@ -429,17 +506,73 @@
               <button id="exportMp4Btn" class="primary big-btn">🎬 Export MP4</button>
               <button id="exportWavBtn" class="big-btn">🎵 Export WAV</button>
             </div>
+            <div class="export-sub-btns">
+              <button id="exportHelperBtn" class="accent2" disabled title="Requires Local Helper (fast native ffmpeg 4K/1080p render)">⚡ Native Render (Helper)</button>
+              <button id="exportSrtBtn" title="Download Dutch .srt subtitle file (re-timed to your cuts)">📄 Export .srt</button>
+              <button id="exportVttBtn" title="Download WebVTT .vtt subtitle file">📄 Export .vtt</button>
+            </div>
           </div>
         </div>
       </div>
     </section>
   </main>
 
+  <!-- Show Presets Modal -->
+  <div id="presetsModal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="presetsTitle">
+      <div class="modal-head">
+        <h2 id="presetsTitle">⭐ Reusable Show Presets</h2>
+        <button id="presetsCloseBtn" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-top:0">Save your show's logo, Clean Limiter settings, caption style, camera names, and export defaults so volunteers can pick a show in 1 click.</p>
+        <div class="inline-row" style="margin-bottom:14px">
+          <input id="presetNameInput" type="text" placeholder="New preset name (e.g. Friday Talkshow)…" style="flex:1">
+          <button id="savePresetBtn" class="primary">💾 Save Current as Preset</button>
+        </div>
+        <div id="presetsList" class="presets-list"></div>
+        <div class="inline-row" style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
+          <button id="exportPresetBtn">⬇ Export Selected / Current (.podcast-preset.json)</button>
+          <button id="importPresetBtn">⬆ Import Preset JSON</button>
+          <input id="importPresetInput" type="file" accept=".json,.podcast-preset.json" hidden>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Optional Local Helper Modal -->
+  <div id="helperModal" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helperTitle">
+      <div class="modal-head">
+        <h2 id="helperTitle">⚙ Local Helper (Optional · 127.0.0.1:8789)</h2>
+        <button id="helperCloseBtn" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="helperStatusBox" class="summary-note" style="margin-bottom:14px">Checking http://127.0.0.1:8789 …</div>
+        <p class="muted">Podcast Studio works 100% in your browser without installing anything. Adding the optional local helper unlocks:</p>
+        <ul style="line-height:1.6">
+          <li><strong>720p CFR Proxies:</strong> smooth 5-cam editing for heavy 4K Sony FX3 / Canon / VFR iPhone clips.</li>
+          <li><strong>Local Dutch Speech-to-Text:</strong> runs <code>mlx-whisper</code> (Apple Silicon) or <code>faster-whisper</code> offline on your computer.</li>
+          <li><strong>Fast Native 1080p / 4K Render:</strong> native <code>ffmpeg</code> export with the same transparent Clean Limiter.</li>
+        </ul>
+        <h3>Setup (macOS / Linux / Windows)</h3>
+        <pre class="code-block">1. Unzip Podcast-Studio-Helper-Mac.zip and double-click install.command
+   (or run manually: python3 helper/server.py --port 8789)
+2. Optional Dutch STT:
+   Apple Silicon Mac: pip3 install mlx-whisper
+   Intel / Linux / Win: pip3 install faster-whisper</pre>
+        <div class="inline-row" style="margin-top:12px">
+          <button id="helperReconnectBtn" class="primary">🔄 Check Connection Now</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Volunteer Quick-Start Modal -->
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v2.0 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v3.0 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -447,19 +580,19 @@
           <div class="help-step">
             <span class="step-badge">1</span>
             <div>
-              <strong>Import Audio &amp; Cameras</strong> — Drop your RØDECaster Pro II PolyWAV (or stereo/multi-WAV) plus up to 5 camera angles (MP4/MOV/WebM). Click <strong>Sync All Cameras</strong> to align every camera automatically via waveform correlation.
+              <strong>Import &amp; Sync</strong> — Drop RØDECaster Pro II PolyWAV (or stereo audio) + up to 5 camera clips. Click <strong>Sync All Cameras</strong> for automatic waveform sync (or try the 1-click <strong>Multicam Demo</strong>).
             </div>
           </div>
           <div class="help-step">
             <span class="step-badge">2</span>
             <div>
-              <strong>Clean, Cut &amp; Switch</strong> — Drag on any waveform and press <code>Delete</code> to ripple-cut across all audio tracks and cameras, or <code>M</code> to silence a cough on one mic. Press <code>1</code>–<code>5</code> while playing (or use <strong>Auto-Switch from Mics</strong>) to cut between cameras.
+              <strong>Clean, Cut, Text-Edit &amp; Switch</strong> — Cut waveforms with <code>Delete</code>, silence a cough on one mic with <code>M</code>, or open <strong>📝 Transcript</strong> to highlight blooper words and click <strong>Cut Selected Text</strong>. Switch cameras live with <code>1</code>–<code>5</code>, or use <strong>🤖 Auto-Switch</strong> (Multitrack Mics OR Stereo Smart Diarization).
             </div>
           </div>
           <div class="help-step">
             <span class="step-badge">3</span>
             <div>
-              <strong>Clean Limiter &amp; Export</strong> — By default, Podcast Studio uses a transparent <strong>Clean Lookahead Limiter (-1.0 dBTP)</strong> that keeps voices authentic with zero distortion (use <strong>Match Peak</strong> or the Gain slider if your recording is quiet). Export switched <strong>Multicam MP4</strong>, <strong>Audio-Only Image+Logo MP4</strong>, or <strong>WAV</strong>.
+              <strong>Clean Limiter, Presets &amp; Export</strong> — Transparent <strong>Clean Limiter (-1.0 dBTP)</strong> keeps voices authentic with zero distortion. Apply a <strong>⭐ Show Preset</strong> and export Multicam MP4 (with optional burned Dutch captions), Audio Card MP4, WAV, or <code>.srt</code>/<code>.vtt</code>.
             </div>
           </div>
         </div>

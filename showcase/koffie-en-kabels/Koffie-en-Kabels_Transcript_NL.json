@@ -1,0 +1,670 @@
+{
+  "language": "nl",
+  "words": [
+    {
+      "start": 0.35,
+      "end": 0.71,
+      "text": "Welkom"
+    },
+    {
+      "start": 0.78,
+      "end": 1.081,
+      "text": "terug"
+    },
+    {
+      "start": 1.163,
+      "end": 1.302,
+      "text": "bij"
+    },
+    {
+      "start": 1.395,
+      "end": 1.732,
+      "text": "Koffie"
+    },
+    {
+      "start": 1.79,
+      "end": 1.929,
+      "text": "en"
+    },
+    {
+      "start": 2.01,
+      "end": 2.753,
+      "text": "Kabels!"
+    },
+    {
+      "start": 2.869,
+      "end": 3.357,
+      "text": "Vandaag"
+    },
+    {
+      "start": 3.427,
+      "end": 3.984,
+      "text": "tegenover"
+    },
+    {
+      "start": 4.019,
+      "end": 4.286,
+      "text": "me:"
+    },
+    {
+      "start": 4.53,
+      "end": 5.098,
+      "text": "regisseur"
+    },
+    {
+      "start": 5.191,
+      "end": 5.447,
+      "text": "Noor"
+    },
+    {
+      "start": 5.516,
+      "end": 5.644,
+      "text": "van"
+    },
+    {
+      "start": 5.702,
+      "end": 6.132,
+      "text": "Dijk."
+    },
+    {
+      "start": 6.643,
+      "end": 7.142,
+      "text": "Noor,"
+    },
+    {
+      "start": 7.583,
+      "end": 7.804,
+      "text": "jouw"
+    },
+    {
+      "start": 7.896,
+      "end": 8.187,
+      "text": "nieuwe"
+    },
+    {
+      "start": 8.222,
+      "end": 8.698,
+      "text": "studio"
+    },
+    {
+      "start": 8.767,
+      "end": 9.104,
+      "text": "draait"
+    },
+    {
+      "start": 9.22,
+      "end": 9.708,
+      "text": "helemaal"
+    },
+    {
+      "start": 9.754,
+      "end": 9.835,
+      "text": "op"
+    },
+    {
+      "start": 9.905,
+      "end": 9.998,
+      "text": "één"
+    },
+    {
+      "start": 10.033,
+      "end": 10.706,
+      "text": "knop?"
+    },
+    {
+      "start": 10.962,
+      "end": 11.194,
+      "text": "Nou"
+    },
+    {
+      "start": 11.252,
+      "end": 11.635,
+      "text": "ja,"
+    },
+    {
+      "start": 12.019,
+      "end": 12.436,
+      "text": "bíjna"
+    },
+    {
+      "start": 12.587,
+      "end": 12.785,
+      "text": "één"
+    },
+    {
+      "start": 12.843,
+      "end": 13.365,
+      "text": "knop."
+    },
+    {
+      "start": 13.969,
+      "end": 14.12,
+      "text": "Het"
+    },
+    {
+      "start": 14.166,
+      "end": 14.422,
+      "text": "begon"
+    },
+    {
+      "start": 14.491,
+      "end": 14.863,
+      "text": "eigenlijk"
+    },
+    {
+      "start": 14.909,
+      "end": 15.037,
+      "text": "toen"
+    },
+    {
+      "start": 15.072,
+      "end": 15.13,
+      "text": "ik"
+    },
+    {
+      "start": 15.188,
+      "end": 15.246,
+      "text": "om"
+    },
+    {
+      "start": 15.304,
+      "end": 15.536,
+      "text": "drie"
+    },
+    {
+      "start": 15.56,
+      "end": 15.676,
+      "text": "uur"
+    },
+    {
+      "start": 15.71,
+      "end": 15.757,
+      "text": "'s"
+    },
+    {
+      "start": 15.85,
+      "end": 16.094,
+      "text": "nachts"
+    },
+    {
+      "start": 16.14,
+      "end": 16.326,
+      "text": "mijn"
+    },
+    {
+      "start": 16.395,
+      "end": 16.721,
+      "text": "hele"
+    },
+    {
+      "start": 16.767,
+      "end": 17.162,
+      "text": "tijdlijn"
+    },
+    {
+      "start": 17.22,
+      "end": 17.464,
+      "text": "kwijt"
+    },
+    {
+      "start": 17.51,
+      "end": 17.87,
+      "text": "was,"
+    },
+    {
+      "start": 17.986,
+      "end": 18.125,
+      "text": "en"
+    },
+    {
+      "start": 18.195,
+      "end": 18.648,
+      "text": "dacht:"
+    },
+    {
+      "start": 18.926,
+      "end": 19.112,
+      "text": "dit"
+    },
+    {
+      "start": 19.159,
+      "end": 19.286,
+      "text": "moet"
+    },
+    {
+      "start": 19.333,
+      "end": 19.53,
+      "text": "toch"
+    },
+    {
+      "start": 19.553,
+      "end": 19.89,
+      "text": "gewoon"
+    },
+    {
+      "start": 19.971,
+      "end": 20.865,
+      "text": "automatisch"
+    },
+    {
+      "start": 21.376,
+      "end": 22.061,
+      "text": "kunnen."
+    },
+    {
+      "start": 22.406,
+      "end": 22.557,
+      "text": "Ja"
+    },
+    {
+      "start": 22.615,
+      "end": 22.963,
+      "text": "precies,"
+    },
+    {
+      "start": 22.986,
+      "end": 23.056,
+      "text": "en"
+    },
+    {
+      "start": 23.091,
+      "end": 23.161,
+      "text": "het"
+    },
+    {
+      "start": 23.207,
+      "end": 23.521,
+      "text": "mooiste"
+    },
+    {
+      "start": 23.579,
+      "end": 23.706,
+      "text": "is"
+    },
+    {
+      "start": 23.764,
+      "end": 23.869,
+      "text": "dat"
+    },
+    {
+      "start": 23.927,
+      "end": 23.985,
+      "text": "je"
+    },
+    {
+      "start": 24.043,
+      "end": 24.159,
+      "text": "dan"
+    },
+    {
+      "start": 24.24,
+      "end": 24.322,
+      "text": "in"
+    },
+    {
+      "start": 24.415,
+      "end": 24.693,
+      "text": "vijf"
+    },
+    {
+      "start": 24.751,
+      "end": 25.181,
+      "text": "seconden"
+    },
+    {
+      "start": 25.227,
+      "end": 25.332,
+      "text": "je"
+    },
+    {
+      "start": 25.401,
+      "end": 25.785,
+      "text": "hele"
+    },
+    {
+      "start": 25.866,
+      "end": 26.307,
+      "text": "podc—"
+    },
+    {
+      "start": 26.423,
+      "end": 26.713,
+      "text": "uh,"
+    },
+    {
+      "start": 26.887,
+      "end": 27.096,
+      "text": "wacht"
+    },
+    {
+      "start": 27.143,
+      "end": 27.398,
+      "text": "even,"
+    },
+    {
+      "start": 27.491,
+      "end": 27.607,
+      "text": "ik"
+    },
+    {
+      "start": 27.642,
+      "end": 28.072,
+      "text": "struikel"
+    },
+    {
+      "start": 28.13,
+      "end": 28.687,
+      "text": "helemaal."
+    },
+    {
+      "start": 28.745,
+      "end": 29.0,
+      "text": "Laten"
+    },
+    {
+      "start": 29.035,
+      "end": 29.082,
+      "text": "we"
+    },
+    {
+      "start": 29.117,
+      "end": 29.209,
+      "text": "die"
+    },
+    {
+      "start": 29.244,
+      "end": 29.43,
+      "text": "zin"
+    },
+    {
+      "start": 29.558,
+      "end": 29.929,
+      "text": "opnieuw"
+    },
+    {
+      "start": 29.976,
+      "end": 30.487,
+      "text": "doen."
+    },
+    {
+      "start": 30.93,
+      "end": 31.116,
+      "text": "Het"
+    },
+    {
+      "start": 31.197,
+      "end": 31.603,
+      "text": "mooiste"
+    },
+    {
+      "start": 31.65,
+      "end": 31.801,
+      "text": "is"
+    },
+    {
+      "start": 31.859,
+      "end": 31.963,
+      "text": "dat"
+    },
+    {
+      "start": 32.01,
+      "end": 32.068,
+      "text": "je"
+    },
+    {
+      "start": 32.126,
+      "end": 32.358,
+      "text": "binnen"
+    },
+    {
+      "start": 32.416,
+      "end": 32.695,
+      "text": "vijf"
+    },
+    {
+      "start": 32.764,
+      "end": 33.101,
+      "text": "minuten"
+    },
+    {
+      "start": 33.148,
+      "end": 33.252,
+      "text": "een"
+    },
+    {
+      "start": 33.31,
+      "end": 33.774,
+      "text": "strakke"
+    },
+    {
+      "start": 33.856,
+      "end": 35.156,
+      "text": "multicam-aflevering"
+    },
+    {
+      "start": 35.202,
+      "end": 35.319,
+      "text": "hebt"
+    },
+    {
+      "start": 35.342,
+      "end": 35.992,
+      "text": "staan."
+    },
+    {
+      "start": 36.327,
+      "end": 36.942,
+      "text": "Zeker!"
+    },
+    {
+      "start": 37.546,
+      "end": 37.848,
+      "text": "Zolang"
+    },
+    {
+      "start": 37.918,
+      "end": 38.173,
+      "text": "niemand"
+    },
+    {
+      "start": 38.219,
+      "end": 38.312,
+      "text": "z'n"
+    },
+    {
+      "start": 38.37,
+      "end": 38.928,
+      "text": "espresso"
+    },
+    {
+      "start": 39.044,
+      "end": 39.299,
+      "text": "over"
+    },
+    {
+      "start": 39.322,
+      "end": 39.404,
+      "text": "het"
+    },
+    {
+      "start": 39.462,
+      "end": 39.949,
+      "text": "mengpaneel"
+    },
+    {
+      "start": 40.019,
+      "end": 40.414,
+      "text": "gooit,"
+    },
+    {
+      "start": 40.53,
+      "end": 40.727,
+      "text": "gaat"
+    },
+    {
+      "start": 40.75,
+      "end": 40.832,
+      "text": "het"
+    },
+    {
+      "start": 40.89,
+      "end": 41.354,
+      "text": "verrassend"
+    },
+    {
+      "start": 41.412,
+      "end": 42.086,
+      "text": "soepel."
+    },
+    {
+      "start": 41.879,
+      "end": 42.889,
+      "text": "Haha,"
+    },
+    {
+      "start": 42.216,
+      "end": 42.611,
+      "text": "Haha,"
+    },
+    {
+      "start": 42.785,
+      "end": 43.04,
+      "text": "hé,"
+    },
+    {
+      "start": 43.04,
+      "end": 43.156,
+      "text": "en"
+    },
+    {
+      "start": 43.11,
+      "end": 43.284,
+      "text": "dat"
+    },
+    {
+      "start": 43.214,
+      "end": 43.307,
+      "text": "de"
+    },
+    {
+      "start": 43.331,
+      "end": 43.458,
+      "text": "was"
+    },
+    {
+      "start": 43.377,
+      "end": 43.737,
+      "text": "hele"
+    },
+    {
+      "start": 43.54,
+      "end": 43.644,
+      "text": "één"
+    },
+    {
+      "start": 43.702,
+      "end": 44.143,
+      "text": "keer,"
+    },
+    {
+      "start": 43.783,
+      "end": 44.282,
+      "text": "opname"
+    },
+    {
+      "start": 44.294,
+      "end": 44.422,
+      "text": "in"
+    },
+    {
+      "start": 44.352,
+      "end": 44.619,
+      "text": "rook"
+    },
+    {
+      "start": 44.48,
+      "end": 46.488,
+      "text": "tweeduizendvierentwintig!"
+    },
+    {
+      "start": 44.677,
+      "end": 44.781,
+      "text": "naar"
+    },
+    {
+      "start": 44.84,
+      "end": 45.826,
+      "text": "havermelk!"
+    },
+    {
+      "start": 46.838,
+      "end": 47.302,
+      "text": "Haha,"
+    },
+    {
+      "start": 47.453,
+      "end": 47.744,
+      "text": "eerlijk"
+    },
+    {
+      "start": 47.79,
+      "end": 48.231,
+      "text": "punt."
+    },
+    {
+      "start": 48.475,
+      "end": 49.311,
+      "text": "Luisteraars,"
+    },
+    {
+      "start": 49.439,
+      "end": 49.729,
+      "text": "blijf"
+    },
+    {
+      "start": 49.81,
+      "end": 50.228,
+      "text": "hangen,"
+    },
+    {
+      "start": 50.472,
+      "end": 50.658,
+      "text": "want"
+    },
+    {
+      "start": 50.704,
+      "end": 50.774,
+      "text": "we"
+    },
+    {
+      "start": 50.82,
+      "end": 51.006,
+      "text": "gaan"
+    },
+    {
+      "start": 51.064,
+      "end": 51.122,
+      "text": "er"
+    },
+    {
+      "start": 51.203,
+      "end": 51.459,
+      "text": "zo"
+    },
+    {
+      "start": 51.54,
+      "end": 51.784,
+      "text": "dieper"
+    },
+    {
+      "start": 51.819,
+      "end": 51.946,
+      "text": "op"
+    },
+    {
+      "start": 52.039,
+      "end": 52.55,
+      "text": "in!"
+    }
+  ]
+}

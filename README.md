@@ -1,26 +1,32 @@
-# Podcast Studio (`v2.0`)
+# Podcast Studio (v3.0)
 
-A volunteer-friendly, 100% client-side browser PWA for editing **RØDECaster Pro II** multitrack audio and **Multicam Video** podcasts — with a transparent **Clean Lookahead Limiter**, waveform **Auto-Sync**, live **`1`–`5` switching**, **Auto-Switch from Mics**, and client-side **Multicam MP4 / Audio Card MP4 / WAV** export.
+Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
 
-## What's New in `v2.0` (Phase 2)
+## What's New in v3.0 (Phases 3 & 4)
+- **Clean Transparent Limiter (Default):** `-1.0 dBTP` 8 ms lookahead brickwall true-peak limiter with optional 80 Hz HPF — bit-transparent below ceiling, zero hard clipping, no aggressive loudness distortion in both browser and local helper renders.
+- **Text-Based Editing & Dutch Captions (Phase 3):**
+  - Collapsible **📝 Transcript & Dutch Captions** panel with clickable word-level transcript, live playback highlight, inline Dutch spelling edit (double-click), and detected filler/blooper quick-select chips.
+  - Highlight words and click **✂ Cut Selected Text** to create synced non-destructive ripple cuts across all audio tracks AND the Camera Cuts lane (with full Undo/Redo).
+  - Automatic Dutch caption cue grouping (timestamps shift automatically on ripple cuts), 3 caption styles (`Studio Clean`, `Broadcast Bold`, `Minimal Subtitle`), live Program Monitor preview, burned-in MP4 export, and **Export `.srt` / `.vtt`**.
+  - Both Audio-Only Demo and 3-Camera Multicam Demo include a built-in Dutch word-level transcript so volunteers can test immediately in 1 click.
+- **Optional Local Mac Helper (Phase 3 — `http://127.0.0.1:8789`):**
+  - Self-contained Apple-Silicon-native Mac companion (`dist/Podcast-Studio-Helper-Mac.zip`) using a `RunAtLoad: false` LaunchAgent (`com.lucascasca.podcaststudiohelper.plist`) and pure Python 3 stdlib + `ffmpeg`.
+  - Enables **⚡ Generate 720p Proxies**, **🎙 Offline Dutch Whisper Transcription** (`mlx-whisper` / `faster-whisper` / `whisper` CLI), and **⚡ Fast Native 4K/1080p Render** (with Clean Limiter & caption burn-in).
+  - 100% optional: when offline, Podcast Studio works completely in the browser with zero console errors.
+- **Smart Stereo-Only Auto-Camera Switching (Phase 4):**
+  - Pure-JS spectral voiceprint speaker diarization (`Speaker A`, `Speaker B`, etc.) for volunteers who only have a single stereo/mono audio file, with optional **Visual Motion Assist**, **🔊 Listen** 2-second speaker preview clips, and 1-click **Generate Camera Cuts**.
+- **Reusable Show Presets (Phase 4):**
+  - Save & apply full show configurations (logo, layout, Clean Limiter settings, caption style, camera names, speaker/mic mappings, resolution) via `localStorage` and portable `.podcast-preset.json` files. Ships with built-in `"Studio Talkshow (1080p · Clean Limiter)"`.
+- **Backwards-Compatible `.podcast.json` (`podcast-studio-v3`):** Opens `v1`, `v2`, and `v3` project files seamlessly.
 
-### 1. Transparent Clean Limiter (Default Master Dynamics)
-- Replaced aggressive auto-loudness / speech-leveler with a **transparent 8 ms lookahead brickwall true-peak limiter (`-1.0 dBTP`)** using smooth pre-attack gain ramps and 150 ms release — leaving low-level inputs 100% bit-transparent and authentic with zero hard clipping or distortion.
-- Includes clean **Gain** trim (`-12` to `+18 dB`), 1-click **Match Peak**, configurable ceiling (`-0.5` / `-1.0` / `-2.0 dBTP`), **80 Hz HPF**, live **Peak / Gain Reduction / LUFS** metering, and opt-in `Gentle Peak Normalize` or `LUFS Target` modes (capped at `+12 dB` max boost).
+## Offline & Helper Kits
+- **Offline Browser Kit:** `dist/Podcast Studio.html` (open directly in Chrome/Edge — no internet required)
+- **Mac Local Helper Installer:** `dist/Podcast-Studio-Helper-Mac.zip` (see `helper/README.md`)
 
-### 2. Multicam Video Sync, Live `1`–`5` Switching & Auto-Switch from Mics
-- **Up to 5 Camera Angles:** Drop mixed HD/4K MP4, MOV, or WebM clips (Sony FX3, Canon, iPhone) with per-camera `Cover`/`Fit` 16:9 framing.
-- **Automatic Audio-Waveform Sync:** Two-stage cross-correlation (200 Hz envelope + 4 kHz fine waveform) aligns every camera's scratch audio to the master track (positive or negative offsets), plus manual `-100ms`/`-1f`/`+1f`/`+100ms` nudge and **"🔊 Check Sync"** by ear.
-- **Live Multicam Monitor & `1`–`5` Switching:** Program Monitor + synced Multiview Grid with red tally border; press `1`–`5` while playing or paused to record cuts onto the editable **Camera Cuts** lane (which ripples automatically in lockstep with audio ripple cuts).
-- **Multitrack Auto-Switch from Mics:** Assign RØDECaster mics to cameras + Wide safety cam, with configurable **Min Hold** (default `2.5 s`), **Activity Threshold**, and **Overlap → Wide** detection.
-- **Client-Side Multicam MP4 Export:** Switched 720p/1080p @ 24/25/30 fps H.264 + AAC/Opus MP4 with optional corner logo & title overlay and clean-limited master audio.
-- **1-Click Multicam Demo:** Synthesizes 3 offset camera MP4s + 16-ch RØDECaster audio in-browser to test Auto-Sync, Auto-Switch, live `1`–`5`, and Multicam MP4 export immediately.
-
-## Local & Live Testing
+## Verification
 ```bash
-node test-unit.js          # 11 pure-JS unit tests (PolyWAV, Clean Limiter, Sync, Auto-Switch, v1/v2 JSON)
-python3 test-e2e.py        # 11 Playwright + ffprobe/ffmpeg e2e checks (local)
-python3 test-e2e.py --url https://kmhkasper-boop.github.io/podcast-studio/  # Live verification
+node test-unit.js          # 14/14 pure-JS DSP, transcript, diarization, preset & schema tests
+python3 test-e2e.py        # Full Playwright + ffprobe/ffmpeg E2E verification
 ```

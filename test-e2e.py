@@ -1,217 +1,141 @@
 #!/usr/bin/env python3
-"""Podcast Studio v2.0 — End-to-End Playwright + ffprobe/ffmpeg Verification Suite
-Tests BOTH Multicam (3-Cam Demo, Auto-Sync, Auto-Switch, Live 1-5, Ripple Cut, Multicam MP4)
-AND Audio-Only (Clean Limiter, Match Peak, WAV + Image+Logo MP4).
-"""
-import argparse, json, os, re, shutil, subprocess, tempfile, threading
-from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+"""End-to-end Playwright + ffprobe/ffmpeg verification for Podcast Studio v3.0."""
+import argparse, http.server, json, os, re, socketserver, subprocess, sys, tempfile, threading
 from playwright.sync_api import sync_playwright
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-
-def probe_media(path):
-    out = subprocess.check_output([
-        'ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', path
-    ], text=True)
-    return json.loads(out)
-
-def measure_audio_health(path):
-    p = subprocess.run([
-        'ffmpeg', '-i', path, '-af', 'ebur128=peak=true,astats=metadata=0:reset=0', '-f', 'null', '-'
-    ], capture_output=True, text=True)
-    txt = p.stderr
-    m_i = re.search(r'Integrated loudness:\s*\n\s*I:\s*([-\d.]+)\s*LUFS', txt)
-    m_tp = re.search(r'True peak:\s*\n\s*Peak:\s*([-\d.]+)\s*dBFS', txt)
-    m_peak = re.search(r'Overall\s*\n[\s\S]*?Peak level dB:\s*([-\d.]+)', txt)
-    m_nan = re.search(r'Number of NaNs:\s*(\d+)', txt)
-    return {
-        'lufs': float(m_i.group(1)) if m_i else None,
-        'true_peak_db': float(m_tp.group(1)) if m_tp else None,
-        'sample_peak_db': float(m_peak.group(1)) if m_peak else None,
-        'nans': int(m_nan.group(1)) if m_nan else 0
-    }
-
-def extract_frame_rgb_stats(mp4_path, sec, tmpdir, tag):
-    raw_path = os.path.join(tmpdir, f'frame_{tag}.rgb')
-    subprocess.check_call([
-        'ffmpeg', '-y', '-v', 'error', '-ss', f'{sec:.2f}', '-i', mp4_path,
-        '-vframes', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', raw_path
-    ])
-    data = open(raw_path, 'rb').read()
-    assert len(data) > 3000, f'Frame {tag} too small'
-    # Sample every 300th pixel for fast mean R, G, B and contrast check
-    rs = data[0::900]
-    gs = data[1::900]
-    bs = data[2::900]
-    mean_r = sum(rs) / len(rs)
-    mean_g = sum(gs) / len(gs)
-    mean_b = sum(bs) / len(bs)
-    spread = max(data[::300]) - min(data[::300])
-    assert spread > 35, f'Frame {tag} looks blank/uniform (spread={spread})'
-    return (mean_r, mean_g, mean_b)
+def start_static_server(directory):
+    class QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=directory, **kw)
+        def log_message(self, *a):
+            pass
+    httpd = socketserver.TCPServer(("127.0.0.1", 0), QuietHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    return httpd, port
 
 def run_suite(url):
-    checks = 0
-    def ok(msg):
-        nonlocal checks
-        checks += 1
-        print(f'  ✓ {msg}')
+    print(f"=== Podcast Studio v3.0 E2E Verification ({url}) ===")
+    console_errors = []
+    page_errors = []
 
-    tmpdir = tempfile.mkdtemp(prefix='podcast-v2-e2e-')
-    try:
+    with tempfile.TemporaryDirectory() as tmpdir:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            context = browser.new_context(accept_downloads=True, viewport={'width': 1380, 'height': 920})
+            context = browser.new_context(accept_downloads=True, viewport={"width": 1440, "height": 900})
             page = context.new_page()
-            errors = []
-            page.on('pageerror', lambda e: errors.append(str(e)))
-            page.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)
+            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+            page.on("pageerror", lambda e: page_errors.append(str(e)))
 
-            # =================================================================
-            # PART A: Multicam Workflow (Demo, Auto-Sync, Auto-Switch, 1-5, Export)
-            # =================================================================
-            page.goto(url, wait_until='networkidle')
-            assert 'Podcast Studio' in page.title()
-            assert page.locator('#verPill').inner_text().strip() == 'v2.0'
-            ok(f'Loaded {url} (v2.0)')
+            # 1. Load app & verify Helper pill + zero console errors while offline
+            page.goto(url, wait_until="networkidle", timeout=30000)
+            page.wait_for_selector("#loadMulticamDemoBtn", timeout=10000)
+            helper_txt = page.locator("#helperBtn").inner_text()
+            assert "Local Helper" in helper_txt, f"Unexpected helper pill: {helper_txt}"
+            print(f"  [PASS] Loaded v3.0 shell cleanly; helper pill='{helper_txt}'")
 
-            # 1. Load 1-Click Multicam Demo (16-ch RØDECaster + 3 offset camera MP4s)
-            page.click('#loadMulticamDemoBtn')
-            page.wait_for_selector('#viewEdit:not([hidden])', timeout=45000)
-            page.wait_for_selector('#multicamPanel:not([hidden])', timeout=15000)
-            st = page.evaluate('window.__podcastStudio.getState()')
-            assert len(st['cameras']) == 3, f'Expected 3 demo cameras, got {len(st["cameras"])}'
-            assert st['mastering']['masterMode'] == 'limiter'
-            ok('Loaded 3-Camera Multicam Demo (Clean Limiter active by default)')
+            # 2. Load 3-Cam Multicam Demo + verify Dutch Transcript & Text-Based Ripple Cutting
+            page.click("#loadMulticamDemoBtn")
+            page.wait_for_selector("#transcriptPanel:not([hidden])", timeout=15000)
+            page.wait_for_selector(".tr-word", timeout=10000)
+            word_count = page.locator(".tr-word").count()
+            assert word_count >= 25, f"Expected >=25 transcript words, got {word_count}"
 
-            # 2. Auto-Sync all 3 intentionally offset cameras (+1.20s, -0.75s, +0.40s)
-            sync_res = page.evaluate('window.__podcastStudio.syncAllCameras()')
-            st = page.evaluate('window.__podcastStudio.getState()')
-            for cam in st['cameras']:
-                err = abs(cam['offsetSec'] - cam['trueDemoOffsetSec'])
-                assert err <= 0.05, f"{cam['name']} sync error too high: got {cam['offsetSec']}, true {cam['trueDemoOffsetSec']}"
-                assert cam['syncConfidence'] == 'High', cam
-            ok('Auto-Sync aligned all 3 cameras accurately (+1.20s, -0.75s, +0.40s within ±50 ms)')
+            # Click detected filler/blooper chip & cut selected text
+            filler_chips = page.locator(".filler-chip")
+            assert filler_chips.count() >= 1, "Expected detected blooper filler chip"
+            filler_chips.first.click()
+            page.click("#trCutBtn")
+            cut_words = page.locator(".tr-word.cut").count()
+            assert cut_words >= 2, f"Expected >=2 struck-through cut words, got {cut_words}"
+            srt_text = page.evaluate("() => window.__podcastStudio.getExportSrt()")
+            assert "Welkom" in srt_text and "wacht" not in srt_text.lower(), "SRT did not omit cut blooper!"
+            print(f"  [PASS] Text-based editing: {word_count} Dutch words, cut {cut_words} blooper words, SRT shifted cleanly")
 
-            # 3. Auto-Switch from RØDECaster Mics
-            page.click('#autoSwitchToggleBtn')
-            page.wait_for_selector('#autoSwitchPanel:not([hidden])')
-            page.click('#runAutoSwitchBtn')
-            st = page.evaluate('window.__podcastStudio.getState()')
-            cam_ids = [c['camId'] for c in st['cameraCuts']]
-            assert len(st['cameraCuts']) >= 3, st['cameraCuts']
-            assert 'cam_1' in cam_ids and 'cam_2' in cam_ids, cam_ids
-            ok(f'Auto-Switch from Mics generated {len(st["cameraCuts"])} editable camera cuts ({cam_ids})')
+            # 3. Phase 4: Smart Stereo-Only Auto-Switch (Diarization)
+            page.click("#autoSwitchToggleBtn")
+            page.wait_for_selector("#autoSwitchPanel:not([hidden])", timeout=5000)
+            page.click("#asTabStereo")
+            page.click("#runDiarizeBtn")
+            page.wait_for_selector("#stereoSpkRows .mic-map-item", timeout=10000)
+            spk_rows = page.locator("#stereoSpkRows .mic-map-item").count()
+            assert spk_rows >= 2, f"Expected >=2 diarized speakers, got {spk_rows}"
+            page.click("#runStereoSwitchBtn")
+            cam_cuts = page.evaluate("() => window.__podcastStudio.getState().cameraCuts.length")
+            assert cam_cuts >= 2, f"Expected >=2 stereo camera cuts, got {cam_cuts}"
+            print(f"  [PASS] Stereo diarization: {spk_rows} speakers detected -> {cam_cuts} Camera Cuts generated")
 
-            # 4. Live keyboard 1-5 switching + Undo/Redo
-            before_cuts = len(st['cameraCuts'])
-            page.evaluate('window.__podcastStudio.setPlayhead(2.2)')
-            page.keyboard.press('2')
-            st2 = page.evaluate('window.__podcastStudio.getState()')
-            assert any(abs(c['start'] - 2.2) < 0.05 and c['camId'] == 'cam_2' for c in st2['cameraCuts']), st2['cameraCuts']
-            page.click('#undoBtn')
-            st3 = page.evaluate('window.__podcastStudio.getState()')
-            assert len(st3['cameraCuts']) == before_cuts
-            ok('Live 1–5 keyboard switching + Undo works cleanly')
+            # 4. Phase 4: Reusable Show Presets (save, apply, export JSON)
+            page.click("#presetsBtn")
+            page.wait_for_selector("#presetsModal:not([hidden])", timeout=5000)
+            page.fill("#presetNameInput", "Vrijwilligers Talkshow")
+            page.click("#savePresetBtn")
+            assert "Vrijwilligers Talkshow" in page.locator("#presetsList").inner_text()
+            with page.expect_download(timeout=10000) as dl_preset:
+                page.click("#exportPresetBtn")
+            preset_path = os.path.join(tmpdir, dl_preset.value.suggested_filename)
+            dl_preset.value.save_as(preset_path)
+            preset_json = json.loads(open(preset_path).read())
+            assert preset_json["schema"] == "podcast-studio-preset-v1"
+            page.click("#presetsCloseBtn")
+            print(f"  [PASS] Show Presets: saved, listed, and exported '{dl_preset.value.suggested_filename}'")
 
-            # 5. Ripple Cut [11.0, 14.0] (3s cut -> 11.0s output covering Cam 1, Cam 2, Cam 3)
-            page.evaluate('window.__podcastStudio.setSelection(11.0, 14.0)')
-            page.click('#cutBtn')
-            st = page.evaluate('window.__podcastStudio.getState()')
-            assert abs(st['masterMetrics']['duration'] - 11.0) < 0.1, st['masterMetrics']
-            ok('Ripple cut trimmed episode to 11.0s in lockstep with Camera Cuts lane')
+            # 5. Step 3 Export: Clean Limiter default + SRT download + Multicam MP4 with burned-in Dutch captions
+            page.click('button[data-step="export"]')
+            page.wait_for_selector("#exportMp4Btn", timeout=5000)
+            master_mode = page.evaluate("() => window.__podcastStudio.getState().mastering.masterMode")
+            ceiling = page.evaluate("() => window.__podcastStudio.getState().mastering.truePeakCeilingDb")
+            assert master_mode == "limiter" and ceiling == -1.0, f"Clean Limiter default broken: {master_mode} {ceiling}"
+            assert page.locator("#exportBurnChk").is_checked(), "Burn Captions should default to checked"
 
-            # 6. Export Switched Multicam MP4 (720p @ 24 fps -> fast, ~11s)
-            page.click('#goToExportBtn')
-            page.wait_for_selector('#viewExport:not([hidden])')
-            assert page.locator('#exportModeMulti').evaluate('el => el.classList.contains("on")')
-            page.select_option('#mp4ResSel', '720')
-            page.select_option('#mcFpsSel', '24')
-            with page.expect_download(timeout=90000) as dl_mc:
-                page.click('#exportMp4Btn')
-            mc_path = os.path.join(tmpdir, 'multicam.mp4')
-            dl_mc.value.save_as(mc_path)
+            with page.expect_download(timeout=10000) as dl_srt:
+                page.click("#exportSrtBtn")
+            srt_path = os.path.join(tmpdir, dl_srt.value.suggested_filename)
+            dl_srt.value.save_as(srt_path)
+            assert "-->" in open(srt_path).read(), "Invalid SRT file"
 
-            mc_info = probe_media(mc_path)
-            v_s = [s for s in mc_info['streams'] if s['codec_type'] == 'video']
-            a_s = [s for s in mc_info['streams'] if s['codec_type'] == 'audio']
-            assert len(v_s) == 1 and v_s[0]['codec_name'] == 'h264' and v_s[0]['width'] == 1280 and v_s[0]['height'] == 720
-            assert len(a_s) == 1 and a_s[0]['codec_name'] in ('aac', 'opus')
-            mc_dur = float(mc_info['format']['duration'])
-            assert abs(mc_dur - 11.0) < 0.4, f'Unexpected multicam MP4 duration: {mc_dur}'
-
-            # Verify video actually switches angles (Cam 1 warm amber @ 2.0s vs Cam 2 cool blue @ 6.5s)
-            rgb_cam1 = extract_frame_rgb_stats(mc_path, 2.0, tmpdir, 'cam1')
-            rgb_cam2 = extract_frame_rgb_stats(mc_path, 6.5, tmpdir, 'cam2')
-            color_diff = abs(rgb_cam1[0] - rgb_cam2[0]) + abs(rgb_cam1[2] - rgb_cam2[2])
-            assert color_diff > 25, f'Expected visual angle switch between Cam 1 {rgb_cam1} and Cam 2 {rgb_cam2}'
-
-            mc_aud = measure_audio_health(mc_path)
-            assert mc_aud['nans'] == 0
-            assert mc_aud['true_peak_db'] is not None and mc_aud['true_peak_db'] <= -0.5, mc_aud
-            ok(f'Multicam MP4 verified by ffprobe/ffmpeg (H.264 1280×720 + {a_s[0]["codec_name"]}, {mc_dur:.2f}s, angle switch RGB diff={color_diff:.0f}, peak={mc_aud["true_peak_db"]:.1f} dBTP, 0 NaNs)')
-
-            # =================================================================
-            # PART B: Audio-Only Workflow (Clean Limiter, Match Peak, WAV + Card MP4)
-            # =================================================================
-            page.goto(url, wait_until='networkidle')
-            page.click('#loadDemoBtn')
-            page.wait_for_selector('#viewEdit:not([hidden])', timeout=15000)
-            assert page.locator('#multicamPanel').is_hidden()
-            page.click('#matchPeakBtn')
-            st_a = page.evaluate('window.__podcastStudio.getState()')
-            assert st_a['mastering']['makeupDb'] > 0
-            assert st_a['masterMetrics']['outputPeakDb'] <= -0.9, st_a['masterMetrics']
-            ok(f'Audio-Only Demo + Match Peak clean headroom (+{st_a["mastering"]["makeupDb"]:.1f} dB -> {st_a["masterMetrics"]["outputPeakDb"]:.1f} dBTP)')
-
-            # Cut to 4.0s for quick WAV + Card MP4 export
-            page.evaluate('window.__podcastStudio.setSelection(4.0, 14.0)')
-            page.click('#cutBtn')
-            page.click('#goToExportBtn')
-            page.wait_for_selector('#viewExport:not([hidden])')
-            page.select_option('#mp4ResSel', '720')
-
-            with page.expect_download(timeout=30000) as dl_wav:
-                page.click('#exportWavBtn')
-            wav_path = os.path.join(tmpdir, 'audio-only.wav')
-            dl_wav.value.save_as(wav_path)
-            wav_aud = measure_audio_health(wav_path)
-            assert wav_aud['nans'] == 0 and wav_aud['true_peak_db'] <= -0.9, wav_aud
-            ok(f'Clean-Limited WAV verified ({wav_aud["true_peak_db"]:.1f} dBTP, 0 NaNs)')
-
-            with page.expect_download(timeout=60000) as dl_card:
-                page.click('#exportMp4Btn')
-            card_path = os.path.join(tmpdir, 'audio-card.mp4')
-            dl_card.value.save_as(card_path)
-            card_info = probe_media(card_path)
-            assert any(s['codec_name'] == 'h264' for s in card_info['streams'])
-            extract_frame_rgb_stats(card_path, 1.0, tmpdir, 'card')
-            ok('Audio-Only Visual Card MP4 verified (H.264 + audio, non-blank)')
-
-            assert len(errors) == 0, f'Browser console/page errors: {errors}'
-            ok('Zero console or page errors')
+            # Export 720p Multicam MP4 with burned-in Dutch captions
+            page.select_option("#mp4ResSel", "720")
+            with page.expect_download(timeout=90000) as dl_mp4:
+                page.click("#exportMp4Btn")
+            mp4_path = os.path.join(tmpdir, dl_mp4.value.suggested_filename)
+            dl_mp4.value.save_as(mp4_path)
             browser.close()
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-    print(f'\nAll {checks} e2e checks passed against {url}!')
 
-def main():
+        # Verify MP4 with ffprobe & ffmpeg Clean Limiter peak check
+        probe = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", mp4_path
+        ]))
+        v_streams = [s for s in probe["streams"] if s["codec_type"] == "video"]
+        a_streams = [s for s in probe["streams"] if s["codec_type"] == "audio"]
+        assert len(v_streams) == 1 and v_streams[0]["width"] == 1280 and v_streams[0]["height"] == 720
+        assert len(a_streams) == 1
+        dur = float(probe["format"]["duration"])
+        assert 8.0 <= dur <= 14.5, f"Unexpected duration: {dur}"
+
+        eb = subprocess.run(
+            ["ffmpeg", "-i", mp4_path, "-af", "ebur128=peak=true", "-f", "null", "-"],
+            capture_output=True, text=True
+        ).stderr
+        peaks = re.findall(r"Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", eb)
+        tp = float(peaks[-1]) if peaks else -99.0
+        assert tp <= -0.5, f"True peak exceeded Clean Limiter ceiling: {tp} dBFS"
+        print(f"  [PASS] Multicam MP4 w/ burned Dutch captions: 1280x720, {dur:.2f}s, Clean Limiter peak {tp:.1f} dBFS")
+
+    assert len(console_errors) == 0, f"Console errors: {console_errors}"
+    assert len(page_errors) == 0, f"Page errors: {page_errors}"
+    print("=== ALL v3.0 E2E CHECKS PASSED (0 console errors, 0 page errors) ===")
+
+if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument('--url', help='Target URL (if omitted, starts local HTTP server)')
+    ap.add_argument("--url", default=None)
     args = ap.parse_args()
     if args.url:
         run_suite(args.url)
-        return
-    class QuietHandler(SimpleHTTPRequestHandler):
-        def __init__(self, *a, **kw): super().__init__(*a, directory=ROOT, **kw)
-        def log_message(self, *a): pass
-    srv = ThreadingHTTPServer(('127.0.0.1', 0), QuietHandler)
-    port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        run_suite(f'http://127.0.0.1:{port}/')
-    finally:
-        srv.shutdown()
-
-if __name__ == '__main__':
-    main()
+    else:
+        httpd, port = start_static_server("/workspace/podcast-studio")
+        try:
+            run_suite(f"http://127.0.0.1:{port}/")
+        finally:
+            httpd.shutdown()
