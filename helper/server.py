@@ -11,9 +11,9 @@ import argparse, json, math, os, platform, shutil, subprocess, sys, tempfile, tr
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 ALLOWED_ORIGINS = (
     "https://kmhkasper-boop.github.io",
     "http://127.0.0.1",
@@ -131,6 +131,26 @@ def run_local_whisper(audio_path, language="nl"):
         "installHint": "Install local Dutch Whisper with: pip3 install mlx-whisper (Apple Silicon Mac) or pip3 install faster-whisper (Intel/Windows/Linux)"
     }
 
+
+def has_videotoolbox():
+    if platform.system() != "Darwin" or not has_tool("ffmpeg"):
+        return False
+    try:
+        out = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True, stderr=subprocess.DEVNULL)
+        return "h264_videotoolbox" in out
+    except Exception:
+        return False
+
+def get_proxy_cache_dir():
+    d = os.path.expanduser("~/Library/Caches/PodcastStudioHelper/proxies") if platform.system() == "Darwin" else os.path.join(tempfile.gettempdir(), "PodcastStudioHelper-proxies")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def video_enc_args(crf=22, bitrate="8M"):
+    if has_videotoolbox():
+        return ["-c:v", "h264_videotoolbox", "-b:v", bitrate, "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+
 class HelperHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -191,8 +211,19 @@ class HelperHandler(BaseHTTPRequestHandler):
                 "ffprobe": has_tool("ffprobe"),
                 "sttBackends": detect_stt_backends(),
                 "defaultLanguage": "nl",
+                "videoToolbox": has_videotoolbox(),
+                "localFolderMode": True,
             })
             return
+        if path == "/api/proxy-file":
+            qs = parse_qs(urlparse(self.path).query)
+            name = os.path.basename((qs.get("name") or [""])[0])
+            if not name or ".." in name:
+                return self._send_json(400, {"ok": False, "error": "Invalid proxy name"})
+            p = os.path.join(get_proxy_cache_dir(), name)
+            if not os.path.isfile(p):
+                return self._send_json(404, {"ok": False, "error": "Proxy not found"})
+            return self._send_file(p, "video/mp4", name)
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self):
@@ -204,6 +235,10 @@ class HelperHandler(BaseHTTPRequestHandler):
                 self._handle_transcribe()
             elif path == "/api/render":
                 self._handle_render()
+            elif path == "/api/proxy-local":
+                self._handle_proxy_local()
+            elif path == "/api/render-local":
+                self._handle_render_local()
             else:
                 self._send_json(404, {"ok": False, "error": "Not found"})
         except Exception as e:
@@ -356,6 +391,108 @@ class HelperHandler(BaseHTTPRequestHandler):
             self._send_file(out_path, "video/mp4", "podcast-native.mp4")
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def _read_json_body(self):
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(n) if n > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def _handle_proxy_local(self):
+        if not has_tool("ffmpeg"):
+            return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
+        body = self._read_json_body()
+        folder = os.path.expanduser(str(body.get("folderPath") or "")).strip()
+        files = body.get("files") or []
+        single = os.path.expanduser(str(body.get("filePath") or "")).strip()
+        targets = []
+        if single and os.path.isfile(single):
+            targets.append(single)
+        elif folder and os.path.isdir(folder):
+            if files:
+                for fn in files:
+                    p = os.path.join(folder, os.path.basename(fn))
+                    if os.path.isfile(p):
+                        targets.append(p)
+            else:
+                for fn in sorted(os.listdir(folder)):
+                    if fn.lower().endswith((".mp4", ".mov", ".m4v", ".webm")):
+                        targets.append(os.path.join(folder, fn))
+        if not targets:
+            return self._send_json(400, {"ok": False, "error": "No valid local video files found"})
+
+        cache_dir = get_proxy_cache_dir()
+        out_items = []
+        for src in targets[:5]:
+            base = os.path.splitext(os.path.basename(src))[0]
+            proxy_name = f"{base}_720p_proxy.mp4"
+            out_path = os.path.join(cache_dir, proxy_name)
+            cmd = [
+                "ffmpeg", "-y", "-v", "error", "-i", src,
+                "-vf", "scale=-2:720", "-r", "30",
+                *video_enc_args(crf=23, bitrate="4M"),
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                out_path,
+            ]
+            subprocess.check_call(cmd)
+            out_items.append({
+                "source": os.path.basename(src),
+                "proxyName": proxy_name,
+                "proxyUrl": f"/api/proxy-file?name={quote(proxy_name)}",
+                "bytes": os.path.getsize(out_path),
+            })
+        self._send_json(200, {"ok": True, "cacheDir": cache_dir, "proxies": out_items})
+
+    def _handle_render_local(self):
+        if not has_tool("ffmpeg"):
+            return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
+        body = self._read_json_body()
+        folder = os.path.expanduser(str(body.get("folderPath") or "")).strip()
+        plan = body.get("editPlan") or {}
+        audio_file = os.path.join(folder, os.path.basename(plan.get("audioFile", ""))) if folder and plan.get("audioFile") else os.path.expanduser(str(body.get("audioPath") or ""))
+        video_file = os.path.join(folder, os.path.basename(plan.get("videoFile", ""))) if folder and plan.get("videoFile") else os.path.expanduser(str(body.get("videoPath") or ""))
+        out_path = os.path.expanduser(str(body.get("outputPath") or "")).strip() or os.path.join(folder or tempfile.gettempdir(), "Podcast-Studio-Export.mp4")
+
+        if not audio_file or not os.path.isfile(audio_file):
+            return self._send_json(400, {"ok": False, "error": "Master audio file not found on disk"})
+
+        res_h = int(plan.get("resolution", 1080))
+        W, H = (3840, 2160) if res_h >= 2160 else ((1920, 1080) if res_h >= 1080 else (1280, 720))
+        fps = int(plan.get("fps", 25))
+        ceiling_db = float(plan.get("ceilingDb", -1.0))
+        highpass80 = plan.get("highPass80", True) is not False
+
+        # Clean Transparent Limiter — NEVER mixes camera scratch audio!
+        afilters = []
+        if highpass80:
+            afilters.append("highpass=f=80")
+        lim_lin = db_to_lin(ceiling_db) * 0.992
+        afilters.append(f"alimiter=limit={lim_lin:.5f}:attack=5:release=150:level=false")
+        af_chain = ",".join(afilters)
+
+        inputs = []
+        if video_file and os.path.isfile(video_file):
+            inputs += ["-i", video_file, "-i", audio_file]
+            v_map = "[0:v]"
+            vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={fps},format=yuv420p"
+            a_map = "1:a"
+        else:
+            dur = max(0.5, float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", audio_file], text=True).strip() or "1.0"))
+            inputs += ["-f", "lavfi", "-i", f"color=c=#181826:s={W}x{H}:r={fps}:d={dur:.3f}", "-i", audio_file]
+            v_map = "0:v"
+            vf = "format=yuv420p"
+            a_map = "1:a"
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", *inputs,
+            "-map", v_map, "-map", a_map,
+            "-vf", vf, "-af", af_chain,
+            *video_enc_args(crf=19, bitrate="18M" if res_h >= 2160 else "10M"),
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-shortest", "-movflags", "+faststart",
+            out_path,
+        ]
+        subprocess.check_call(cmd)
+        self._send_json(200, {"ok": True, "outputPath": out_path, "bytes": os.path.getsize(out_path)})
 
 def main():
     ap = argparse.ArgumentParser(description="Podcast Studio Local Helper")

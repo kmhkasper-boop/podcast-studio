@@ -16,7 +16,7 @@
     "logoPos": "top-right",
     "logoSize": 14,
     "logoOpacity": 92,
-    "showText": true,
+    "showText": false,
     "showWaveform": true,
     "resolution": 1080,
     "multicamFps": 25

@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio">🎙</span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v3.2</span>
+    <span class="pill ver" id="verPill">v4.0</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -122,6 +122,23 @@
 
     <!-- ==================== STEP 2: CLEAN & CUT ==================== -->
     <section id="viewEdit" class="view" hidden>
+      <div class="nle-mode-bar" id="nleModeBar">
+        <div class="seg-group" role="group" aria-label="Workspace mode">
+          <button id="wsModeAll" class="seg-btn on" title="Show Program/Multiview, Video Tracks (V1-V5), Captions (C1), and Audio Tracks">🎬 All Layers</button>
+          <button id="wsModeAudio" class="seg-btn" title="Full-height multitrack audio waveform editing for coughs, clips & fades">🎚️ Multitrack Audio</button>
+          <button id="wsModeCam" class="seg-btn" title="Emphasize large Program/Multiview monitor + Video Tracks + Camera Cuts">🎥 Multicam</button>
+        </div>
+        <div class="nle-tools">
+          <button id="splitClipBtn" title="Split selected audio/video clip at playhead (B)">✂ Split Clip (B)</button>
+          <button id="syncWaveToggleBtn" title="Show camera scratch-audio waveform inside V1-V5 video tracks for visual sync (never mixed into export)">🔊 Sync Wave</button>
+          <button id="addVideoTrackBtn" title="Add another camera or B-roll video track">+ Video Track</button>
+          <button id="addAudioTrackBtn" title="Add an extra audio track (intro music, jingle, or mic WAV)">+ Audio Track</button>
+          <button id="addCaptionCueBtn" title="Add a new Dutch caption cue at the playhead on C1">+ Caption Cue</button>
+          <input id="addVideoTrackInput" type="file" accept="video/*,.mp4,.mov,.webm,.m4v" multiple hidden>
+          <input id="addAudioTrackInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" multiple hidden>
+        </div>
+      </div>
+
       <div class="edit-toolbar">
         <div class="tool-group">
           <button id="playBtn" class="primary" title="Play / Pause (Space)">▶ Play</button>
@@ -348,6 +365,25 @@
           </div>
         </div>
 
+        <div id="videoTracksContainer" class="video-tracks-container" hidden></div>
+
+        <div id="captionLaneRow" class="caption-lane-row" hidden>
+          <div class="track-header caption-lane-head">
+            <div class="trk-title-row">
+              <span class="trk-dot" style="background:#f59e0b"></span>
+              <strong>C1 — Captions</strong>
+            </div>
+            <div class="cap-lane-ctrls">
+              <select id="c1CuePosSel" title="Caption position"><option value="bottom">Bottom</option><option value="top">Top</option></select>
+              <select id="c1CueAnimSel" title="Caption animation"><option value="none">No Anim</option><option value="fade">Fade</option><option value="pop">Pop</option><option value="slide">Slide</option></select>
+              <input id="c1CueSizeInp" type="number" min="24" max="84" value="44" title="Caption font size" style="width:48px">
+              <button id="c1ApplyAllBtn" class="trk-btn" title="Apply style, position, size & animation to all cues">Apply all</button>
+              <button id="c1DelCueBtn" class="trk-btn danger" title="Delete selected caption cue" disabled>✕</button>
+            </div>
+          </div>
+          <div id="captionLaneTrack" class="caption-lane-track"></div>
+        </div>
+
         <div id="tracksContainer" class="tracks-container"></div>
       </div>
     </section>
@@ -465,7 +501,7 @@
               <input id="exportTitleInput" type="text" placeholder="Episode title…">
               <input id="exportSubtitleInput" type="text" placeholder="Optional subtitle…">
               <div class="inline-row">
-                <label class="chk"><input type="checkbox" id="showTextChk" checked> Title overlay</label>
+                <label class="chk"><input type="checkbox" id="showTextChk"> Title overlay</label>
                 <label class="chk" id="showWaveWrap"><input type="checkbox" id="showWaveChk" checked> Waveform</label>
                 <label class="chk"><input type="checkbox" id="exportBurnChk" checked> Burn captions</label>
                 <select id="exportCapStyleSel" aria-label="Export caption style">
@@ -522,6 +558,7 @@
               <button id="exportHelperBtn" class="accent2" disabled title="Requires Local Helper (fast native ffmpeg 4K/1080p render)">⚡ Native Render (Helper)</button>
               <button id="exportSrtBtn" title="Download Dutch .srt subtitle file (re-timed to your cuts)">📄 Export .srt</button>
               <button id="exportVttBtn" title="Download WebVTT .vtt subtitle file">📄 Export .vtt</button>
+              <button id="exportAssBtn" title="Download styled Advanced SubStation Alpha (.ass) subtitles">📄 Export .ass</button>
             </div>
 
           <div class="card resolve-card" id="resolveExportCard">
@@ -532,7 +569,7 @@
             <div class="export-btns">
               <button id="exportOtioBtn" class="primary">🎬 Export Resolve .otio (Recommended)</button>
               <button id="exportFcpxmlBtn">📄 Export Resolve .fcpxml</button>
-              <button id="exportSplitWavsBtn">🎙 Download Split Mic WAVs</button>
+              <button id="exportSplitWavsBtn" title="Downloads full-length unedited source mic WAVs for DaVinci Resolve relinking">🎙 Split Source Mic WAVs (for Resolve)</button>
             </div>
             <p class="muted tiny">In DaVinci Resolve: import your source media folder into the Media Pool, then <strong>File → Import → Timeline</strong> and select the <code>.otio</code> or <code>.fcpxml</code> file. Relinks directly to your source PolyWAV/audio with channel mapping, mute automation, camera sync offsets, and Dutch caption markers.</p>
           </div>
@@ -597,7 +634,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v3.2 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v4.0 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">

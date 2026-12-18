@@ -15,7 +15,7 @@ function test(name, fn) {
   }
 }
 
-console.log('Running Podcast Studio v3.2 lib.js unit tests...');
+console.log('Running Podcast Studio v4.0 lib.js unit tests...');
 
 // 1. PolyWAV parsing
 test('16-ch 24-bit RØDECaster Pro II PolyWAV parse + silent auto-hide + Main Mix auto-mute', () => {
@@ -324,7 +324,7 @@ test('Show Preset serialize/deserialize + v1/v2/v3 project schema compatibility'
     activePresetName: 'My Dutch Show'
   });
   const backV3 = L.deserializeProject(v3);
-  assert.strictEqual(backV3.schema, 'podcast-studio-v3');
+  assert.strictEqual(backV3.schema, 'podcast-studio-v4');
   assert.strictEqual(backV3.captions.style, 'bold');
   assert.strictEqual(backV3.transcript.words.length, L.generateDemoTranscript().words.length);
   assert.strictEqual(backV3.activePresetName, 'My Dutch Show');
@@ -526,6 +526,66 @@ test('Resolve .otio & .fcpxml relink to real PolyWAV, include 1-based channel ma
   assert.ok(!xml.includes('Mic 1.wav'), 'Must NOT reference non-existent Mic 1.wav');
   assert.ok(xml.includes('srcCh="3"') && xml.includes('srcCh="4"'));
   assert.ok(xml.includes('<adjust-volume amount="-60dB"/>') && xml.includes('enabled="0"'));
+});
+
+test('Real Koffie-en-Kabels_StereoOnly.wav stereo diarization separates Bram vs Noor (>80%) and triggers Wide on laugh overlap', () => {
+  const fs = require('fs');
+  const buf = fs.readFileSync('/workspace/podcast-studio/showcase/koffie-en-kabels/Koffie-en-Kabels_StereoOnly.wav');
+  const wav = L.parseWav(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+  const res = L.diarizeStereoAudio(wav.channels[0], wav.channels[1] || wav.channels[0], wav.sampleRate, { numSpeakers: 2 });
+  assert.strictEqual(res.speakers.length, 2);
+  const bramSpk = res.turns.find(t => t.start <= 3 && t.end >= 3 && t.speakerId).speakerId;
+  const noorSpk = bramSpk === 'spk_A' ? 'spk_B' : 'spk_A';
+  const check = (t0, t1, exp) => {
+    let m = 0, a = 0;
+    for (let t = t0; t < t1; t += 0.25) {
+      const turn = res.turns.find(x => t >= x.start && t < x.end);
+      if (!turn || !turn.speakerId || turn.speakerId === 'overlap') continue;
+      a++; if (turn.speakerId === exp) m++;
+    }
+    return [m, a];
+  };
+  const ranges = [check(0.5, 10.5, bramSpk), check(11.0, 22.0, noorSpk), check(22.5, 35.8, bramSpk), check(36.3, 42.0, noorSpk), check(46.8, 52.3, bramSpk)];
+  const matched = ranges.reduce((s, x) => s + x[0], 0), total = ranges.reduce((s, x) => s + x[1], 0);
+  assert.ok(matched / total >= 0.80, 'Expected >=80% accuracy on real StereoOnly.wav, got ' + ((matched / total) * 100).toFixed(1) + '%');
+  assert.ok(res.turns.some(t => t.speakerId === 'overlap' && t.end >= 42.0 && t.start <= 46.8), 'Expected Wide overlap turn during 42.2-46.5s laugh');
+});
+
+test('.fcpxml sets audioChannels="16" on 16-ch RØDECaster PolyWAV', () => {
+  const xml = L.exportResolveFcpxml({
+    title: 'PolyWAV Test', duration: 10, sampleRate: 48000, sourceChannelCount: 16,
+    sourceFileName: 'Koffie-en-Kabels_RODECaster_16ch.wav', visual: { resolution: 1080, multicamFps: 25 },
+    tracks: [{ id: 't1', name: 'Mic 1', hidden: false, muted: false, sourceFile: 'Koffie-en-Kabels_RODECaster_16ch.wav', sourceChannel1Based: 3, regions: [] }],
+    cameras: [], cuts: [], transcript: { words: [] }
+  });
+  assert.ok(xml.includes('audioChannels="16"'), 'Expected audioChannels="16" in FCPXML');
+});
+
+test('Pro NLE audio clip split, trim, move & fade-in/fade-out render smoothly in renderMix()', () => {
+  const sr = 8000, dur = 4.0, N = sr * dur;
+  const sig = new Float32Array(N).fill(0.5);
+  let clips = L.ensureTrackClips({}, dur);
+  clips = L.splitClipAtTime(clips, 2.0);
+  assert.strictEqual(clips.length, 2);
+  clips = L.setClipFade(clips, clips[0].id, 'in', 0.5);
+  clips = L.setClipFade(clips, clips[1].id, 'out', 0.5);
+  clips = L.trimClip(clips, clips[0].id, 'right', -0.2, dur);
+  assert.ok(Math.abs(clips[0].duration - 1.8) < 0.01);
+  const trk = { id: 't1', hidden: false, muted: false, solo: false, gainDb: 0, autoLevel: false, regions: [], clips };
+  const mix = L.renderMix([trk], { t1: [sig] }, { sampleRate: sr, duration: dur, cuts: [] });
+  assert.ok(Math.abs(mix.left[0]) < 0.001, 'Fade-in must start at 0');
+  assert.ok(Math.abs(mix.left[Math.floor(0.25 * sr)] - 0.25) < 0.05, 'Fade-in midpoint should be ~0.25');
+  assert.ok(Math.abs(mix.left[Math.floor(1.0 * sr)] - 0.5) < 0.01, 'Full body should be 0.5');
+  assert.ok(Math.abs(mix.left[N - 1]) < 0.005, 'Fade-out must ramp to 0');
+});
+
+test('C1 Caption track exports valid styled .ass (Advanced SubStation Alpha) file', () => {
+  const ass = L.exportAss([
+    { start: 0.5, end: 2.5, text: 'Welkom bij Koffie & Kabels', style: 'studio', pos: 'top', fontSize: 52, anim: 'fade' },
+    { start: 3.0, end: 5.0, text: 'Tweede regel', style: 'bold', pos: 'bottom', fontSize: 48, anim: 'pop' }
+  ], { title: 'Koffie & Kabels' });
+  assert.ok(ass.includes('[Script Info]') && ass.includes('[V4+ Styles]') && ass.includes('[Events]'));
+  assert.ok(ass.includes('\\an8') && ass.includes('\\fad(150,150)') && ass.includes('Welkom bij Koffie & Kabels'));
 });
 
 console.log('\nAll ' + passed + ' unit tests passed!');

@@ -1,4 +1,4 @@
-# Podcast Studio (v3.2)
+# Podcast Studio (v4.0)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 

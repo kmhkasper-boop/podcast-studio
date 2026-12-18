@@ -7,8 +7,8 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const SCHEMA_VERSION = 'podcast-studio-v3';
-  const SUPPORTED_SCHEMAS = ['podcast-studio-v1', 'podcast-studio-v2', 'podcast-studio-v3'];
+  const SCHEMA_VERSION = 'podcast-studio-v4';
+  const SUPPORTED_SCHEMAS = ['podcast-studio-v1', 'podcast-studio-v2', 'podcast-studio-v3', 'podcast-studio-v4'];
   const TRACK_COLORS = ['#ffb84d', '#6aa8ff', '#4fd18b', '#b67cff', '#ff7b9c', '#5ce1e6', '#ff9f68', '#a3e635', '#f472b6', '#94a3b8'];
   const CAM_COLORS = ['#ff6b6b', '#6aa8ff', '#4fd18b', '#ffb84d', '#b67cff'];
 
@@ -532,28 +532,65 @@
       }
       const baseGain = dbToLin((trk.gainDb || 0) + autoGainDb);
       const regions = (trk.regions && trk.regions.length) ? trk.regions : null;
+      const hasCustomClips = Array.isArray(trk.clips) && trk.clips.length > 0;
 
       let outPos = 0;
       for (let sIdx = 0; sIdx < segments.length; sIdx++) {
         const seg = segments[sIdx];
-        const s0 = Math.floor(seg.sourceStart * sampleRate);
-        const segFrames = Math.min(outFrames - outPos, Math.round(seg.duration * sampleRate), srcL.length - s0);
+        const segFrames = Math.min(outFrames - outPos, Math.round(seg.duration * sampleRate));
         if (segFrames <= 0) continue;
 
         const fadeInLen = sIdx > 0 ? Math.min(xfadeSamples, Math.floor(segFrames / 2)) : 0;
         const fadeOutLen = sIdx < segments.length - 1 ? Math.min(xfadeSamples, Math.floor(segFrames / 2)) : 0;
 
-        for (let i = 0; i < segFrames; i++) {
-          const si = s0 + i;
-          let g = baseGain;
-          if (regions) g *= regionGainAtSample(si, sampleRate, regions);
-          if (fadeInLen > 0 && i < fadeInLen) g *= 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeInLen);
-          else if (fadeOutLen > 0 && i >= segFrames - fadeOutLen) {
-            const rem = segFrames - 1 - i;
-            g *= 0.5 - 0.5 * Math.cos((Math.PI * rem) / fadeOutLen);
+        if (!hasCustomClips) {
+          const s0 = Math.floor(seg.sourceStart * sampleRate);
+          const availFrames = Math.min(segFrames, srcL.length - s0);
+          for (let i = 0; i < availFrames; i++) {
+            const si = s0 + i;
+            let g = baseGain;
+            if (regions) g *= regionGainAtSample(si, sampleRate, regions);
+            if (fadeInLen > 0 && i < fadeInLen) g *= 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeInLen);
+            else if (fadeOutLen > 0 && i >= availFrames - fadeOutLen) {
+              const rem = availFrames - 1 - i;
+              g *= 0.5 - 0.5 * Math.cos((Math.PI * rem) / fadeOutLen);
+            }
+            left[outPos + i] += srcL[si] * g;
+            right[outPos + i] += srcR[si] * g;
           }
-          left[outPos + i] += srcL[si] * g;
-          right[outPos + i] += srcR[si] * g;
+        } else {
+          // Pro NLE clip rendering with per-clip slip/trim/gain/fadeIn/fadeOut
+          for (const clip of trk.clips) {
+            const cStart = Number(clip.start) || 0;
+            const cDur = Math.max(0, Number(clip.duration) || 0);
+            const cEnd = cStart + cDur;
+            const ov0 = Math.max(seg.sourceStart, cStart);
+            const ov1 = Math.min(seg.sourceEnd, cEnd);
+            if (ov1 <= ov0 + 1e-4) continue;
+            const clipGain = baseGain * dbToLin(Number(clip.gainDb) || 0);
+            const cFadeIn = Math.max(0, Math.min(Number(clip.fadeIn) || 0, cDur * 0.5));
+            const cFadeOut = Math.max(0, Math.min(Number(clip.fadeOut) || 0, cDur * 0.5));
+            const i0 = Math.max(0, Math.floor((ov0 - seg.sourceStart) * sampleRate));
+            const i1 = Math.min(segFrames, Math.ceil((ov1 - seg.sourceStart) * sampleRate));
+            const srcBase = (Number(clip.srcStart) || 0) - cStart;
+            for (let i = i0; i < i1; i++) {
+              const tlTime = seg.sourceStart + i / sampleRate;
+              const si = Math.floor((tlTime + srcBase) * sampleRate);
+              if (si < 0 || si >= srcL.length) continue;
+              let g = clipGain;
+              if (regions) g *= regionGainAtSample(Math.floor(tlTime * sampleRate), sampleRate, regions);
+              const rel = tlTime - cStart;
+              if (cFadeIn > 1e-4 && rel < cFadeIn) g *= 0.5 - 0.5 * Math.cos((Math.PI * Math.max(0, rel)) / cFadeIn);
+              if (cFadeOut > 1e-4 && (cDur - rel) < cFadeOut) g *= 0.5 - 0.5 * Math.cos((Math.PI * Math.max(0, cDur - rel)) / cFadeOut);
+              if (fadeInLen > 0 && i < fadeInLen) g *= 0.5 - 0.5 * Math.cos((Math.PI * i) / fadeInLen);
+              else if (fadeOutLen > 0 && i >= segFrames - fadeOutLen) {
+                const rem = segFrames - 1 - i;
+                g *= 0.5 - 0.5 * Math.cos((Math.PI * rem) / fadeOutLen);
+              }
+              left[outPos + i] += srcL[si] * g;
+              right[outPos + i] += srcR[si] * g;
+            }
+          }
         }
         outPos += segFrames;
       }
@@ -1500,6 +1537,31 @@
     return Math.max(1e-12, s1 * s1 + s2 * s2 - coeff * s1 * s2);
   }
 
+  function estimatePitchF0(buf, len, sr) {
+    // Normalized autocorrelation pitch estimator for human speech (80-310 Hz)
+    const minLag = Math.max(2, Math.floor(sr / 310));
+    const maxLag = Math.min(Math.floor(len * 0.5), Math.ceil(sr / 80));
+    let mean = 0;
+    for (let i = 0; i < len; i++) mean += buf[i];
+    mean /= len;
+    let e0 = 0;
+    for (let i = 0; i < len; i++) { const x = buf[i] - mean; e0 += x * x; }
+    if (e0 < 1e-10) return { f0: 0, clarity: 0 };
+
+    let bestLag = 0, bestR = 0;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let num = 0, eA = 0, eB = 0;
+      const n = len - lag;
+      for (let i = 0; i < n; i++) {
+        const a = buf[i] - mean, b = buf[i + lag] - mean;
+        num += a * b; eA += a * a; eB += b * b;
+      }
+      const r = (eA > 1e-12 && eB > 1e-12) ? (num / Math.sqrt(eA * eB)) : 0;
+      if (r > bestR) { bestR = r; bestLag = lag; }
+    }
+    return bestLag > 0 ? { f0: sr / bestLag, clarity: bestR } : { f0: 0, clarity: 0 };
+  }
+
   function diarizeStereoAudio(left, right, sampleRate, opts) {
     opts = opts || {};
     const numSpeakers = clamp(Math.round(Number(opts.numSpeakers || 2)), 2, 4);
@@ -1509,20 +1571,30 @@
     const duration = len / sampleRate;
     const winSamples = Math.max(256, Math.round(sampleRate * winSec));
     const numFrames = Math.floor(len / winSamples);
-    if (numFrames < 2) return { speakers: [], turns: [], frames: [] };
+    if (numFrames < 2) return { speakers: [], turns: [], lrCorrelation: 1, isNearMono: true };
 
-    // Downsample / mono mix once
     const mono = new Float32Array(len);
     const chR = right || left;
     for (let i = 0; i < len; i++) mono[i] = 0.5 * (left[i] + chR[i]);
 
-    // 6 log-spaced speech bands + spectral centroid + spectral tilt
-    const bandFreqs = [130, 230, 400, 720, 1350, 2600];
+    let lrCorrelation = 1.0;
+    if (left && right && right !== left) {
+      let dotLR = 0, eL = 0, eR = 0;
+      const stride = Math.max(1, Math.floor(Math.min(left.length, right.length) / 20000));
+      for (let i = 0; i < Math.min(left.length, right.length); i += stride) {
+        dotLR += left[i] * right[i]; eL += left[i] * left[i]; eR += right[i] * right[i];
+      }
+      lrCorrelation = (eL > 1e-12 && eR > 1e-12) ? (dotLR / Math.sqrt(eL * eR)) : 1.0;
+    }
+
+    const bandFreqs = [120, 220, 420, 800, 1450, 2600];
     const voicedIndices = [];
     const features = [];
-    const frameLabels = new Int32Array(numFrames).fill(-1); // -1 = silence
+    const frameRmsDb = new Float32Array(numFrames).fill(-120);
+    const framePanDb = new Float32Array(numFrames);
+    const frameClarity = new Float32Array(numFrames);
+    const frameLabels = new Int32Array(numFrames).fill(-1);
 
-    // Use a 512-sample subwindow at ~8 kHz stride for fast, crisp Goertzel spectral features
     const dsStride = Math.max(1, Math.round(sampleRate / 8000));
     const dsSr = sampleRate / dsStride;
     const dsLen = Math.min(512, Math.floor(winSamples / dsStride));
@@ -1530,60 +1602,70 @@
 
     for (let f = 0; f < numFrames; f++) {
       const s0 = f * winSamples;
-      let sumSq = 0, zcr = 0;
+      let sumSq = 0, eL = 0, eR = 0;
       for (let i = 0; i < winSamples; i++) {
-        const v = mono[s0 + i];
-        sumSq += v * v;
-        if (i > 0 && ((v >= 0) !== (mono[s0 + i - 1] >= 0))) zcr++;
+        const v = mono[s0 + i]; sumSq += v * v;
+        const lv = left[s0 + i], rv = chR[s0 + i];
+        eL += lv * lv; eR += rv * rv;
       }
       const rmsDb = linToDb(Math.sqrt(sumSq / winSamples));
+      frameRmsDb[f] = rmsDb;
+      const panDb = 10 * Math.log10((eL + 1e-12) / (eR + 1e-12));
+      framePanDb[f] = panDb;
       if (rmsDb < thresholdDb) continue;
 
-      // Copy downsampled slice for spectral feature extraction
       for (let i = 0; i < dsLen; i++) tmpBuf[i] = mono[s0 + i * dsStride];
+      const pitch = estimatePitchF0(tmpBuf, dsLen, dsSr);
+      frameClarity[f] = pitch.clarity;
 
       const energies = new Float64Array(bandFreqs.length);
       let totalE = 0, weightedF = 0;
       for (let b = 0; b < bandFreqs.length; b++) {
         const e = goertzelPower(tmpBuf, 0, dsLen, bandFreqs[b], dsSr);
-        energies[b] = e;
-        totalE += e;
+        energies[b] = e; totalE += e;
         weightedF += e * Math.log2(bandFreqs[b]);
       }
       const logTot = Math.log10(totalE + 1e-12);
-      const feat = new Float64Array(8);
-      for (let b = 0; b < bandFreqs.length; b++) {
-        feat[b] = Math.log10(energies[b] + 1e-12) - logTot; // relative spectral shape (volume-invariant!)
-      }
-      feat[6] = weightedF / Math.max(1e-12, totalE); // log spectral centroid
-      const lowE = energies[0] + energies[1];
-      const highE = energies[3] + energies[4] + energies[5];
-      feat[7] = Math.log10((highE + 1e-12) / (lowE + 1e-12)); // spectral tilt
+      const feat = new Float64Array(10);
+      for (let b = 0; b < bandFreqs.length; b++) feat[b] = Math.log10(energies[b] + 1e-12) - logTot;
+      feat[6] = weightedF / Math.max(1e-12, totalE);
+      const lowE = energies[0] + 0.5 * energies[1];
+      const midHighE = energies[2] + energies[3] + energies[4] + energies[5];
+      feat[7] = Math.log10((midHighE + 1e-12) / (lowE + 1e-12));
+      feat[8] = Math.log2(pitch.clarity > 0.30 && pitch.f0 >= 80 && pitch.f0 <= 310 ? pitch.f0 : 160);
+      feat[9] = panDb;
       voicedIndices.push(f);
       features.push(feat);
     }
 
-    if (voicedIndices.length === 0) return { speakers: [], turns: [], frames: [] };
+    if (voicedIndices.length === 0) return { speakers: [], turns: [], lrCorrelation: Math.round(lrCorrelation * 1000) / 1000, isNearMono: true };
     const K = Math.min(numSpeakers, voicedIndices.length);
-    const D = 8;
+    const D = 10;
 
-    // Standardize features (zero mean, unit std)
     const mean = new Float64Array(D), std = new Float64Array(D);
     for (const v of features) for (let d = 0; d < D; d++) mean[d] += v[d];
     for (let d = 0; d < D; d++) mean[d] /= features.length;
     for (const v of features) for (let d = 0; d < D; d++) { const x = v[d] - mean[d]; std[d] += x * x; }
     for (let d = 0; d < D; d++) std[d] = Math.sqrt(std[d] / features.length) || 1;
+
+    // Detect whether stereo file has real L/R speaker pan spread (> 0.25 dB std)
+    const hasStereoPan = std[9] > 0.25;
+    const isNearMono = !hasStereoPan && lrCorrelation > 0.95;
+    // Feature weights: when subtle/strong stereo pan exists, combine pan + pitch + formants; on pure mono, zero out pan!
+    const weights = hasStereoPan
+      ? [0.8, 0.8, 0.6, 0.6, 0.5, 0.5, 1.0, 1.2, 1.4, 3.8]
+      : [1.2, 1.1, 0.9, 0.8, 0.7, 0.7, 1.5, 1.8, 2.5, 0.0];
+
     const norm = features.map(v => {
       const n = new Float64Array(D);
-      for (let d = 0; d < D; d++) n[d] = (v[d] - mean[d]) / std[d];
+      for (let d = 0; d < D; d++) n[d] = ((v[d] - mean[d]) / std[d]) * weights[d];
       return n;
     });
-
     const distSq = (a, b) => { let s = 0; for (let d = 0; d < D; d++) { const x = a[d] - b[d]; s += x * x; } return s; };
 
-    // Deterministic k-means++ initialization (first centroid = lowest spectral centroid frame)
     let firstIdx = 0;
-    for (let i = 1; i < features.length; i++) if (features[i][6] < features[firstIdx][6]) firstIdx = i;
+    const seedDim = hasStereoPan ? 9 : 8;
+    for (let i = 1; i < features.length; i++) if (features[i][seedDim] < features[firstIdx][seedDim]) firstIdx = i;
     const centroids = [Float64Array.from(norm[firstIdx])];
     while (centroids.length < K) {
       let bestIdx = 0, bestD = -1;
@@ -1595,9 +1677,8 @@
       centroids.push(Float64Array.from(norm[bestIdx]));
     }
 
-    // K-means iterations
     const assign = new Int32Array(norm.length);
-    for (let iter = 0; iter < 25; iter++) {
+    for (let iter = 0; iter < 30; iter++) {
       let changed = false;
       for (let i = 0; i < norm.length; i++) {
         let bestK = 0, bestD = Infinity;
@@ -1614,57 +1695,64 @@
         const k = assign[i]; counts[k]++;
         for (let d = 0; d < D; d++) sums[k][d] += norm[i][d];
       }
-      for (let k = 0; k < K; k++) {
-        if (counts[k] > 0) for (let d = 0; d < D; d++) centroids[k][d] = sums[k][d] / counts[k];
-      }
+      for (let k = 0; k < K; k++) if (counts[k] > 0) for (let d = 0; d < D; d++) centroids[k][d] = sums[k][d] / counts[k];
     }
 
-    // Compute L/R correlation to detect near-mono stereo files
-    let lrCorrelation = 1.0;
-    if (left && right && right !== left) {
-      let dotLR = 0, eL = 0, eR = 0;
-      const stride = Math.max(1, Math.floor(Math.min(left.length, right.length) / 20000));
-      for (let i = 0; i < Math.min(left.length, right.length); i += stride) {
-        dotLR += left[i] * right[i];
-        eL += left[i] * left[i];
-        eR += right[i] * right[i];
-      }
-      lrCorrelation = (eL > 1e-12 && eR > 1e-12) ? (dotLR / Math.sqrt(eL * eR)) : 1.0;
+    // Compute per-cluster mean panDb for center-pan overlap detection
+    const clusterPanMean = new Float64Array(K);
+    const clusterCount = new Int32Array(K);
+    for (let i = 0; i < voicedIndices.length; i++) {
+      clusterPanMean[assign[i]] += framePanDb[voicedIndices[i]];
+      clusterCount[assign[i]]++;
     }
+    for (let k = 0; k < K; k++) if (clusterCount[k] > 0) clusterPanMean[k] /= clusterCount[k];
+    const panSep = K >= 2 ? Math.abs(clusterPanMean[0] - clusterPanMean[1]) : 0;
+    const panMid = K >= 2 ? 0.5 * (clusterPanMean[0] + clusterPanMean[1]) : 0;
 
-    // Map cluster IDs to frameLabels, mark ambiguous high-energy overlap frames as K (overlap -> Wide)
+    const voicedRms = voicedIndices.map(f => frameRmsDb[f]).sort((a, b) => a - b);
+    const highRmsThresh = voicedRms[Math.floor(voicedRms.length * 0.72)] ?? -22;
+
     const OVERLAP_LABEL = K;
     for (let i = 0; i < voicedIndices.length; i++) {
-      const fIdx = voicedIndices[i];
-      let d1 = Infinity, d2 = Infinity;
-      for (let k = 0; k < K; k++) {
-        const d = distSq(norm[i], centroids[k]);
-        if (d < d1) { d2 = d1; d1 = d; }
-        else if (d < d2) { d2 = d; }
-      }
-      const isAmbiguous = K >= 2 && d2 > 1e-9 && (d1 / d2) > 0.78;
-      frameLabels[fIdx] = isAmbiguous ? OVERLAP_LABEL : assign[i];
+      const f = voicedIndices[i];
+      // Center-pan + high-RMS overlap burst (two panned speakers talking/laughing together!)
+      const isPanOverlap = hasStereoPan && panSep > 0.8 && frameRmsDb[f] >= highRmsThresh && Math.abs(framePanDb[f] - panMid) < panSep * 0.30;
+      frameLabels[f] = isPanOverlap ? OVERLAP_LABEL : assign[i];
     }
 
-    // Strong 11-frame (~2.75s) median hysteresis filter so cuts don't ping-pong mid-sentence
+    // Pause-aware utterance smoothing
     const smoothed = new Int32Array(frameLabels);
-    for (let f = 0; f < numFrames; f++) {
-      if (frameLabels[f] < 0) continue;
-      const counts = new Int32Array(K + 1);
-      for (let j = Math.max(0, f - 5); j <= Math.min(numFrames - 1, f + 5); j++) {
-        if (frameLabels[j] >= 0) counts[frameLabels[j]]++;
-      }
-      // Only keep OVERLAP if at least 4 frames in window are ambiguous
-      if (counts[OVERLAP_LABEL] >= 4) {
-        smoothed[f] = OVERLAP_LABEL;
-      } else {
-        let bestK = frameLabels[f] < K ? frameLabels[f] : 0, bestC = -1;
-        for (let k = 0; k < K; k++) if (counts[k] > bestC) { bestC = counts[k]; bestK = k; }
-        smoothed[f] = bestK;
+    let uStart = -1;
+    for (let f = 0; f <= numFrames; f++) {
+      const isVoiced = f < numFrames && frameLabels[f] >= 0;
+      if (isVoiced && uStart < 0) uStart = f;
+      else if (!isVoiced && uStart >= 0) {
+        const uEnd = f, uLen = uEnd - uStart;
+        const counts = new Int32Array(K + 1);
+        for (let j = uStart; j < uEnd; j++) counts[frameLabels[j]]++;
+        if (counts[OVERLAP_LABEL] >= Math.max(3, Math.floor(uLen * 0.35))) {
+          for (let j = uStart; j < uEnd; j++) smoothed[j] = OVERLAP_LABEL;
+        } else if (uLen <= 18) {
+          let bestK = 0;
+          for (let k = 1; k < K; k++) if (counts[k] > counts[bestK]) bestK = k;
+          for (let j = uStart; j < uEnd; j++) smoothed[j] = bestK;
+        } else {
+          for (let j = uStart; j < uEnd; j++) {
+            const w0 = Math.max(uStart, j - 6), w1 = Math.min(uEnd - 1, j + 6);
+            const wc = new Int32Array(K + 1);
+            for (let m = w0; m <= w1; m++) wc[frameLabels[m]]++;
+            if (wc[OVERLAP_LABEL] >= 4) smoothed[j] = OVERLAP_LABEL;
+            else {
+              let bestK = 0;
+              for (let k = 1; k < K; k++) if (wc[k] > wc[bestK]) bestK = k;
+              smoothed[j] = bestK;
+            }
+          }
+        }
+        uStart = -1;
       }
     }
 
-    // Re-number speakers in order of first appearance -> spk_A, spk_B, ...
     const orderMap = new Map();
     const letters = ['A', 'B', 'C', 'D'];
     for (let f = 0; f < numFrames; f++) {
@@ -1686,25 +1774,25 @@
     }
     turns.push({ start: Math.round(curStart * 100) / 100, end: Math.round(duration * 100) / 100, speakerId: curSpk });
 
-    // Compute speaker stats & best 2-second sample window for "Listen" button
-    const totalVoicedSec = turns.filter(t => t.speakerId).reduce((a, t) => a + (t.end - t.start), 0) || 1;
+    const totalVoicedSec = turns.filter(t => t.speakerId && t.speakerId !== 'overlap').reduce((a, t) => a + (t.end - t.start), 0) || 1;
     const speakers = [];
     for (let i = 0; i < orderMap.size; i++) {
       const id = 'spk_' + letters[i];
       const spkTurns = turns.filter(t => t.speakerId === id);
       const talkSec = spkTurns.reduce((a, t) => a + (t.end - t.start), 0);
-      const longest = spkTurns.slice().sort((a, b) => (b.end - b.start) - (a.end - a.start))[0] || { start: 0, end: 2 };
+      let bestTurn = spkTurns[0] || { start: 0, end: Math.min(2, duration) };
+      for (const t of spkTurns) if ((t.end - t.start) > (bestTurn.end - bestTurn.start)) bestTurn = t;
       speakers.push({
         id,
         name: 'Speaker ' + letters[i],
         talkSec: Math.round(talkSec * 10) / 10,
         talkPct: Math.round((talkSec / totalVoicedSec) * 100),
-        sampleStart: longest.start,
-        sampleEnd: Math.min(longest.end, longest.start + 2.2)
+        sampleStart: bestTurn.start,
+        sampleEnd: Math.min(bestTurn.end, bestTurn.start + 2.2)
       });
     }
 
-    return { speakers, turns, lrCorrelation: Math.round(lrCorrelation * 1000) / 1000, isNearMono: lrCorrelation > 0.95 };
+    return { speakers, turns, lrCorrelation: Math.round(lrCorrelation * 1000) / 1000, isNearMono };
   }
 
   function speakerTurnsToCameraCuts(turns, speakerToCam, wideCamId, totalDuration, minHoldSec) {
@@ -1746,7 +1834,7 @@
       builtin: true,
       name: 'Studio Talkshow (1080p · Clean Limiter)',
       mastering: { masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 },
-      visual: { bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: true, showWaveform: true, resolution: 1080, multicamFps: 24 },
+      visual: { bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: false, showWaveform: true, resolution: 1080, multicamFps: 24 },
       captions: { style: 'studio', burnIn: true },
       cameraNames: ['Cam 1 — Host', 'Cam 2 — Guest', 'Cam 3 — Wide'],
       cameraFit: 'cover',
@@ -1761,7 +1849,7 @@
       id: preset.id || uid('preset'),
       name: String(preset.name || 'Untitled Show Preset'),
       mastering: preset.mastering || { masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 },
-      visual: preset.visual || { bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: true, showWaveform: true, resolution: 1080, multicamFps: 24 },
+      visual: preset.visual || { bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: false, showWaveform: true, resolution: 1080, multicamFps: 24 },
       captions: preset.captions || { style: 'studio', burnIn: true },
       cameraNames: Array.isArray(preset.cameraNames) ? preset.cameraNames : [],
       cameraFit: preset.cameraFit || 'cover',
@@ -1792,7 +1880,7 @@
       builtin: false,
       name: String(obj.name || 'Imported Preset'),
       mastering: Object.assign({ masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 }, obj.mastering || {}),
-      visual: Object.assign({ bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: true, showWaveform: true, resolution: 1080, multicamFps: 24 }, obj.visual || {}),
+      visual: Object.assign({ bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: false, showWaveform: true, resolution: 1080, multicamFps: 24 }, obj.visual || {}),
       captions: Object.assign({ style: 'studio', burnIn: true }, obj.captions || {}),
       cameraNames: Array.isArray(obj.cameraNames) ? obj.cameraNames : [],
       cameraFit: obj.cameraFit || 'cover',
@@ -1820,7 +1908,7 @@
       throw new Error('Could not parse file as JSON, SRT, or VTT.');
     }
 
-    if (obj && typeof obj.schema === 'string' && (obj.schema === 'podcast-studio-v3' || obj.schema === 'podcast-studio-v2' || obj.schema === 'podcast-studio-v1')) {
+    if (obj && typeof obj.schema === 'string' && SUPPORTED_SCHEMAS.includes(obj.schema)) {
       return { kind: 'project', project: deserializeProject(obj) };
     }
     if (isPresetLikeObject(obj) || name.endsWith('.podcast-preset.json') || name.includes('preset')) {
@@ -2172,7 +2260,7 @@
         metadata: {}
       },
       metadata: {
-        generator: 'Podcast Studio v3.2',
+        generator: 'Podcast Studio v4.0',
         fps,
         resolution: Number(state.visual?.resolution || 1080),
         mastering: state.mastering || { masterMode: 'limiter', truePeakCeilingDb: -1.0, highPass80: true }
@@ -2221,7 +2309,7 @@
         const rid = 'r' + (nextId++);
         audioAssetByFile[fn] = rid;
         assetsXml.push(
-          '    <asset id="' + rid + '" name="' + xmlEscape(fn) + '" src="file://./' + xmlEscape(encodeURIComponent(fn)) + '" start="0s" duration="' + dStr(duration) + '" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="2" audioRate="' + (state.sampleRate || 48000) + '"/>'
+          '    <asset id="' + rid + '" name="' + xmlEscape(fn) + '" src="file://./' + xmlEscape(encodeURIComponent(fn)) + '" start="0s" duration="' + dStr(duration) + '" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="' + (state.sourceChannelCount || trk.sourceTotalChannels || trk.channelCount || 2) + '" audioRate="' + (state.sampleRate || 48000) + '"/>'
         );
       }
     }
@@ -2477,6 +2565,114 @@
     };
   }
 
+  // =========================================================================
+  // 8g. v4.0: Pro NLE Clip Editing Helpers & .ass Caption Exporter
+  // =========================================================================
+  function ensureTrackClips(trk, totalDuration) {
+    if (Array.isArray(trk.clips) && trk.clips.length > 0) return trk.clips;
+    return [{ id: uid('clip'), start: 0, srcStart: 0, duration: Math.max(0.1, Number(totalDuration) || 0), fadeIn: 0, fadeOut: 0, gainDb: 0 }];
+  }
+
+  function splitClipAtTime(clips, time) {
+    const out = [];
+    for (const c of (clips || [])) {
+      if (time > c.start + 0.1 && time < c.start + c.duration - 0.1) {
+        const leftDur = Math.round((time - c.start) * 1000) / 1000;
+        const rightDur = Math.round((c.duration - leftDur) * 1000) / 1000;
+        out.push(Object.assign({}, c, { duration: leftDur, fadeOut: Math.min(c.fadeOut || 0, leftDur * 0.5) }));
+        out.push(Object.assign({}, c, { id: uid('clip'), start: Math.round(time * 1000) / 1000, srcStart: Math.round(((c.srcStart || 0) + leftDur) * 1000) / 1000, duration: rightDur, fadeIn: Math.min(c.fadeIn || 0, rightDur * 0.5) }));
+      } else {
+        out.push(Object.assign({}, c));
+      }
+    }
+    return out.sort((a, b) => a.start - b.start);
+  }
+
+  function moveClip(clips, clipId, newStart) {
+    return (clips || []).map(c => c.id === clipId ? Object.assign({}, c, { start: Math.max(0, Math.round(newStart * 1000) / 1000) }) : Object.assign({}, c)).sort((a, b) => a.start - b.start);
+  }
+
+  function trimClip(clips, clipId, edge, deltaSec, maxSourceDur) {
+    return (clips || []).map(c => {
+      if (c.id !== clipId) return Object.assign({}, c);
+      const next = Object.assign({}, c);
+      if (edge === 'left') {
+        const maxShift = next.duration - 0.15;
+        const minShift = -Math.min(next.start, next.srcStart || 0);
+        const d = clamp(deltaSec, minShift, maxShift);
+        next.start = Math.round((next.start + d) * 1000) / 1000;
+        next.srcStart = Math.round(((next.srcStart || 0) + d) * 1000) / 1000;
+        next.duration = Math.round((next.duration - d) * 1000) / 1000;
+      } else {
+        const maxDur = maxSourceDur ? Math.max(0.15, maxSourceDur - (next.srcStart || 0)) : 36000;
+        next.duration = Math.round(clamp(next.duration + deltaSec, 0.15, maxDur) * 1000) / 1000;
+      }
+      next.fadeIn = Math.min(next.fadeIn || 0, next.duration * 0.5);
+      next.fadeOut = Math.min(next.fadeOut || 0, next.duration * 0.5);
+      return next;
+    });
+  }
+
+  function setClipFade(clips, clipId, edge, sec) {
+    return (clips || []).map(c => {
+      if (c.id !== clipId) return Object.assign({}, c);
+      const next = Object.assign({}, c);
+      const v = Math.round(clamp(Number(sec) || 0, 0, next.duration * 0.5) * 1000) / 1000;
+      if (edge === 'in') next.fadeIn = v;
+      else next.fadeOut = v;
+      return next;
+    });
+  }
+
+  function fmtAssTime(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sc = Math.floor(s % 60);
+    const cs = Math.floor((s - Math.floor(s)) * 100);
+    return h + ':' + String(m).padStart(2, '0') + ':' + String(sc).padStart(2, '0') + '.' + String(cs).padStart(2, '0');
+  }
+
+  function exportAss(cues, opts) {
+    opts = opts || {};
+    const title = String(opts.title || 'Podcast Studio Captions');
+    const defStyle = opts.style || 'studio';
+    const defPos = opts.pos || 'bottom';
+    const defSize = Number(opts.fontSize || 48);
+    const header = [
+      '[Script Info]',
+      'Title: ' + title,
+      'ScriptType: v4.00+',
+      'PlayResX: 1920',
+      'PlayResY: 1080',
+      'ScaledBorderAndShadow: yes',
+      '',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: studio,Arial,' + defSize + ',&H00FFFFFF,&H000000FF,&H00000000,&HB012121E,-1,0,0,0,100,100,0,0,3,12,0,2,80,80,70,1',
+      'Style: bold,Arial,' + Math.round(defSize * 1.12) + ',&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,80,80,70,1',
+      'Style: minimal,Arial,' + Math.round(defSize * 0.92) + ',&H00FAFAFA,&H000000FF,&H60000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,80,80,60,1',
+      '',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+    ];
+    for (const c of (cues || [])) {
+      const st = c.style || defStyle;
+      const pos = c.pos || defPos;
+      const anim = c.anim || opts.anim || 'none';
+      const tags = [];
+      if (pos === 'top') tags.push('\\an8');
+      if (c.fontSize && c.fontSize !== defSize) tags.push('\\fs' + Math.round(c.fontSize));
+      if (anim === 'fade') tags.push('\\fad(150,150)');
+      else if (anim === 'pop') tags.push('\\fscx90\\fscy90\\t(0,120,\\fscx100\\fscy100)');
+      const prefix = tags.length ? ('{' + tags.join('') + '}') : '';
+      const txt = String(c.text || '').replace(/\r?\n/g, '\\N');
+      header.push('Dialogue: 0,' + fmtAssTime(c.start) + ',' + fmtAssTime(c.end) + ',' + st + ',,0,0,0,,' + prefix + txt);
+    }
+    return header.join('\n') + '\n';
+  }
+
+
   return {
     SCHEMA_VERSION,
     TRACK_COLORS,
@@ -2526,6 +2722,12 @@
     classifyEpisodeFiles,
     exportResolveOtio,
     exportResolveFcpxml,
+    ensureTrackClips,
+    splitClipAtTime,
+    moveClip,
+    trimClip,
+    setClipFade,
+    exportAss,
     serializeProject,
     deserializeProject
   };
