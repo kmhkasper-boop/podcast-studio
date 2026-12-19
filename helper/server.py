@@ -9,6 +9,7 @@ Provides:
   POST /api/proxy-local          - 720p proxies from local folder paths (token required, source fps preserved)
   POST /api/render-local         - Native render straight from local files (token required, source fps preserved)
   POST /api/storyboard-previews  - Storyboard Studio: background job making <clip dir>/_previews/<stem>.preview.mp4
+  POST /api/captions-prores4444 - Storyboard Studio: alpha captions -> ProRes 4444 (yuva444p10le) .mov job
   GET  /api/job/<id>             - Progress of a background job (token required)
   GET  /api/proxy-file?name=...  - Download a cached proxy (token required)
 
@@ -18,13 +19,13 @@ Security (v4.1.0):
   * local-filesystem endpoints require the per-install secret in the X-Helper-Token header
   * every local path is resolved with realpath and must stay inside $HOME (minus sensitive dot-dirs) or /Volumes
 """
-import argparse, hmac, json, math, os, platform, secrets, shutil, stat, subprocess, sys, tempfile, threading, time, traceback, uuid
+import argparse, base64, binascii, re, hmac, json, math, os, platform, secrets, shutil, stat, subprocess, sys, tempfile, threading, time, traceback, uuid
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.1.0"
+VERSION = "4.2.0"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -581,6 +582,8 @@ class HelperHandler(BaseHTTPRequestHandler):
                 "videoToolbox": has_videotoolbox(),
                 "localFolderMode": True,
                 "storyboardPreviews": True,
+                "captionsProres4444": True,
+                "capabilities": {"captions_prores4444": True, "storyboard_previews": True, "local_folder_mode": True},
             })
             return
         if protected and not self._check_token():
@@ -607,7 +610,7 @@ class HelperHandler(BaseHTTPRequestHandler):
             return self._send_json(200, snap)
         self._send_json(404, {"ok": False, "error": "Not found"})
 
-    JSON_POSTS = ("/api/proxy-local", "/api/render-local", "/api/storyboard-previews")
+    JSON_POSTS = ("/api/proxy-local", "/api/render-local", "/api/storyboard-previews", "/api/captions-prores4444")
     UPLOAD_POSTS = ("/api/proxy", "/api/transcribe", "/api/render")
 
     def do_POST(self):
@@ -631,6 +634,8 @@ class HelperHandler(BaseHTTPRequestHandler):
                     self._handle_proxy_local()
                 elif path == "/api/render-local":
                     self._handle_render_local()
+                elif path == "/api/captions-prores4444":
+                    self._handle_captions_prores()
                 else:
                     self._handle_storyboard_previews()
             elif path == "/api/proxy":
@@ -796,11 +801,16 @@ class HelperHandler(BaseHTTPRequestHandler):
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
-    def _read_json_body(self):
-        self._body_read = True
-        n = int(self.headers.get("Content-Length", "0") or "0")
-        if n > 8 * 1024 * 1024:
+    def _read_json_body(self, limit=8 * 1024 * 1024):
+        try:
+            n = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            raise HttpError(400, "Bad Content-Length")
+        if n < 0 or n > limit:
+            self._body_read = True  # do not drain a huge body: answer 413 and close the connection
+            self.close_connection = True
             raise HttpError(413, "Request too large")
+        self._body_read = True
         raw = self.rfile.read(n) if n > 0 else b"{}"
         try:
             body = json.loads(raw.decode("utf-8"))
@@ -997,10 +1007,206 @@ class HelperHandler(BaseHTTPRequestHandler):
         self._send_json(202, {"ok": True, "jobId": job_id, "total": len(clips)})
 
 
+    def _handle_captions_prores(self):
+        if not has_tool("ffmpeg"):
+            raise HttpError(500, "ffmpeg not found on PATH")
+        body = self._read_json_body(limit=CAPTION_BODY_LIMIT)
+        job_id, total, uniq = start_captions_prores_job(body)
+        self._send_json(202, {"ok": True, "jobId": job_id, "total": total, "uniqueFrames": uniq})
+
+
 def _job_wrapper(job_id, folder, width, force):
     run_storyboard_job(job_id, folder, width, force)
     with JOBS_LOCK:
         JOBS[job_id]["finishedAt"] = time.time()
+
+
+# ---------------------------------------------------------------- Storyboard Studio: alpha captions -> ProRes 4444
+
+CAPTION_BODY_LIMIT = 128 * 1024 * 1024
+CAPTION_MAX_UNIQUE = 5000
+CAPTION_MAX_FRAMES = 24 * 60 * 60 * 2  # 2 hours at 24 fps... capped generously
+FRAME_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SEQ_RE = re.compile(r"^caption_(\d{6})\.png$")
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def safe_title(t):
+    t = re.sub(r"[^\w .,'()&+-]+", "", str(t or ""), flags=re.UNICODE)
+    t = re.sub(r"\s+", " ", t).strip(" .")
+    return (t or "Storyboard")[:80]
+
+
+def parse_caption_fps(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise HttpError(400, "fps must be a number")
+    if not (1 <= f <= 120) or f != f:
+        raise HttpError(400, "fps must be between 1 and 120")
+    known = {23.976: "24000/1001", 29.97: "30000/1001", 59.94: "60000/1001"}
+    for k, r in known.items():
+        if abs(f - k) < 0.002:
+            return r, f
+    if abs(f - round(f)) < 1e-6:
+        return str(int(round(f))), f
+    return f"{f:.3f}", f
+
+
+def caption_output_dir(raw):
+    if raw is None or str(raw).strip() == "":
+        raw = os.path.join(os.path.expanduser("~"), "Desktop")
+        if not os.path.isdir(raw):
+            raw = os.path.expanduser("~")
+    return check_local_path(raw, "outputDir", must_exist="dir")
+
+
+def pick_caption_output(out_dir, title, fps_num):
+    fps_label = (f"{fps_num:g}")
+    base = f"{safe_title(title)} - Captions Alpha ({fps_label}fps)"
+    cand = os.path.join(out_dir, base + ".mov")
+    i = 2
+    while os.path.lexists(cand):
+        cand = os.path.join(out_dir, f"{base} ({i}).mov")
+        i += 1
+    return cand
+
+
+def decode_png(b64, fid):
+    if not isinstance(b64, str) or not b64:
+        raise HttpError(400, f"Frame {fid} is not a base64 PNG")
+    if b64.startswith("data:"):
+        head, _, b64 = b64.partition(",")
+        if head.lower() not in ("data:image/png;base64",):
+            raise HttpError(400, f"Frame {fid} is not a PNG data URL")
+    try:
+        data = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise HttpError(400, f"Frame {fid} has invalid base64")
+    if not data.startswith(PNG_SIG) or len(data) < 33:
+        raise HttpError(400, f"Frame {fid} is not a PNG image")
+    return data
+
+
+def png_size(data):
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def start_captions_prores_job(body):
+    fps_arg, fps_num = parse_caption_fps(body.get("fps"))
+    out_dir = caption_output_dir(body.get("outputDir"))
+    title = body.get("title") or ""
+    tmp = None
+    if body.get("pngDir"):
+        src = check_local_path(body.get("pngDir"), "pngDir", must_exist="dir")
+        names = sorted(n for n in os.listdir(src) if SEQ_RE.match(n))
+        if not names or names[0] != "caption_000001.png":
+            raise HttpError(400, "pngDir has no caption_%06d.png sequence starting at caption_000001.png")
+        for k, n in enumerate(names, 1):
+            if n != f"caption_{k:06d}.png":
+                raise HttpError(400, f"pngDir sequence has a gap at frame {k}")
+            full = os.path.join(src, n)
+            if os.path.islink(full) and not _inside(os.path.realpath(full), src):
+                raise HttpError(403, f"{n} is a symlink pointing outside pngDir")
+        if not title:
+            title = re.sub(r"_Captions_[\d.]+fps$", "", os.path.basename(src)) or "Captions"
+        seq_dir, total, uniq = src, len(names), len(names)
+    else:
+        uf, order = body.get("uniqueFrames"), body.get("frameOrder")
+        if not isinstance(uf, dict) or not uf:
+            raise HttpError(400, "Missing uniqueFrames (or pngDir)")
+        if not isinstance(order, list) or not order:
+            raise HttpError(400, "Missing frameOrder")
+        if len(uf) > CAPTION_MAX_UNIQUE:
+            raise HttpError(413, "Too many unique frames")
+        if len(order) > CAPTION_MAX_FRAMES:
+            raise HttpError(413, "Too many frames")
+        for fid in uf:
+            if not FRAME_ID_RE.match(str(fid)):
+                raise HttpError(400, "Invalid frame id")
+        for fid in order:
+            if not isinstance(fid, str) or fid not in uf:
+                raise HttpError(400, f"frameOrder references unknown frame id")
+        decoded = {fid: decode_png(v, fid) for fid, v in uf.items()}
+        sizes = {png_size(d) for d in decoded.values()}
+        if len(sizes) != 1:
+            raise HttpError(400, "All caption frames must have the same width and height")
+        w, h = sizes.pop()
+        if not (16 <= w <= 8192 and 16 <= h <= 8192):
+            raise HttpError(400, "Caption frame size out of range")
+        tmp = tempfile.mkdtemp(prefix="sb-captions-")
+        try:
+            os.chmod(tmp, 0o700)
+            uniq_dir = os.path.join(tmp, "u"); seq_dir = os.path.join(tmp, "seq")
+            os.mkdir(uniq_dir); os.mkdir(seq_dir)
+            idx = {}
+            for i, (fid, data) in enumerate(decoded.items()):
+                fn = os.path.join(uniq_dir, f"u{i:06d}.png")
+                with open(fn, "wb") as f:
+                    f.write(data)
+                idx[fid] = fn
+            for k, fid in enumerate(order, 1):
+                os.symlink(idx[fid], os.path.join(seq_dir, f"caption_{k:06d}.png"))
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        total, uniq = len(order), len(decoded)
+    out = pick_caption_output(out_dir, title, fps_num)
+    job_id = uuid.uuid4().hex
+    with JOBS_LOCK:
+        old = [k for k, j in JOBS.items() if j["status"] != "running" and time.time() - j.get("finishedAt", time.time()) > 3600]
+        for k in old:
+            JOBS.pop(k, None)
+        JOBS[job_id] = {"jobId": job_id, "kind": "captions-prores4444", "status": "running", "done": 0, "total": total,
+                        "progress": 0.0, "skipped": 0, "created": 0, "errors": [], "currentFile": os.path.basename(out),
+                        "outputPath": out, "frames": total, "uniqueFrames": uniq, "fps": fps_num, "startedAt": time.time()}
+    threading.Thread(target=run_captions_prores_job, args=(job_id, seq_dir, fps_arg, out, tmp), daemon=True).start()
+    return job_id, total, uniq
+
+
+def run_captions_prores_job(job_id, seq_dir, fps_arg, out, tmp):
+    part = os.path.join(os.path.dirname(out), f".{os.path.basename(out)}.{uuid.uuid4().hex[:8]}.part.mov")
+    try:
+        cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats",
+               "-framerate", fps_arg, "-i", os.path.join(seq_dir, "caption_%06d.png"),
+               "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-vendor", "apl0",
+               "-movflags", "+faststart", "-f", "mov", part]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        errbuf = []
+        te = threading.Thread(target=lambda: errbuf.append(p.stderr.read()), daemon=True); te.start()
+        for line in p.stdout:
+            if line.startswith("frame="):
+                try:
+                    n = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    continue
+                with JOBS_LOCK:
+                    j = JOBS[job_id]
+                    j["done"] = min(n, j["total"])
+                    j["progress"] = round(min(1.0, n / max(1, j["total"])), 4)
+        rc = p.wait(); te.join(5)
+        if rc != 0:
+            raise RuntimeError(f"ffmpeg failed (exit {rc}): {''.join(errbuf).strip()[-400:]}")
+        if os.path.lexists(out):
+            out = pick_caption_output(os.path.dirname(out), os.path.basename(out).rsplit(" - Captions Alpha", 1)[0], JOBS[job_id]["fps"])
+        os.replace(part, out)
+        with JOBS_LOCK:
+            j = JOBS[job_id]
+            j.update(status="done", done=j["total"], progress=1.0, created=1, outputPath=out,
+                     sizeBytes=os.path.getsize(out), currentFile=None)
+            j["result"] = {"outputPath": out, "frames": j["frames"], "uniqueFrames": j["uniqueFrames"], "fps": j["fps"], "sizeBytes": j["sizeBytes"]}
+    except Exception as e:
+        with JOBS_LOCK:
+            JOBS[job_id].update(status="error", error=str(e), currentFile=None)
+            JOBS[job_id]["errors"].append(str(e))
+    finally:
+        if os.path.exists(part):
+            try: os.remove(part)
+            except OSError: pass
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        with JOBS_LOCK:
+            JOBS[job_id]["finishedAt"] = time.time()
 
 
 def _has_audio(path):

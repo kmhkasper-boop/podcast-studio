@@ -1,4 +1,4 @@
-# Podcast Studio Helper (v4.1.0 — Optional Local Companion)
+# Podcast Studio Helper (v4.2.0 — Optional Local Companion)
 
 Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
@@ -41,3 +41,18 @@ Restart Podcast Studio Helper after installing and click **Transcribe Dutch** in
 ```bash
 python3 server.py --port 8789
 ```
+
+
+## v4.2.0 — ProRes 4444 Alpha captions (Storyboard Studio)
+
+`POST /api/captions-prores4444` (token + exact origin + JSON required, body up to 128 MB) turns Storyboard Studio's alpha
+captions into a DaVinci Resolve-ready **ProRes 4444 `.mov` with alpha** (`prores_ks`, profile 4444, `yuva444p10le`).
+
+- Storyboard Studio sends deduplicated frames: `{title, fps, outputDir?, uniqueFrames: {id: base64 PNG}, frameOrder: [id, ...]}`.
+  Each unique PNG is written once to a private temp folder; the sequence is built from symlinks (no duplicate copies).
+- Or convert an exported, unzipped PNG folder: `{pngDir: "/path/Title_Captions_24fps", fps: 24, outputDir?}`.
+- Saves to `~/Desktop` by default as `<Title> - Captions Alpha (<fps>fps).mov` (never overwrites; adds " (2)" etc).
+- Background job: poll `GET /api/job/<id>` for `progress` (0..1); when done it has `outputPath`, `frames`,
+  `uniqueFrames`, `fps`, `sizeBytes` (also under `result`). Temp files are always removed.
+
+Manual equivalent: `ffmpeg -framerate 24 -i caption_%06d.png -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le -vendor apl0 captions_alpha.mov`
