@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio"><svg class="ico brand-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v4.5</span>
+    <span class="pill ver" id="verPill">v4.6</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -160,6 +160,7 @@
           <button id="syncWaveToggleBtn" title="Show camera scratch-audio waveform inside V1-V5 video tracks for visual sync (never mixed into export)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 12h2l2-5 3 10 3-13 3 16 3-10 2 2h2"/></svg>Sync Wave</button>
           <button id="addVideoTrackBtn" title="Add another camera or B-roll video track"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>Video Track</button>
           <button id="addAudioTrackBtn" title="Add an extra audio track (intro music, jingle, or mic WAV)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>Audio Track</button>
+          <button id="autoLevelMicsBtn" class="accent2" title="Opt-in: measures each mic's active speech level (pauses ignored) and sets every mic's gain so they all match -18 dBFS speech. Peak-safe, one undo step (⌘Z)."><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 18V9M9 18V5M14 18v-7M19 18V7"/><path d="M3 21h18" /></svg>Auto-Level Mics</button>
           <button id="addCaptionCueBtn" title="Add a new Dutch caption cue at the playhead on C1"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>Caption Cue</button>
           <span class="tool-sep"></span>
           <label class="zoom-wrap" title="Zoom timeline (or ⌘/Ctrl + mouse wheel)">
@@ -201,7 +202,7 @@
         <div class="tool-group">
           <button id="undoBtn" title="Undo (⌘Z)" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8.5 5 4 9.5l4.5 4.5"/><path d="M4 9.5h10a5.5 5.5 0 0 1 0 11h-3"/></svg></button>
           <button id="redoBtn" title="Redo (⌘⇧Z)" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M15.5 5 20 9.5l-4.5 4.5"/><path d="M20 9.5H10a5.5 5.5 0 0 0 0 11h3"/></svg></button>
-          <button id="transcriptToggleBtn" title="Toggle Dutch Transcript &amp; Captions text-based editor"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10.5 10.2a2.2 2.2 0 1 0 0 3.6M17 10.2a2.2 2.2 0 1 0 0 3.6"/></svg>Transcript</button>
+          <button id="transcriptToggleBtn" title="Toggle Transcript &amp; Captions text-based editor (Auto-Transcribe lives here)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10.5 10.2a2.2 2.2 0 1 0 0 3.6M17 10.2a2.2 2.2 0 1 0 0 3.6"/></svg>Transcript</button>
         </div>
 
         <div class="spacer"></div>
@@ -264,16 +265,20 @@
       <!-- Phase 2 & 4: Multicam Monitor, Live 1-5 Switcher & Auto-Switch (Multitrack + Stereo Diarization) -->
       <div id="multicamPanel" class="multicam-panel" hidden>
         <div class="mc-top">
-          <div class="mc-pgm-col">
-            <div class="mc-pgm-head">
+          <div class="mc-pgm-col" id="pgmCol">
+            <div class="mc-pgm-head" id="pgmHead">
               <span class="mc-pgm-title"><span class="pgm-tally-dot"></span>Program Monitor</span>
+              <span id="pgmFloatCam" class="pgm-float-cam"></span>
               <span class="spacer"></span>
+              <button id="pgmPlayBtn" class="icon-btn pgm-float-only" title="Play (Space)" aria-label="Play / Pause"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.8v14.4L19 12z" fill="currentColor" stroke="none"/></svg></button>
               <span id="pgmTimeOverlay" class="pgm-time-overlay">00:00.0</span>
+              <button id="pgmFloatBtn" class="icon-btn pgm-float-btn" title="Pop the Program Monitor out into a floating window you can move and resize"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="12" height="12" rx="2"/><path d="M9 7V5.5A1.5 1.5 0 0 1 10.5 4H19a2 2 0 0 1 2 2v8.5a1.5 1.5 0 0 1-1.5 1.5H18"/></svg><span>Float</span></button>
               <button id="fsPreviewBtn" class="icon-btn fs-btn" title="Fullscreen preview (F)" aria-label="Fullscreen preview (F)"><svg class="ico" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>Fullscreen</span><kbd>F</kbd></button>
             </div>
             <div class="mc-pgm-frame">
-              <canvas id="pgmCanvas" width="640" height="360"></canvas>
+              <canvas id="pgmCanvas" width="1280" height="720"></canvas>
               <div id="pgmBadge" class="pgm-badge">PGM · CAM 1</div>
+              <div id="pgmResizeHandle" class="pgm-resize" title="Drag to resize" hidden></div>
             </div>
           </div>
           <div class="mc-mv-col">
@@ -356,7 +361,7 @@
         <div class="tr-head">
           <strong>📝 Transcript &amp; Dutch Captions</strong>
           <input id="trSearchInput" type="text" placeholder="Search words…" style="width:150px">
-          <button id="trTranscribeBtn" class="accent2" title="Run local Dutch Whisper STT via Local Helper (or import .srt/.vtt/.json)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>Transcribe Dutch</button>
+          <button id="trTranscribeBtn" class="accent2" title="Auto-Transcribe: runs Whisper locally in your browser (no install) and fills the transcript + C1 captions"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>Transcribe</button>
           <button id="trImportBtn" title="Import .srt, .vtt, or Whisper .json transcript"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 8.7v9.3a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18z"/></svg>Import</button>
           <input id="trImportInput" type="file" accept=".srt,.vtt,.json" hidden>
           <button id="trCutBtn" class="danger" title="Ripple-cut selected words across all audio tracks &amp; cameras" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="6" cy="6.5" r="2.5"/><circle cx="6" cy="17.5" r="2.5"/><path d="M8.1 8.1 20 19M8.1 15.9 20 5"/></svg>Cut Selected Text</button>
@@ -371,6 +376,41 @@
           <label class="chk" title="Preview &amp; burn Dutch captions into exported video">
             <input type="checkbox" id="capBurnChk" checked> Burn Captions
           </label>
+        </div>
+        <div id="trSttRow" class="tr-stt-row">
+          <label class="inline-ctrl"><span class="muted">Language</span>
+            <select id="trLangSel" aria-label="Transcription language">
+              <option value="auto">Auto-detect</option>
+              <option value="nl">Dutch (nl)</option>
+              <option value="en">English (en)</option>
+              <option value="de">German (de)</option>
+              <option value="fr">French (fr)</option>
+            </select>
+          </label>
+          <label class="inline-ctrl"><span class="muted">Model</span>
+            <select id="trModelSel" aria-label="Whisper model">
+              <option value="onnx-community/whisper-base_timestamped">Base · fast (~150 MB)</option>
+              <option value="onnx-community/whisper-small_timestamped">Small · more accurate (~500 MB)</option>
+            </select>
+          </label>
+          <label class="inline-ctrl" id="trDeviceWrap" hidden><span class="muted">Speed</span>
+            <select id="trDeviceSel" aria-label="Whisper compute device">
+              <option value="wasm">WebAssembly (safe)</option>
+              <option value="webgpu">WebGPU (faster, experimental)</option>
+            </select>
+          </label>
+          <label class="inline-ctrl"><span class="muted">Engine</span>
+            <select id="trEngineSel" aria-label="Transcription engine">
+              <option value="auto">Auto (Mac Helper if it has Whisper)</option>
+              <option value="browser">In this browser only</option>
+            </select>
+          </label>
+          <span id="trEngineNote" class="muted tr-engine-note"></span>
+          <div id="trProgWrap" class="tr-prog" hidden>
+            <progress id="trProgBar" max="1" value="0"></progress>
+            <span id="trProgText" class="muted" role="status" aria-live="polite"></span>
+            <button id="trCancelBtn" class="danger" hidden>Cancel</button>
+          </div>
         </div>
         <div id="trFillersBar" class="tr-fillers" hidden></div>
         <div id="trWordsFlow" class="tr-words-flow"></div>
@@ -608,13 +648,15 @@
             <h3>🎬 DaVinci Resolve Timeline</h3>
             <div class="form-row">
               <label class="chk"><input type="checkbox" id="resolveStackChk" checked> Include synced camera stack (V2–V6) for Resolve fine-tuning</label>
+              <label class="chk"><input type="checkbox" id="resolveSrtChk" checked> Also download captions as .srt (real subtitles for Resolve)</label>
             </div>
+            <p class="muted tiny" id="resolveCaptionNote"></p>
             <div class="export-btns">
               <button id="exportOtioBtn" class="primary"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7.5 4.5v15M16.5 4.5v15M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/></svg>Export Resolve .otio (Recommended)</button>
               <button id="exportFcpxmlBtn"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export Resolve .fcpxml</button>
               <button id="exportSplitWavsBtn" title="Downloads full-length unedited source mic WAVs for DaVinci Resolve relinking"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>Split Source Mic WAVs (for Resolve)</button>
             </div>
-            <p class="muted tiny">In DaVinci Resolve: import your source media folder into the Media Pool, then <strong>File → Import → Timeline</strong> and select the <code>.otio</code> or <code>.fcpxml</code> file. Relinks directly to your source PolyWAV/audio with channel mapping, mute automation, camera sync offsets, and Dutch caption markers.</p>
+            <p class="muted tiny">In DaVinci Resolve: import your source media folder into the Media Pool, then <strong>File → Import → Timeline</strong> and select the <code>.otio</code> or <code>.fcpxml</code> file. Relinks directly to your source PolyWAV/audio with channel mapping, mute automation, camera sync offsets, and caption markers.</p>
           </div>
           </div>
         </div>
@@ -657,13 +699,13 @@
         <p class="muted">Podcast Studio works 100% in your browser without installing anything. Adding the optional local helper unlocks:</p>
         <ul style="line-height:1.6">
           <li><strong>720p CFR Proxies:</strong> smooth 5-cam editing for heavy 4K Sony FX3 / Canon / VFR iPhone clips.</li>
-          <li><strong>Local Dutch Speech-to-Text:</strong> runs <code>mlx-whisper</code> (Apple Silicon) or <code>faster-whisper</code> offline on your computer.</li>
+          <li><strong>Optional faster Speech-to-Text:</strong> (the in-browser Transcribe works without the helper) runs <code>mlx-whisper</code> (Apple Silicon) or <code>faster-whisper</code> offline on your computer.</li>
           <li><strong>Fast Native 1080p / 4K Render:</strong> native <code>ffmpeg</code> export with the same transparent Clean Limiter.</li>
         </ul>
         <h3>Setup (macOS / Linux / Windows)</h3>
         <pre class="code-block">1. Unzip Podcast-Studio-Helper-Mac.zip and double-click install.command
    (or run manually: python3 helper/server.py --port 8789)
-2. Optional Dutch STT:
+2. Optional extra-fast speech-to-text (NOT needed — Transcribe already runs in your browser):
    Apple Silicon Mac: pip3 install mlx-whisper
    Intel / Linux / Win: pip3 install faster-whisper</pre>
         <div class="helper-local-box">
@@ -695,7 +737,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v4.5 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v4.6 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">

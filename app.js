@@ -267,6 +267,7 @@
     if ((step === 'edit' || step === 'export') && state.tracks.length === 0) return;
     if (step !== 'edit') stopPlayback();
     state.step = step;
+    updatePgmFloatVisibility();
     $('viewImport').hidden = step !== 'import';
     $('viewEdit').hidden = step !== 'edit';
     $('viewExport').hidden = step !== 'export';
@@ -548,7 +549,13 @@
     const videoEl = document.createElement('video');
     videoEl.src = url;
     videoEl.muted = true;
-    videoEl.addEventListener('seeked', () => { if (!state.playing && state.step === 'edit') updateMulticamMonitors(false); });
+    videoEl.addEventListener('seeked', () => {
+      if (videoEl._pendingSeek != null && !state.playing) {
+        const t = videoEl._pendingSeek; videoEl._pendingSeek = null;
+        if (Math.abs(videoEl.currentTime - t) > 0.015) { try { videoEl.currentTime = t; return; } catch {} }
+      }
+      if (!state.playing && state.step === 'edit') updateMulticamMonitors(false);
+    });
     videoEl.playsInline = true;
     videoEl.preload = 'auto';
 
@@ -698,6 +705,7 @@
     $('camImportSection').hidden = !hasCams;
     $('camCountLbl').textContent = String(state.cameras.length);
     $('multicamPanel').hidden = !hasCams;
+    if (!hasCams && pgmFloat.on) setPgmFloating(false);
     $('camLaneRow').hidden = !hasCams;
     syncExportModeUI();
   }
@@ -1529,9 +1537,20 @@
     ctx.drawImage(videoEl, (W - dw) / 2, (H - dh) / 2, dw, dh);
   }
 
-  function drawMulticamFrameOnCtx(ctx, W, H, srcTime, includeOverlays) {
-    ctx.fillStyle = '#09090e';
-    ctx.fillRect(0, 0, W, H);
+  // v4.6: last-good-frame hold for the LIVE monitors — while the active <video> is seeking / re-buffering the
+  // monitor keeps showing the previous decoded frame (overlays + captions are still drawn fresh on top), so
+  // scrubbing and starting playback never flash black or a "Seeking…" card.
+  const monitorHold = new WeakMap();
+  function holdFor(canvas) {
+    let h = monitorHold.get(canvas);
+    if (!h) { const c = document.createElement('canvas'); h = { c, ctx: c.getContext('2d'), has: false, camId: null }; monitorHold.set(canvas, h); }
+    if (h.c.width !== canvas.width || h.c.height !== canvas.height) { h.c.width = canvas.width; h.c.height = canvas.height; h.has = false; }
+    return h;
+  }
+  const monitorStats = { live: 0, hold: 0, pending: 0, outside: 0 };
+  function drawMulticamFrameOnCtx(ctx, W, H, srcTime, includeOverlays, hold) {
+    const held = hold ? holdFor(ctx.canvas) : null;
+    if (!held || !held.has) { ctx.fillStyle = '#09090e'; ctx.fillRect(0, 0, W, H); }
     const fallback = state.cameras[0] ? state.cameras[0].id : null;
     const activeCamId = L.getCameraAtTime(state.cameraCuts, srcTime, fallback);
     const cam = state.cameras.find(c => c.id === activeCamId) || state.cameras[0];
@@ -1543,22 +1562,31 @@
     const activeEnd = Math.max(tIn, (cam.duration || 0) - tOut);
     const inRange = !cam.hidden && camTime >= tIn - 0.05 && camTime <= activeEnd + 0.05;
 
-    if (inRange && cam.videoEl.readyState >= 2) {
-      drawVideoFit(ctx, cam.videoEl, W, H, cam.fit);
+    const frameMode = L.chooseMonitorFrame({ inRange: !cam.hidden && inRange, readyState: cam.videoEl.readyState, seeking: !!cam.videoEl.seeking, hasHeld: !!(held && held.has) });
+    monitorStats[frameMode]++;
+    if (frameMode === 'live' || frameMode === 'hold') {
+      if (frameMode === 'live') {
+        ctx.fillStyle = '#09090e'; ctx.fillRect(0, 0, W, H);
+        drawVideoFit(ctx, cam.videoEl, W, H, cam.fit);
+        if (held) { held.ctx.drawImage(ctx.canvas, 0, 0); held.has = true; held.camId = cam.id; }
+      } else {
+        ctx.drawImage(held.c, 0, 0);
+      }
       // Optional visual fade-in / fade-out from black
       const fIn = Number(cam.fadeIn) || 0, fOut = Number(cam.fadeOut) || 0;
       let blackAlpha = 0;
       if (fIn > 0.01 && (camTime - tIn) < fIn) blackAlpha = Math.max(blackAlpha, 1 - L.clamp((camTime - tIn) / fIn, 0, 1));
       if (fOut > 0.01 && (activeEnd - camTime) < fOut) blackAlpha = Math.max(blackAlpha, 1 - L.clamp((activeEnd - camTime) / fOut, 0, 1));
       if (blackAlpha > 0.005) { ctx.fillStyle = 'rgba(0,0,0,' + blackAlpha.toFixed(3) + ')'; ctx.fillRect(0, 0, W, H); }
-    } else if (inRange) {
+    } else if (frameMode === 'pending') {
       ctx.fillStyle = '#14141f';
       ctx.fillRect(0, 0, W, H);
       ctx.fillStyle = '#9a9ab0';
       ctx.font = '600 ' + Math.round(H * 0.036) + 'px sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('Seeking ' + cam.name + '…', W / 2, H / 2);
+      ctx.fillText('Loading ' + cam.name + '…', W / 2, H / 2);
     } else {
+      if (held) { ctx.fillStyle = '#09090e'; ctx.fillRect(0, 0, W, H); }
       ctx.fillStyle = '#151520';
       ctx.fillRect(0, 0, W, H);
       ctx.fillStyle = '#9a9ab0';
@@ -1714,20 +1742,27 @@
       const inRange = srcT >= cam.offsetSec && srcT <= cam.offsetSec + cam.duration;
       if (state.playing) {
         if (inRange) {
-          if (cam.videoEl.paused) {
-            cam.videoEl.currentTime = targetT;
-            cam.videoEl.playbackRate = state.playbackRate;
-            cam.videoEl.play().catch(() => {});
+          const v = cam.videoEl;
+          if (v.paused) {
+            // v4.6: the scrub already parked the video on this frame — a second seek here is what blanked the picture at play start
+            v._pendingSeek = null;
+            if (L.needsCamSeek(v.currentTime, targetT, 0.06) && !v.seeking) v.currentTime = targetT;
+            v.playbackRate = state.playbackRate;
+            v._playAt = performance.now();
+            v.play().catch(() => {});
           } else {
-            const err = cam.videoEl.currentTime - targetT;
-            if (Math.abs(err) > 0.10) {
-              cam.videoEl.currentTime = targetT;
-              cam.videoEl.playbackRate = state.playbackRate;
-            } else if (Math.abs(err) > 0.025) {
-              // Smooth micro-nudge (±3%) absorbs <video>.play() startup latency without stutter
-              cam.videoEl.playbackRate = L.clamp(state.playbackRate * (err > 0 ? 0.97 : 1.03), 0.5, 2.0);
-            } else if (cam.videoEl.playbackRate !== state.playbackRate) {
-              cam.videoEl.playbackRate = state.playbackRate;
+            const err = v.currentTime - targetT;
+            const act = L.camResyncAction({ err, msSincePlay: performance.now() - (v._playAt || 0), seeking: v.seeking });
+            if (act === 'seek') {
+              v.currentTime = targetT;
+              v.playbackRate = state.playbackRate;
+              v._playAt = performance.now();
+            } else if (act === 'nudge') {
+              // Smooth micro-nudge absorbs <video>.play() startup latency without stutter (stronger while catching up from a cold start)
+              const k = Math.abs(err) > 0.1 ? 0.08 : 0.03;
+              v.playbackRate = L.clamp(state.playbackRate * (err > 0 ? 1 - k : 1 + k), 0.5, 2.0);
+            } else if (v.playbackRate !== state.playbackRate) {
+              v.playbackRate = state.playbackRate;
             }
           }
         } else {
@@ -1740,8 +1775,10 @@
       } else {
         if (!cam.videoEl.paused) cam.videoEl.pause();
         if (cam.videoEl.playbackRate !== state.playbackRate) cam.videoEl.playbackRate = state.playbackRate;
-        if (forceSeek && Math.abs(cam.videoEl.currentTime - targetT) > 0.015) {
-          try { cam.videoEl.currentTime = targetT; } catch {}
+        if (forceSeek && L.needsCamSeek(cam.videoEl.currentTime, targetT, 0.015)) {
+          // coalesce scrub seeks: one in flight at a time, the newest target is applied when it lands ('seeked')
+          if (cam.videoEl.seeking) cam.videoEl._pendingSeek = targetT;
+          else { try { cam.videoEl.currentTime = targetT; } catch {} }
         }
       }
     }
@@ -1754,10 +1791,11 @@
     // Draw Program Monitor
     const cv = $('pgmCanvas');
     const ctx = cv.getContext('2d');
-    const activeCam = drawMulticamFrameOnCtx(ctx, cv.width, cv.height, srcT, true);
+    const activeCam = drawMulticamFrameOnCtx(ctx, cv.width, cv.height, srcT, true, true);
     if (activeCam) {
       const idx = state.cameras.indexOf(activeCam) + 1;
       $('pgmBadge').textContent = 'PGM · ' + formatCamLabel(activeCam, idx - 1);
+      if (pgmFloat.on) $('pgmFloatCam').textContent = formatCamLabel(activeCam, idx - 1);
     }    drawFsPreview();
   }
 
@@ -2024,6 +2062,48 @@
     else renderDebounceTimer = setTimeout(run, 90);
   }
 
+  // =========================================================================
+  // v4.6: opt-in "Auto-Level Mics" — gated active-speech loudness per mic -> gainDb so every mic matches (-18 dBFS speech)
+  // =========================================================================
+  const AUTO_LEVEL_TARGET_DB = -18;
+  async function autoLevelMics() {
+    if (state.tracks.length === 0) { toast('Load audio first'); return null; }
+    let list = state.tracks.filter(t => !t.hidden && !t.isMainMix && !t.isSilent && !t.muted && state.buffers[t.id] && state.buffers[t.id].length > 0);
+    if (list.length > 1) { const noMix = list.filter(t => !T.isMainMixName(t.name)); if (noMix.length > 0) list = noMix; }   // a 'Stereo Mix' reference next to real mics is not a mic
+    if (list.length === 0) list = state.tracks.filter(t => !t.hidden && !t.isSilent && state.buffers[t.id] && state.buffers[t.id].length > 0);   // a lone stereo mix
+    if (list.length === 0) { toast('No active mic tracks to level'); return null; }
+    const btn = $('autoLevelMicsBtn');
+    if (btn) { btn.disabled = true; btn.classList.add('busy'); }
+    try {
+      const measures = [];
+      for (const trk of list) {
+        await new Promise(r => setTimeout(r, 0));          // keep the UI alive between long tracks
+        const skip = (state.cuts || []).map(c => ({ start: c.start, end: c.end })).concat((trk.regions || []).map(r => ({ start: r.start, end: r.end })));
+        const m = L.measureSpeechLevel(state.buffers[trk.id], state.sampleRate || 48000, { skip });
+        measures.push(Object.assign({ id: trk.id, name: trk.name }, m));
+      }
+      const plan = L.computeMicMatchGains(measures, { targetDb: AUTO_LEVEL_TARGET_DB, minGainDb: -24, maxGainDb: 24, peakCeilingDb: -1.5 });
+      const applied = plan.filter(p => !p.skipped);
+      if (applied.length === 0) { toast('No speech found on the active tracks — nothing to level'); return { plan, measures }; }
+      const unchanged = applied.every(p => { const t0 = state.tracks.find(t => t.id === p.id); return Math.abs((t0.gainDb || 0) - p.gainDb) < 0.05 && !t0.autoLevel; });
+      if (!unchanged) pushUndo();
+      for (const p of applied) {
+        const trk = state.tracks.find(t => t.id === p.id);
+        trk.gainDb = p.gainDb;
+        trk.autoLevel = false;            // the per-track gentle Auto would stack on top of this absolute gain
+      }
+      rebuildMasterCache(true);           // pushes the new gains into the running live graph too
+      renderTimeline();
+      const limited = applied.filter(p => p.limitedBy).length;
+      const skipped = plan.length - applied.length;
+      const parts = applied.map(p => (p.gainDb >= 0 ? '+' : '') + p.gainDb.toFixed(1));
+      toast('Matched ' + applied.length + (applied.length === 1 ? ' mic' : ' mics') + ' to ' + AUTO_LEVEL_TARGET_DB + ' dBFS speech level (' + parts.join(', ') + ' dB)' + (limited ? ' — ' + limited + ' held back by peaks/range' : '') + (skipped ? ' — ' + skipped + ' skipped (no speech)' : '') + '. ⌘Z undoes it.');
+      return { plan, measures };
+    } finally {
+      if (btn) { btn.disabled = false; btn.classList.remove('busy'); }
+    }
+  }
+
   function updateLoudnessBadge() {
     if (!masterCache || masterCache.duration <= 0) { $('lufsText').textContent = 'No audio'; return; }
     const pkStr = masterCache.outputPeakDb <= -110 ? '-∞' : masterCache.outputPeakDb.toFixed(1);
@@ -2045,6 +2125,7 @@
     for (const c of state.cameras) { try { c.videoEl.pause(); } catch {} }
     state.playing = false;
     state.playbackRate = 1;
+    updatePgmPlayIcon();
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
     if (typeof fsState !== 'undefined' && fsState.open) { drawFsPreview(); fsShowHud(); }
     $('playBtn').innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M7 4.8v14.4L19 12z\" fill=\"currentColor\" stroke=\"none\"/></svg><span>Play</span>";
@@ -2090,6 +2171,7 @@
     playStartOutTime = startSec;
     state.playing = true;
     state.playbackRate = rate || 1;
+    updatePgmPlayIcon();
     $('playBtn').innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M7 5h3.6v14H7zM13.4 5H17v14h-3.6z\" fill=\"currentColor\" stroke=\"none\"/></svg><span>Pause</span>";
 
     const tick = () => {
@@ -2105,6 +2187,114 @@
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
+  }
+
+  // =========================================================================
+  // v4.6: Program Monitor pop-out — a floating, draggable, resizable window (Dock / Esc / re-click Float to snap back)
+  // =========================================================================
+  const pgmFloat = { on: false, rect: null, slot: null };
+  const PGM_ICON_PLAY = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.8v14.4L19 12z" fill="currentColor" stroke="none"/></svg>';
+  const PGM_ICON_PAUSE = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z" fill="currentColor" stroke="none"/></svg>';
+  function loadPgmRect() {
+    try { const r = JSON.parse(localStorage.getItem('ps_pgm_float') || 'null'); if (r && isFinite(r.x) && isFinite(r.y) && isFinite(r.w)) return r; } catch {}
+    return null;
+  }
+  function applyPgmRect(r) {
+    const col = $('pgmCol');
+    pgmFloat.rect = r;
+    col.style.left = r.x + 'px'; col.style.top = r.y + 'px'; col.style.width = r.w + 'px'; col.style.height = r.h + 'px';
+  }
+  function reclampPgmFloat() {
+    if (!pgmFloat.on || !pgmFloat.rect) return;
+    applyPgmRect(L.clampFloatRect(pgmFloat.rect, window.innerWidth, window.innerHeight));
+  }
+  function updatePgmPlayIcon() {
+    const b = $('pgmPlayBtn'); if (!b) return;
+    const want = state.playing ? 'pause' : 'play';
+    if (b.dataset.state !== want) { b.innerHTML = state.playing ? PGM_ICON_PAUSE : PGM_ICON_PLAY; b.dataset.state = want; b.title = state.playing ? 'Pause (Space)' : 'Play (Space)'; }
+  }
+  function updatePgmFloatVisibility() {
+    const col = $('pgmCol'); if (!col || !pgmFloat.on) return;
+    col.style.display = (state.step === 'edit' && state.cameras.length > 0) ? '' : 'none';
+  }
+  function setPgmFloating(on) {
+    const col = $('pgmCol'); if (!col) return false;
+    on = !!on;
+    if (on === pgmFloat.on) return pgmFloat.on;
+    if (on) {
+      if (state.cameras.length === 0) { toast('Load a camera first to pop out the Program Monitor'); return false; }
+      const slot = document.createElement('div');
+      slot.id = 'pgmSlot'; slot.className = 'mc-pgm-slot';
+      col.parentNode.insertBefore(slot, col);
+      pgmFloat.slot = slot;
+      document.body.appendChild(col);
+      col.classList.add('pgm-floating');
+      $('multicamPanel').classList.add('pgm-floated');
+      const base = loadPgmRect() || { x: window.innerWidth - 560 - 24, y: 96, w: 540 };
+      pgmFloat.on = true;
+      applyPgmRect(L.clampFloatRect(base, window.innerWidth, window.innerHeight));
+      $('pgmFloatBtn').classList.add('on');
+      $('pgmFloatBtn').querySelector('span').textContent = 'Dock';
+      $('pgmFloatBtn').title = 'Dock the Program Monitor back into the editor (Esc)';
+      $('pgmResizeHandle').hidden = false;
+    } else {
+      try { localStorage.setItem('ps_pgm_float', JSON.stringify(pgmFloat.rect)); } catch {}
+      col.classList.remove('pgm-floating');
+      col.style.cssText = '';
+      if (pgmFloat.slot && pgmFloat.slot.parentNode) { pgmFloat.slot.parentNode.insertBefore(col, pgmFloat.slot); pgmFloat.slot.remove(); }
+      else $('multicamPanel').querySelector('.mc-top').prepend(col);
+      pgmFloat.slot = null;
+      pgmFloat.on = false;
+      $('multicamPanel').classList.remove('pgm-floated');
+      $('pgmFloatBtn').classList.remove('on');
+      $('pgmFloatBtn').querySelector('span').textContent = 'Float';
+      $('pgmFloatBtn').title = 'Pop the Program Monitor out into a floating window you can move and resize';
+      $('pgmResizeHandle').hidden = true;
+    }
+    updatePgmPlayIcon();
+    updateMulticamMonitors(false);
+    return pgmFloat.on;
+  }
+  function initPgmFloat() {
+    const col = $('pgmCol'); if (!col) return;
+    $('pgmFloatBtn').onclick = () => setPgmFloating(!pgmFloat.on);
+    $('pgmPlayBtn').onclick = e => { e.stopPropagation(); togglePlay(); };
+    // drag by the title bar
+    const head = $('pgmHead');
+    head.addEventListener('pointerdown', e => {
+      if (!pgmFloat.on || e.button !== 0 || e.target.closest('button')) return;
+      e.preventDefault();
+      head.setPointerCapture(e.pointerId);
+      const start = { px: e.clientX, py: e.clientY, r: Object.assign({}, pgmFloat.rect) };
+      col.classList.add('dragging');
+      const move = ev => applyPgmRect(L.clampFloatRect({ x: start.r.x + ev.clientX - start.px, y: start.r.y + ev.clientY - start.py, w: start.r.w }, window.innerWidth, window.innerHeight));
+      const up = ev => {
+        head.removeEventListener('pointermove', move); head.removeEventListener('pointerup', up); head.removeEventListener('pointercancel', up);
+        try { head.releasePointerCapture(ev.pointerId); } catch {}
+        col.classList.remove('dragging');
+        try { localStorage.setItem('ps_pgm_float', JSON.stringify(pgmFloat.rect)); } catch {}
+      };
+      head.addEventListener('pointermove', move); head.addEventListener('pointerup', up); head.addEventListener('pointercancel', up);
+    });
+    head.addEventListener('dblclick', e => { if (pgmFloat.on && !e.target.closest('button')) setPgmFloating(false); });
+    // corner resize (keeps 16:9)
+    const rh = $('pgmResizeHandle');
+    rh.addEventListener('pointerdown', e => {
+      if (!pgmFloat.on || e.button !== 0) return;
+      e.preventDefault(); e.stopPropagation();
+      rh.setPointerCapture(e.pointerId);
+      const start = { px: e.clientX, r: Object.assign({}, pgmFloat.rect) };
+      col.classList.add('dragging');
+      const move = ev => applyPgmRect(L.resizeFloatRect(start.r, ev.clientX - start.px, window.innerWidth, window.innerHeight));
+      const up = ev => {
+        rh.removeEventListener('pointermove', move); rh.removeEventListener('pointerup', up); rh.removeEventListener('pointercancel', up);
+        try { rh.releasePointerCapture(ev.pointerId); } catch {}
+        col.classList.remove('dragging');
+        try { localStorage.setItem('ps_pgm_float', JSON.stringify(pgmFloat.rect)); } catch {}
+      };
+      rh.addEventListener('pointermove', move); rh.addEventListener('pointerup', up); rh.addEventListener('pointercancel', up);
+    });
+    window.addEventListener('resize', reclampPgmFloat);
   }
 
   // =========================================================================
@@ -2126,7 +2316,7 @@
     ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
     let label = 'PGM';
     if (state.cameras.length > 0) {
-      const cam = drawMulticamFrameOnCtx(ctx, W, H, state.playheadSrc, true);
+      const cam = drawMulticamFrameOnCtx(ctx, W, H, state.playheadSrc, true, true);
       if (cam) label = 'PGM · ' + formatCamLabel(cam, state.cameras.indexOf(cam));
     } else {
       drawExportCardFrame(ctx, W, H, fsOutTime());
@@ -2471,7 +2661,7 @@
       const gainRow = document.createElement('div');
       gainRow.className = 'track-gain';
       const gainInp = document.createElement('input');
-      gainInp.type = 'range'; gainInp.min = '-12'; gainInp.max = '12'; gainInp.step = '0.5'; gainInp.value = String(trk.gainDb || 0);
+      gainInp.type = 'range'; gainInp.min = '-24'; gainInp.max = '24'; gainInp.step = '0.1'; gainInp.value = String(trk.gainDb || 0);
       const gainLbl = document.createElement('span');
       gainLbl.className = 'mono';
       gainLbl.textContent = (trk.gainDb >= 0 ? '+' : '') + Number(trk.gainDb).toFixed(1) + ' dB';
@@ -3046,6 +3236,7 @@
   }
 
   function updateExportSummary() {
+    updateResolveCaptionNote();
     if (!masterCache) return;
     $('exportDurPill').textContent = L.fmtTime(masterCache.duration, true);
     $('previewScrub').max = String(Math.max(0.1, masterCache.duration));
@@ -3368,6 +3559,7 @@
   }
 
   function updateHelperUI() {
+    if ($('trEngineNote') && typeof updateSttNote === 'function') updateSttNote();
     const h = state.helper;
     const btn = $('helperBtn');
     const tokInp = $('helperTokenInput');
@@ -3505,40 +3697,181 @@
     }
   }
 
-  async function transcribeDutchViaHelper() {
-    if (!state.helper.connected) {
-      $('helperModal').hidden = false;
-      toast('Connect Local Helper for offline Dutch Whisper STT, or click Import to load .srt/.vtt/.json');
-      return;
-    }
-    rebuildMasterCache(true);
-    if (!masterCache || masterCache.duration <= 0) return;
-    $('trTranscribeBtn').disabled = true;
-    $('trTranscribeBtn').textContent = '⏳ Transcribing (nl)…';
-    try {
-      const wavBuf = L.encodeWav(masterCache.left, masterCache.right, masterCache.sampleRate, 16);
-      const fd = new FormData();
-      fd.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'master.wav');
-      fd.append('language', 'nl');
-      const r = await fetch(state.helper.url + '/api/transcribe', { method: 'POST', headers: helperHeaders(false), body: fd });
-      const data = await r.json();
-      if (!data.ok) {
-        toast(data.installHint || data.error || 'Transcription unavailable');
-        return;
+  // =========================================================================
+  // v4.6: Auto-Transcribe — 100% in-browser Whisper (Transformers.js in a module worker). No Python / pip.
+  //       The optional Mac Helper (mlx-whisper / faster-whisper) is used only when it really has Whisper installed.
+  // =========================================================================
+  const STT_DEFAULTS = { lang: 'auto', model: 'onnx-community/whisper-base_timestamped', device: 'wasm', engine: 'auto' };
+  let sttWorker = null, sttJob = null;
+  function loadSttPrefs() {
+    let p = {};
+    try { p = JSON.parse(localStorage.getItem('ps_stt') || '{}') || {}; } catch {}
+    return Object.assign({}, STT_DEFAULTS, p);
+  }
+  function saveSttPrefs() {
+    try { localStorage.setItem('ps_stt', JSON.stringify({ lang: $('trLangSel').value, model: $('trModelSel').value, device: $('trDeviceSel').value, engine: $('trEngineSel').value })); } catch {}
+  }
+  function helperHasWhisper() {
+    const i = state.helper && state.helper.info;
+    return !!(state.helper.connected && i && Array.isArray(i.sttBackends) && i.sttBackends.length > 0);
+  }
+  function updateSttNote() {
+    const note = $('trEngineNote'); if (!note) return;
+    const lang = $('trLangSel').value, eng = $('trEngineSel').value;
+    if (helperHasWhisper() && eng !== 'browser' && lang !== 'auto') note.textContent = 'Mac Helper Whisper (' + state.helper.info.sttBackends.join(', ') + ') will be used for this language — falls back to the in-browser engine if it fails.';
+    else note.textContent = '100% local in your browser (WebAssembly) — nothing to install, audio never leaves this computer. The model downloads once (~150 MB for Base) and is cached.';
+  }
+  function initSttUi() {
+    const p = loadSttPrefs();
+    $('trLangSel').value = p.lang; $('trModelSel').value = p.model; $('trEngineSel').value = p.engine;
+    const hasGpu = !!(navigator.gpu);
+    $('trDeviceWrap').hidden = !hasGpu;
+    $('trDeviceSel').value = hasGpu ? p.device : 'wasm';
+    for (const id of ['trLangSel', 'trModelSel', 'trDeviceSel', 'trEngineSel']) $(id).addEventListener('change', () => { saveSttPrefs(); updateSttNote(); });
+    $('trCancelBtn').onclick = cancelTranscribe;
+    updateSttNote();
+  }
+  function setSttBusy(busy, text, frac) {
+    $('trTranscribeBtn').disabled = !!busy;
+    for (const id of ['trLangSel', 'trModelSel', 'trDeviceSel', 'trEngineSel']) $(id).disabled = !!busy;
+    $('trProgWrap').hidden = !busy && !text;
+    $('trCancelBtn').hidden = !busy;
+    if (text != null) $('trProgText').textContent = text;
+    if (frac != null) $('trProgBar').value = Math.max(0, Math.min(1, frac));
+    $('trTranscribeBtn').classList.toggle('busy', !!busy);
+  }
+  function cancelTranscribe() {
+    if (!sttJob) return;
+    sttJob.cancelled = true;
+    if (sttWorker) { try { sttWorker.terminate(); } catch {} sttWorker = null; }
+    if (sttJob.reject) sttJob.reject(new Error('cancelled'));
+  }
+  /** One message round trip to the Whisper worker; resolves on 'ready' / 'result'. */
+  function sttCall(msg, transfer, onMsg) {
+    return new Promise((resolve, reject) => {
+      if (!sttWorker) {
+        try { sttWorker = new Worker(window.__psSttWorkerUrl || 'whisper-worker.js', { type: 'module' }); }
+        catch (err) { reject(new Error('This browser/page cannot start the Whisper worker (' + err.message + '). Open Podcast Studio from its https:// address.')); return; }
       }
+      const w = sttWorker;
+      sttJob.reject = reject;
+      w.onmessage = e => {
+        const m = e.data || {};
+        if (m.type === 'result' || m.type === 'ready') { sttJob.reject = null; resolve(m); }
+        else if (m.type === 'error') { sttJob.reject = null; reject(new Error(m.message)); }
+        else if (onMsg) onMsg(m);
+      };
+      w.onerror = e => { sttJob.reject = null; reject(new Error((e && e.message) || 'The Whisper worker failed to start — check your internet connection (the model downloads once).')); };
+      w.postMessage(msg, transfer || []);
+    });
+  }
+  /** Mono 16 kHz speech mix of the whole open take in SOURCE time (cuts are NOT applied, so captions line up). */
+  function renderSpeechForStt() {
+    let tracks = state.tracks.filter(t => !t.hidden && !t.isMainMix && !t.isSilent && state.buffers[t.id] && state.buffers[t.id].length > 0);
+    if (tracks.length === 0) tracks = state.tracks.filter(t => (t.isMainMix || !t.hidden) && state.buffers[t.id] && state.buffers[t.id].length > 0);
+    const neutral = tracks.map(t => Object.assign({}, t, { muted: false, solo: false, hidden: false }));
+    const r = L.renderMix(neutral, state.buffers, { sampleRate: state.sampleRate, duration: state.duration, cuts: [] });
+    const mono = L.downmixResampleMono(r.left, r.right, r.sampleRate, 16000);
+    const gain = L.normalizeForStt(mono, 0.9, 30);
+    return { samples: mono, sr: 16000, normalizedDb: gain };
+  }
+  async function transcribeViaHelper(audio, language) {
+    const wav = L.encodeWav(audio.samples, audio.samples, 16000, 16);
+    const fd = new FormData();
+    fd.append('file', new Blob([wav], { type: 'audio/wav' }), 'speech.wav');
+    fd.append('language', language);
+    const r = await fetch(state.helper.url + '/api/transcribe', { method: 'POST', headers: helperHeaders(false), body: fd });
+    const data = await r.json();
+    if (!data.ok) throw new Error(data.error || ('HTTP ' + r.status));
+    return { words: (data.words || []).map(w => ({ start: w.start, end: w.end, text: w.text })), engine: 'Mac Helper · ' + data.backend, language: data.language || language };
+  }
+  async function transcribeInBrowser(audio, opts) {
+    const SR = 16000;
+    const segs = L.planAudioSegments(audio.samples, SR, { segSec: 600 });
+    const files = {};
+    const t0 = performance.now();
+    setSttBusy(true, 'Loading Whisper (' + (opts.modelLabel) + ')…', 0.02);
+    const ready = await sttCall({ type: 'load', model: opts.model, device: opts.device }, null, m => {
+      if (m.type === 'progress' && m.status === 'progress' && m.total) {
+        files[m.file] = [m.loaded, m.total];
+        let l = 0, t = 0; for (const v of Object.values(files)) { l += v[0]; t += v[1]; }
+        setSttBusy(true, 'Downloading Whisper model ' + (l / 1048576).toFixed(0) + ' / ' + (t / 1048576).toFixed(0) + ' MB — first time only, then cached', 0.02 + 0.18 * (t ? l / t : 0));
+      } else if (m.type === 'status') setSttBusy(true, m.text, null);
+    });
+    const device = ready.device || 'wasm';
+    const words = [];
+    for (let i = 0; i < segs.length; i++) {
+      if (sttJob.cancelled) throw new Error('cancelled');
+      const sg = segs[i];
+      const piece = audio.samples.slice(sg.startSample, sg.endSample);
+      const base = 0.2 + 0.8 * (i / segs.length), span = 0.8 / segs.length;
+      if (L.isNearSilent(piece)) { setSttBusy(true, 'Part ' + (i + 1) + '/' + segs.length + ' is silent — skipped', base + span); continue; }
+      const segDur = piece.length / SR, tSeg = performance.now();
+      const timer = setInterval(() => {
+        const el = (performance.now() - tSeg) / 1000;
+        const fr = 1 - Math.exp(-el / Math.max(8, segDur / 3));
+        setSttBusy(true, 'Transcribing' + (segs.length > 1 ? ' part ' + (i + 1) + '/' + segs.length : '') + ' locally (' + (device === 'webgpu' ? 'WebGPU' : 'WebAssembly') + ') · ' + el.toFixed(0) + ' s' + (i === 0 ? '' : ' · ' + words.length + ' words so far'), base + span * Math.min(0.97, fr));
+      }, 400);
+      try {
+        const res = await sttCall({ type: 'transcribe', id: i, audio: piece, model: opts.model, device: opts.device, language: opts.languageName, offsetSec: sg.startSample / SR }, [piece.buffer], m => { if (m.type === 'status') setSttBusy(true, m.text, null); });
+        words.push(...L.sttChunksToWords(res.chunks, sg.startSample / SR));
+      } finally { clearInterval(timer); }
+    }
+    return { words, engine: 'in-browser Whisper ' + opts.modelLabel + ' · ' + (device === 'webgpu' ? 'WebGPU' : 'WebAssembly'), language: opts.lang };
+  }
+  async function transcribeAuto() {
+    if (sttJob) return;
+    if (state.tracks.length === 0 || state.duration <= 0) { toast('Load audio first, then click Transcribe'); return; }
+    $('transcriptPanel').hidden = false;
+    saveSttPrefs();
+    const lang = $('trLangSel').value, model = $('trModelSel').value;
+    const modelLabel = model.indexOf('small') >= 0 ? 'Small' : 'Base';
+    const opts = { lang, languageName: L.sttLanguageName(lang), model, modelLabel, device: $('trDeviceSel').value || 'wasm' };
+    sttJob = { cancelled: false, reject: null };
+    setSttBusy(true, 'Preparing speech audio…', 0.01);
+    try {
+      await new Promise(r => setTimeout(r, 30));
+      const audio = renderSpeechForStt();
+      let result = null;
+      if ($('trEngineSel').value !== 'browser' && lang !== 'auto' && helperHasWhisper()) {
+        try {
+          setSttBusy(true, 'Transcribing with Mac Helper Whisper…', 0.3);
+          result = await transcribeViaHelper(audio, lang);
+        } catch (err) {
+          toast('Mac Helper Whisper did not work (' + err.message + ') — using the in-browser engine instead.');
+          result = null;
+        }
+      }
+      if (!result) result = await transcribeInBrowser(audio, opts);
+      if (sttJob.cancelled) throw new Error('cancelled');
+      if (!result.words.length) { setSttBusy(false, 'No speech found in this take (is the audio silent or muted?).', 0); toast('No speech found to transcribe'); return; }
       pushUndo();
       state.transcript = {
-        language: data.language || 'nl',
-        words: (data.words || []).map((w, i) => ({ id: 'w_' + (i + 1), start: w.start, end: w.end, text: w.text }))
+        language: lang === 'auto' ? 'auto' : lang,
+        engine: result.engine,
+        words: result.words.map((w, i) => ({ id: 'w_' + (i + 1), start: w.start, end: w.end, text: w.text }))
       };
+      state.customCues = null; state.selectedCueIdx = -1; state.trSelection = null;
       refreshCaptionCues();
       renderTranscriptPanel();
-      toast('Transcribed ' + state.transcript.words.length + ' Dutch words (' + data.backend + ')!');
+      if (state.step === 'edit') renderCaptionLane();
+      setSttBusy(false, 'Done — ' + state.transcript.words.length + ' words · ' + result.engine, 1);
+      toast('Transcribed ' + state.transcript.words.length + ' words (' + result.engine + ') — captions are on C1');
     } catch (err) {
-      toast('Transcription failed: ' + err.message);
+      if (err && err.message === 'cancelled') { setSttBusy(false, 'Transcription cancelled.', 0); toast('Transcription cancelled'); }
+      else {
+        console.warn('Transcribe failed', err);
+        const msg = String((err && err.message) || err);
+        setSttBusy(false, 'Transcription failed: ' + msg + ' — your first run needs internet once to fetch the model. You can also Import an .srt/.vtt/.json transcript.', 0);
+        toast('Transcription failed: ' + msg);
+      }
     } finally {
+      if (sttWorker && sttJob && sttJob.cancelled) sttWorker = null;
+      sttJob = null;
       $('trTranscribeBtn').disabled = false;
-      $('trTranscribeBtn').innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><rect x=\"9\" y=\"3\" width=\"6\" height=\"11\" rx=\"3\"/><path d=\"M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3\"/></svg>Transcribe Dutch";
+      for (const id of ['trLangSel', 'trModelSel', 'trDeviceSel', 'trEngineSel']) $(id).disabled = false;
+      $('trCancelBtn').hidden = true;
+      $('trTranscribeBtn').classList.remove('busy');
     }
   }
 
@@ -3676,7 +4009,7 @@
     const q = ($('trSearchInput').value || '').trim().toLowerCase();
 
     if (words.length === 0) {
-      flow.innerHTML = '<span class="muted">No transcript yet — click <strong>🎙 Transcribe Dutch</strong> (Local Helper) or <strong>📂 Import</strong> an .srt/.vtt/.json file.</span>';
+      flow.innerHTML = '<span class="muted">No transcript yet — click <strong>🎙 Transcribe</strong> (runs in your browser, nothing to install) or <strong>📂 Import</strong> an .srt/.vtt/.json file.</span>';
       fillersBar.hidden = true;
       $('trCutBtn').disabled = true;
       return;
@@ -4802,13 +5135,31 @@
     return cls;
   }
 
+  /** v4.6: captions travel inside .otio/.fcpxml as MARKERS only — so also hand over the real subtitles as .srt (opt-out checkbox). */
+  function resolveCaptionPackage() { refreshCaptionCues(); return L.buildResolveCaptionPackage(Object.assign({}, state, { customCues: state.customCues })); }
+  function resolveSrtCompanion(safeName) {
+    const pkg = resolveCaptionPackage();
+    if (pkg.cueCount === 0) return '';
+    const want = $('resolveSrtChk') ? $('resolveSrtChk').checked : true;
+    if (!want) return ' ' + pkg.cueCount + ' captions are inside as markers.';
+    setTimeout(() => triggerDownload(new Blob([pkg.srt], { type: 'text/plain;charset=utf-8' }), safeName + '.srt'), 350);
+    return ' + ' + safeName + '.srt (' + pkg.cueCount + ' captions: markers inside the timeline, real subtitles via File ▸ Import ▸ Subtitle).';
+  }
+  function updateResolveCaptionNote() {
+    const el = $('resolveCaptionNote'); if (!el) return;
+    const pkg = resolveCaptionPackage();
+    if (pkg.cueCount === 0) { el.innerHTML = '<strong>Captions:</strong> none yet — run <strong>Transcribe</strong> in the editor (Transcript panel) and they will be included.'; return; }
+    el.innerHTML = '<strong>Captions (' + pkg.cueCount + ' cues):</strong> carried inside the <code>.otio</code>/<code>.fcpxml</code> as <em>timeline markers</em> (yellow, marker name = caption text) with your cuts applied — Resolve does not turn markers into a subtitle track. '
+      + 'For real subtitles keep <em>“Also download captions as .srt”</em> ticked and in Resolve use <strong>File ▸ Import ▸ Subtitle…</strong> (18+; older: import the .srt in the Media Pool and drag it onto a subtitle track). If they land an hour off, move the subtitle clip to the timeline start.';
+  }
+
   function exportResolveOtioFile() {
     if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
     const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
     const otio = L.exportResolveOtio(state, { includeCameraStack });
     const safeName = exportBaseName();
     triggerDownload(new Blob([otio], { type: 'application/json;charset=utf-8' }), safeName + '.otio');
-    toast('Downloaded ' + safeName + '.otio for DaVinci Resolve!');
+    toast('Downloaded ' + safeName + '.otio for DaVinci Resolve!' + resolveSrtCompanion(safeName));
     return otio;
   }
 
@@ -4833,7 +5184,7 @@
     const xml = L.exportResolveFcpxml(state, { includeCameraStack });
     const safeName = exportBaseName();
     triggerDownload(new Blob([xml], { type: 'application/xml;charset=utf-8' }), safeName + '.fcpxml');
-    toast('Downloaded ' + safeName + '.fcpxml for DaVinci Resolve!');
+    toast('Downloaded ' + safeName + '.fcpxml for DaVinci Resolve!' + resolveSrtCompanion(safeName));
     return xml;
   }
 
@@ -5498,7 +5849,7 @@
       else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); performRippleCut(); }
       else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); performTrackMuteRegion(); }
       else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); splitSelectedAudioClipAtPlayhead(); }
-      else if (e.key === 'Escape') { e.preventDefault(); clearSelection(); }
+      else if (e.key === 'Escape') { e.preventDefault(); if (pgmFloat.on) setPgmFloating(false); else clearSelection(); }
     });
 
     window.addEventListener('resize', () => {
@@ -5523,7 +5874,8 @@
       if (!p.hidden) renderTranscriptPanel();
     };
     $('trSearchInput').oninput = renderTranscriptPanel;
-    $('trTranscribeBtn').onclick = transcribeDutchViaHelper;
+    $('trTranscribeBtn').onclick = transcribeAuto;
+    initSttUi();
     $('trImportBtn').onclick = () => $('trImportInput').click();
     $('trImportInput').onchange = async e => {
       const f = e.target.files[0]; e.target.value = '';
@@ -5561,6 +5913,8 @@
     $('addVideoTrackBtn').onclick = () => $('addVideoTrackInput').click();
     $('addVideoTrackInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; handleCameraFiles(files); };
     $('addAudioTrackBtn').onclick = () => $('addAudioTrackInput').click();
+    $('autoLevelMicsBtn').onclick = () => { autoLevelMics(); };
+    initPgmFloat();
     $('addAudioTrackInput').onchange = e => { const files = Array.from(e.target.files || []); e.target.value = ''; addExtraAudioTrack(files); };
     $('addCaptionCueBtn').onclick = () => {
       pushUndo();
@@ -5730,6 +6084,11 @@
       syncAllCameras,
       visualSyncCamera: (camId) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return visualSyncCamera(c); },
       nudgeCameraOffset: (camId, delta) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return nudgeCameraOffset(c, delta); },
+      autoLevelMics,
+      setPgmFloating: on => setPgmFloating(on),
+      pgmFloatState: () => ({ on: pgmFloat.on, rect: pgmFloat.rect }),
+      monitorStats: () => Object.assign({}, monitorStats),
+      resetMonitorStats: () => { for (const k of Object.keys(monitorStats)) monitorStats[k] = 0; },
       liveAudio: () => liveEngine ? Object.assign(liveEngine.snapshot(), { levelDb: liveEngine.levelDb(), mode: 'live' }) : (state.playing ? { mode: 'legacy' } : null),
       liveStemCount: () => liveStems ? liveStems.items.length : 0,
       view: () => { const v = getTimelineView(); return { t0: v.t0, t1: v.t1, span: v.span, width: v.width, pxPerSec: v.pxPerSec, extended: v.extended, viewAll: state.viewAll, zoom: state.zoom, maxZoom: v.maxZoom, viewport: $('rulerScroll').clientWidth }; },

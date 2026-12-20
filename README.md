@@ -1,8 +1,15 @@
-# Podcast Studio (v4.5)
+# Podcast Studio (v4.6)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
+
+## What's New in v4.6 — 1-click Transcribe, Auto-Level Mics, floating monitor
+- **Transcribe works out of the box**: Whisper (Transformers.js, `whisper-worker.js`) runs 100% in your browser — Auto / Dutch / English / German / French, Base (~150 MB) or Small (~500 MB) model cached after the first download, progress bar + Cancel, fills the transcript and the C1 caption timeline. The Mac Helper is optional (used only when it has Whisper and the language is fixed); there is no `pip` dead end any more.
+- **DaVinci Resolve**: `.fcpxml` / `.otio` carry captions as *timeline markers* (one per cue, named with the text). They also download a matching `.srt` (untick to skip) — in Resolve use File > Import > Subtitle... to get real subtitles.
+- **Preview flicker fix**: the Program Monitor holds the last good frame, skips redundant seeks and coalesces scrub seeks, so play start and scrub-resume no longer flash.
+- **Auto-Level Mics** (Multitrack Audio toolbar): measures gated speech loudness per mic, sets each gain so speech sits at about -18 dBFS (+-24 dB range, peak-safe), applies live, one Undo. Imports stay clean (Clean Limiter -1.0 dBTP, 0 dB gains).
+- **Bigger Program Monitor + Float**: larger by default; Float pops it out into a draggable, resizable window (title bar: active camera, play/pause, timecode, Dock, Fullscreen). Dock with the button, Esc, or a double-click on the title bar.
 
 ## What's New in v4.5 — Zoom, live mix, better Cam sync
 - **Zoom out always fits.** Zoom 1 now shows the whole take at any length (1–2 h podcasts included; no fixed 500 px floor). New **Fit take / Fit all cams** buttons: *Fit all* stretches the timeline over the full length of long continuous camera clips (e.g. 60 min around an 8 min take) so you can position a camera. Ruler (hh:mm:ss, labels thin out down to ~0.05 px/s), waveforms, video bars and drags are all mapped through one view model; the canvas is capped at 30 000 px.
@@ -40,6 +47,7 @@ Drop an unsorted shoot folder with several takes, several cameras and multitrack
 - **Mac Local Helper Installer:** `dist/Podcast-Studio-Helper-Mac.zip` (see `helper/README.md`)
 
 ## Verification
+- v4.6: `node test-unit.js && node test-takes.js && node test-mxf.js && node test-v45.js && node test-v46.js`, then `python3 test-e2e-v46.py [--real-whisper <folder>]`, `python3 test-e2e-v45.py`, `python3 test-e2e-multitake.py`, `python3 test-e2e.py`.
 - v4.5: `node test-unit.js && node test-takes.js && node test-mxf.js && node test-v45.js`, then `python3 test-e2e-v45.py` (zoom/Fit, live mix, MXF sidecar, Match Playhead), `python3 test-e2e-multitake.py`, `python3 test-e2e.py`.
 ```bash
 node test-unit.js          # 14/14 pure-JS DSP, transcript, diarization, preset & schema tests

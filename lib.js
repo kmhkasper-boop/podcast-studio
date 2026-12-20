@@ -1,4 +1,4 @@
-/* Podcast Studio v4.5 — Core Audio, PolyWAV, Clean Limiter, Multicam Sync & Auto-Switch Engine
+/* Podcast Studio v4.6 — Core Audio, PolyWAV, Clean Limiter, Multicam Sync & Auto-Switch Engine
  * Pure JS, zero dependencies. Works in browser (window.PodcastLib) and Node (module.exports).
  */
 (function (root, factory) {
@@ -3305,6 +3305,253 @@
     return out;
   }
 
+  // =========================================================================
+  // v4.6 — in-browser Whisper helpers, per-mic speech level matching, monitor frame hold, floating monitor geometry
+  // =========================================================================
+  /** Language codes offered by the Transcribe control -> names Transformers.js Whisper understands (auto = detect). */
+  const STT_LANGUAGES = { auto: null, nl: 'dutch', en: 'english', de: 'german', fr: 'french' };
+  function sttLanguageName(code) {
+    const c = String(code || 'auto').toLowerCase();
+    return Object.prototype.hasOwnProperty.call(STT_LANGUAGES, c) ? STT_LANGUAGES[c] : null;
+  }
+
+  /** Stereo/mono -> mono at dstSr by averaging channels and box-averaging samples (plenty for speech recognition). */
+  function downmixResampleMono(left, right, srcSr, dstSr) {
+    const n = left.length;
+    const ratio = srcSr / dstSr;
+    const outLen = Math.max(0, Math.floor(n / ratio));
+    const out = new Float32Array(outLen);
+    const two = !!right && right !== left;
+    for (let i = 0; i < outLen; i++) {
+      const a = Math.floor(i * ratio), b = Math.max(a + 1, Math.min(n, Math.floor((i + 1) * ratio)));
+      let s = 0;
+      for (let k = a; k < b; k++) s += two ? (left[k] + right[k]) * 0.5 : left[k];
+      out[i] = s / (b - a);
+    }
+    return out;
+  }
+
+  /** Peak-normalises quiet recordings for Whisper (max +30 dB). In place; returns the gain that was applied in dB. */
+  function normalizeForStt(samples, targetPeak, maxGainDb) {
+    let peak = 0;
+    for (let i = 0; i < samples.length; i++) { const a = Math.abs(samples[i]); if (a > peak) peak = a; }
+    if (peak < 1e-5) return 0;
+    const want = (targetPeak || 0.9) / peak;
+    const g = Math.min(want, dbToLin(maxGainDb == null ? 30 : maxGainDb));
+    if (Math.abs(g - 1) < 0.02) return 0;
+    for (let i = 0; i < samples.length; i++) samples[i] *= g;
+    return linToDb(g);
+  }
+
+  /** Splits long audio into <= segSec pieces, cutting at the quietest 0.4 s window inside the last searchSec of each piece. */
+  function planAudioSegments(samples, sr, opts) {
+    opts = opts || {};
+    const segN = Math.round((opts.segSec || 600) * sr);
+    const searchN = Math.round((opts.searchSec || 20) * sr);
+    const win = Math.max(1, Math.round((opts.winSec || 0.4) * sr));
+    const hop = Math.max(1, Math.round(win / 2));
+    const out = [];
+    let start = 0;
+    const n = samples.length;
+    while (start < n) {
+      let end = start + segN;
+      if (end >= n - Math.round(sr * 2)) { out.push({ startSample: start, endSample: n }); break; }
+      let best = end, bestE = Infinity;
+      for (let p = Math.max(start + win, end - searchN); p + win <= end; p += hop) {
+        let e = 0;
+        for (let k = p; k < p + win; k += 4) e += samples[k] * samples[k];
+        if (e < bestE) { bestE = e; best = p + (win >> 1); }
+      }
+      end = best;
+      out.push({ startSample: start, endSample: end });
+      start = end;
+    }
+    return out;
+  }
+
+  /** True when a block of 16 kHz samples is (nearly) digital silence — Whisper hallucinates on those, so they are skipped. */
+  function isNearSilent(samples, thresholdDb) {
+    let s = 0;
+    const step = 7;
+    let c = 0;
+    for (let i = 0; i < samples.length; i += step) { s += samples[i] * samples[i]; c++; }
+    return c === 0 || linToDb(Math.sqrt(s / c)) < (thresholdDb == null ? -75 : thresholdDb);
+  }
+
+  const WHISPER_HALLUCINATIONS = [
+    /ondertitel(?:ing|s)?(?: ingediend)? (?:door|van)(?: de)? (?:amara\.org|tt888|npo|stichting)(?: gemeenschap)?/gi,
+    /amara\.org(?: gemeenschap)?/gi,
+    /(?:thanks|thank you) for watching[!. ]*/gi,
+    /subtitles? by (?:the )?[\w.\- ]*(?:community|amara\.org)[\w .]*/gi,
+    /bedankt voor het (?:kijken|luisteren)[!. ]*/gi,
+    /untertitel(?:ung)? (?:der|von|im auftrag)(?: [\w.\-]+){0,3}/gi
+  ];
+
+  /**
+   * Whisper word chunks ([{text, timestamp:[s,e]}]) -> Podcast Studio transcript words ({start,end,text}) in
+   * seconds + offsetSec. Punctuation-only tokens glue to the previous word, broken timestamps are repaired,
+   * runaway repeats and the classic "Ondertiteling door Amara.org" hallucinations are dropped.
+   */
+  function sttChunksToWords(chunks, offsetSec) {
+    const off = Number(offsetSec) || 0;
+    const out = [];
+    for (const c of (chunks || [])) {
+      const text = String((c && c.text) || '').replace(/\s+/g, ' ').trim();
+      const ts = c && c.timestamp;
+      if (!text || !ts || ts[0] == null || !isFinite(Number(ts[0]))) continue;
+      const s = Number(ts[0]);
+      let e = (ts[1] == null || !isFinite(Number(ts[1]))) ? s + 0.35 : Number(ts[1]);
+      if (e < s) e = s + 0.1;
+      if (e - s > 4) e = s + 1.2;
+      if (/^[\s.,!?;:…"'’”“)\]\-–—]+$/.test(text)) {
+        if (out.length) out[out.length - 1].text += text;
+        continue;
+      }
+      out.push({ start: s + off, end: e + off, text });
+    }
+    for (let i = 0; i + 1 < out.length; i++) {
+      if (out[i].end > out[i + 1].start) out[i].end = Math.max(out[i].start + 0.05, out[i + 1].start);
+    }
+    // runaway repeats ("ja ja ja ja ja ja …") — keep the first three
+    const cleaned = [];
+    let run = 0, last = '';
+    for (const w of out) {
+      const key = w.text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+      if (key && key === last) run++; else { run = 1; last = key; }
+      if (run <= 3 || !key) cleaned.push(w);
+    }
+    // known silence hallucinations
+    const joined = [];
+    let pos = 0;
+    const idxAt = [];
+    for (let i = 0; i < cleaned.length; i++) { idxAt.push(pos); joined.push(cleaned[i].text); pos += cleaned[i].text.length + 1; }
+    const str = joined.join(' ');
+    const drop = new Set();
+    for (const re of WHISPER_HALLUCINATIONS) {
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(str))) {
+        const a = m.index, b = m.index + m[0].length;
+        for (let i = 0; i < cleaned.length; i++) { const w0 = idxAt[i], w1 = w0 + cleaned[i].text.length; if (w0 < b && w1 > a) drop.add(i); }
+        if (m[0].length === 0) re.lastIndex++;
+      }
+    }
+    return cleaned.filter((w, i) => !drop.has(i)).map(w => ({ start: Math.round(w.start * 1000) / 1000, end: Math.round(w.end * 1000) / 1000, text: w.text }));
+  }
+
+  /**
+   * Gated active-speech level of one mic: the mean power of the loud 100 ms blocks only, so pauses and room noise
+   * do not pull the reading down. gate = max(-70, p97 block level - 18 dB, noise floor + 8 dB when a distinct noise floor exists). Blocks inside opts.skip
+   * ([{start,end}] seconds: cuts, silenced regions) are ignored.
+   */
+  function measureSpeechLevel(chs, sr, opts) {
+    opts = opts || {};
+    const blockSec = opts.blockSec || 0.1, floorDb = opts.floorDb != null ? opts.floorDb : -60;   // top block below this = no speech
+    const topPct = opts.topPct || 0.97, rangeDb = opts.rangeDb || 18;
+    const skip = opts.skip || [];
+    const c0 = chs[0], c1 = chs.length > 1 ? chs[1] : null;
+    const n = c0.length, bl = Math.max(1, Math.round(sr * blockSec)), nb = Math.floor(n / bl);
+    let peak = 0;
+    const pw = [];
+    for (let b = 0; b < nb; b++) {
+      const mid = (b + 0.5) * blockSec;
+      let skipped = false;
+      for (let k = 0; k < skip.length; k++) if (mid >= skip[k].start && mid < skip[k].end) { skipped = true; break; }
+      const i0 = b * bl;
+      let sum = 0;
+      for (let i = i0; i < i0 + bl; i++) {
+        const a = c0[i], bb = c1 ? c1[i] : a;
+        const aa = a < 0 ? -a : a, ab = bb < 0 ? -bb : bb;
+        if (!skipped) { if (aa > peak) peak = aa; if (ab > peak) peak = ab; }
+        const m = c1 ? (a + bb) * 0.5 : a;
+        sum += m * m;
+      }
+      if (!skipped) pw.push(sum / bl);
+    }
+    const peakDb = linToDb(peak);
+    if (pw.length < 5) return { speechDb: -120, peakDb, activeSec: 0, totalSec: pw.length * blockSec, gateDb: floorDb, noiseFloorDb: -120, noSpeech: true };
+    const dbs = pw.map(p => (p > 1e-12 ? 10 * Math.log10(p) : -120));
+    const sorted = dbs.slice().sort((a, b) => a - b);
+    const top = sorted[Math.min(sorted.length - 1, Math.floor(topPct * (sorted.length - 1)))];
+    const noiseFloorDb = sorted[Math.floor(0.1 * (sorted.length - 1))];
+    // purely relative gate (so the reading does not change when the gain changes) + a distinct noise floor guard
+    const gate = Math.max(-70, top - rangeDb, noiseFloorDb < top - 25 ? noiseFloorDb + 8 : -Infinity);
+    let sel = 0, acc = 0;
+    for (let i = 0; i < dbs.length; i++) if (dbs[i] >= gate) { sel++; acc += pw[i]; }
+    if (sel < 3 || top < floorDb) return { speechDb: -120, peakDb, activeSec: sel * blockSec, totalSec: dbs.length * blockSec, gateDb: gate, noiseFloorDb, noSpeech: true };
+    return { speechDb: 10 * Math.log10(acc / sel), peakDb, activeSec: sel * blockSec, totalSec: dbs.length * blockSec, gateDb: gate, noiseFloorDb, noSpeech: false };
+  }
+
+  /**
+   * Per-mic gain (dB) that brings every measured mic to the same active-speech level.
+   * Clamped to the slider range; a boost never pushes the track's own peak above peakCeilingDb (it is never
+   * turned DOWN just because of a peak when it needs a boost). Returns one entry per input measurement.
+   */
+  function computeMicMatchGains(measures, opts) {
+    opts = opts || {};
+    const target = opts.targetDb != null ? opts.targetDb : -18;
+    const lo = opts.minGainDb != null ? opts.minGainDb : -24, hi = opts.maxGainDb != null ? opts.maxGainDb : 24;
+    const ceil = opts.peakCeilingDb != null ? opts.peakCeilingDb : -1.5;
+    return (measures || []).map(m => {
+      if (!m || m.noSpeech || !isFinite(m.speechDb) || m.speechDb <= -100) return { id: m && m.id, skipped: true, reason: 'no speech', gainDb: null };
+      const desired = target - m.speechDb;
+      let g = desired, limitedBy = null;
+      if (g > hi) { g = hi; limitedBy = 'range'; }
+      if (g < lo) { g = lo; limitedBy = 'range'; }
+      const peakSafe = ceil - m.peakDb;
+      if (g > peakSafe && g > 0) { g = Math.max(0, peakSafe); limitedBy = 'peak'; }
+      g = Math.round(g * 10) / 10;
+      return { id: m.id, skipped: false, gainDb: g, desiredDb: Math.round(desired * 10) / 10, limitedBy, resultSpeechDb: Math.round((m.speechDb + g) * 10) / 10, resultPeakDb: Math.round((m.peakDb + g) * 10) / 10 };
+    });
+  }
+
+  /** What the Program Monitor should draw for a camera right now: the live <video> frame only when it holds a decoded, settled frame. */
+  function chooseMonitorFrame(o) {
+    if (!o.inRange) return 'outside';
+    if (o.readyState >= 2 && !o.seeking) return 'live';
+    return o.hasHeld ? 'hold' : 'pending';
+  }
+  /** Play start / scrub: only seek a camera when it is really off the playhead (never a redundant seek that blanks the picture). */
+  function needsCamSeek(currentTime, target, tolSec) {
+    return Math.abs((Number(currentTime) || 0) - (Number(target) || 0)) > (tolSec == null ? 0.04 : tolSec);
+  }
+  /** Drift handling while playing: 'none' | 'nudge' | 'seek'. No hard seeks while a seek is in flight or right after play() started. */
+  function camResyncAction(o) {
+    const err = Math.abs(o.err), grace = o.msSincePlay != null && o.msSincePlay < (o.graceMs == null ? 700 : o.graceMs);
+    if (o.seeking) return err > 2 ? 'seek' : 'none';
+    if (err > (grace ? 0.35 : 0.10)) return 'seek';
+    if (err > 0.025) return 'nudge';
+    return 'none';
+  }
+
+  /** Floating Program Monitor geometry: keeps the whole window inside the viewport (16:9 video + header). */
+  function clampFloatRect(r, vw, vh, opts) {
+    opts = opts || {};
+    const margin = opts.margin != null ? opts.margin : 6, headH = opts.headH != null ? opts.headH : 34, aspect = opts.aspect || 16 / 9;
+    const minW = opts.minW || 300;
+    const maxW = Math.max(minW, Math.min(opts.maxW || 1600, vw - margin * 2, (vh - margin * 2 - headH) * aspect));
+    const w = clamp(Math.round(Number(r.w) || 480), Math.min(minW, maxW), maxW);
+    const h = Math.round(w / aspect) + headH;
+    const x = clamp(Math.round(Number(r.x) || 0), margin, Math.max(margin, vw - w - margin));
+    const y = clamp(Math.round(Number(r.y) || 0), margin, Math.max(margin, vh - h - margin));
+    return { x, y, w, h };
+  }
+  /** Corner-resize: new width from the pointer delta, same 16:9 ratio, top-left fixed, clamped on screen. */
+  function resizeFloatRect(start, dx, vw, vh, opts) {
+    const r = clampFloatRect({ x: start.x, y: start.y, w: start.w + dx }, vw, vh, opts);
+    return clampFloatRect(r, vw, vh, opts);
+  }
+
+  /** Honest summary of what a Resolve export carries for captions (used by the UI and the tests). */
+  function buildResolveCaptionPackage(state) {
+    const dur = Math.max(0.1, Number(state.duration || 0));
+    const cuts = normalizeCuts(state.cuts || [], dur);
+    const cues = (Array.isArray(state.customCues) && state.customCues.length > 0)
+      ? state.customCues.slice().sort((a, b) => a.start - b.start)
+      : buildCaptionCues((state.transcript && state.transcript.words) || [], cuts, dur);
+    return { cues, cueCount: cues.length, srt: cues.length ? exportSrt(cues) : '', carriedAs: 'markers' };
+  }
+
   return {
     SCHEMA_VERSION,
     TRACK_COLORS,
@@ -3337,6 +3584,8 @@
     computeTimelineView, viewTimeToX, viewXToTime, chooseRulerStep, fmtRulerTime, rulerTicks, MAX_TIMELINE_CANVAS_PX,
     computeCrossCamVisualOffset, combineVisualEstimates, matchPreviewTimes, nudgeCamTime, highPassEnv, combineMotionFlash,
     syncAudioOffset,
+    STT_LANGUAGES, sttLanguageName, downmixResampleMono, normalizeForStt, planAudioSegments, isNearSilent, sttChunksToWords,
+    measureSpeechLevel, computeMicMatchGains, chooseMonitorFrame, needsCamSeek, camResyncAction, clampFloatRect, resizeFloatRect, buildResolveCaptionPackage,
     normalizeCameraCuts,
     getCameraAtTime,
     setCameraSwitchAtTime,
