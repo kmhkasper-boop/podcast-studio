@@ -25,7 +25,7 @@ def st(pg):
 def ok(msg): print("  [PASS] " + msg)
 
 def run(url):
-    print(f"=== Podcast Studio v4.6 MULTI-TAKE E2E ({url}) ===")
+    print(f"=== Podcast Studio v5.0 MULTI-TAKE E2E ({url}) ===")
     raw = urllib.request.urlopen(url).read().decode("utf-8", errors="replace")
     assert raw.startswith("<!doctype html>"), "Line 1 is not <!doctype html>"
     errors, perrs = [], []
@@ -41,7 +41,7 @@ def run(url):
             pg.on("dialog", lambda d: d.dismiss())
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() == "v4.6"
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0")
             ok("v4.6 shell loaded")
 
             # 1. Drop the whole unsorted dump (incl. stale single-take project + MXF twin)
@@ -211,7 +211,7 @@ def run(url):
         shutil.rmtree(work, ignore_errors=True)
     assert not errors, f"Console errors: {errors}"
     assert not perrs, f"Page errors: {perrs}"
-    print("=== ALL v4.6 MULTI-TAKE E2E CHECKS PASSED (0 console/page errors) ===")
+    print("=== ALL v5.0 MULTI-TAKE E2E CHECKS PASSED (0 console/page errors) ===")
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--url", default=None); a = ap.parse_args()

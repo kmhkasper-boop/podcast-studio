@@ -228,6 +228,14 @@
     } else if (handler === 'vide') {
       out.width = u16(b, e + 32);
       out.height = u16(b, e + 34);
+      // v5.0: colour tag (colr / nclx) written by the camera: primaries, transfer (1/6 = Rec.709, 16 = PQ, 18 = HLG), matrix
+      for (const c of childBoxes(b, e + 86, eEnd)) {
+        if (c.type === 'colr' && c.end - c.body >= 10) {
+          const ct = cc(b, c.body);
+          if (ct === 'nclx' || ct === 'nclc') out.colr = { type: ct, primaries: u16(b, c.body + 4), transfer: u16(b, c.body + 6), matrix: u16(b, c.body + 8), fullRange: ct === 'nclx' && c.end - c.body >= 11 ? (b[c.body + 10] >> 7) === 1 : null };
+          break;
+        }
+      }
     }
     return out;
   }
@@ -321,9 +329,11 @@
     });
     let fps = 0;
     if (vt && vt.stts && vt.duration && vt.nSamples) fps = Math.round(vt.nSamples / (vt.duration / vt.timescale) * 100) / 100;
+    let ftyp = '';
+    try { const h = await src.read(0, 16); if (h && h.length >= 12 && cc(h, 4) === 'ftyp') ftyp = cc(h, 8); } catch (e) { ftyp = ''; }
     return {
-      durationSec, creationMs: info.creationMs,
-      video: vt ? { width: (vt.entry && vt.entry.width) || vt.width, height: (vt.entry && vt.entry.height) || vt.height, fps, codec: vt.entry ? vt.entry.format : '' } : null,
+      durationSec, creationMs: info.creationMs, ftyp,
+      video: vt ? { width: (vt.entry && vt.entry.width) || vt.width, height: (vt.entry && vt.entry.height) || vt.height, fps, codec: vt.entry ? vt.entry.format : '', color: (vt.entry && vt.entry.colr) || null } : null,
       audio, parsed: info
     };
   }

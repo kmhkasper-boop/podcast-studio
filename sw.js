@@ -1,5 +1,5 @@
-const CACHE = 'podcast-studio-v4.6';
-const SHELL = ['./', 'index.html', 'style.css', 'lib.js', 'takes.js', 'mxf.js', 'livemix.js', 'whisper-worker.js', 'app.js', 'version.json', 'vendor/mp4-muxer.min.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
+const CACHE = 'podcast-studio-v5.0';
+const SHELL = ['./', 'index.html', 'style.css', 'lib.js', 'takes.js', 'mxf.js', 'livemix.js', 'grade.js', 'graphics.js', 'whisper-worker.js', 'app.js', 'version.json', 'vendor/mp4-muxer.min.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });

@@ -3018,7 +3018,9 @@
         fit: c.fit || 'cover', width: c.width || 0, height: c.height || 0,
         duration: c.duration || 0, syncConfidence: c.syncConfidence || null,
         hasAudio: c.hasAudio !== false, syncMethod: c.syncMethod || null,
-        color: c.color
+        color: c.color,
+        grade: c.grade && typeof c.grade === 'object' ? JSON.parse(JSON.stringify(c.grade)) : undefined,
+        detected: c.detected && typeof c.detected === 'object' ? { id: c.detected.id, label: c.detected.label, confidence: c.detected.confidence, reason: c.detected.reason } : undefined
       })),
       cameraCuts: (state.cameraCuts || []).map(cc => ({
         id: cc.id, start: Math.round(cc.start * 1000) / 1000, camId: cc.camId
@@ -3043,6 +3045,8 @@
         anim: q.anim || 'none'
       })) : null,
       workspaceMode: state.workspaceMode || 'all',
+      graphics: Array.isArray(state.graphics) ? JSON.parse(JSON.stringify(state.graphics)) : [],
+      grading: { refCamId: (state.grading && state.grading.refCamId) || '' },
       showSyncWave: !!state.showSyncWave,
       autoSwitch: {
         wideCamId: state.autoSwitch?.wideCamId || '',
@@ -3121,7 +3125,9 @@
         syncConfidence: c.syncConfidence || null,
         hasAudio: c.hasAudio !== false,
         syncMethod: c.syncMethod || null,
-        color: c.color || CAM_COLORS[idx % CAM_COLORS.length]
+        color: c.color || CAM_COLORS[idx % CAM_COLORS.length],
+        grade: c.grade && typeof c.grade === 'object' ? c.grade : undefined,
+        detected: c.detected && typeof c.detected === 'object' ? c.detected : undefined
       })) : [],
       cameraCuts: Array.isArray(obj.cameraCuts) ? obj.cameraCuts.map(cc => ({
         id: cc.id || uid('cc'), start: Number(cc.start) || 0, camId: String(cc.camId)
@@ -3147,6 +3153,8 @@
         anim: q.anim || 'none'
       })) : null,
       workspaceMode: obj.workspaceMode || 'all',
+      graphics: Array.isArray(obj.graphics) ? obj.graphics : [],
+      grading: { refCamId: String((obj.grading && obj.grading.refCamId) || '') },
       showSyncWave: !!obj.showSyncWave,
       autoSwitch: {
         wideCamId: String(obj.autoSwitch?.wideCamId || ''),
@@ -3173,7 +3181,7 @@
   // =========================================================================
   function ensureTrackClips(trk, totalDuration) {
     if (Array.isArray(trk.clips) && trk.clips.length > 0) return trk.clips;
-    return [{ id: uid('clip'), start: 0, srcStart: 0, duration: Math.max(0.1, Number(totalDuration) || 0), fadeIn: 0, fadeOut: 0, gainDb: 0 }];
+    return [{ id: 'clip_' + String(trk && trk.id != null ? trk.id : 'x') + '_0', start: 0, srcStart: 0, duration: Math.max(0.1, Number(totalDuration) || 0), fadeIn: 0, fadeOut: 0, gainDb: 0 }];
   }
 
   function splitClipAtTime(clips, time) {
@@ -3225,6 +3233,58 @@
       else next.fadeOut = v;
       return next;
     });
+  }
+
+
+  // =========================================================================
+  // 8h. v5.0: per-track clip editing (split / delete / fades) + vertical track zoom + wheel intent
+  // =========================================================================
+  const TRACK_H_MIN = 48, TRACK_H_MAX = 180, TRACK_H_DEFAULT = 84;
+  function clampTrackHeight(h) {
+    const n = Number(h);
+    return Math.round(clamp(Number.isFinite(n) ? n : TRACK_H_DEFAULT, TRACK_H_MIN, TRACK_H_MAX));
+  }
+  /** One wheel notch of Alt/Option + wheel: scroll up = taller lanes (like Resolve). */
+  function stepTrackHeight(current, deltaY) {
+    const dir = deltaY < 0 ? 1 : -1, step = Math.max(4, Math.round(Math.abs(deltaY) > 40 ? 8 : 4));
+    return clampTrackHeight(clampTrackHeight(current) + dir * step);
+  }
+  /** Which timeline zoom a wheel event means: Cmd/Ctrl = horizontal, Alt/Option = vertical track height, else none. */
+  function timelineWheelIntent(e) {
+    if (e && (e.metaKey || e.ctrlKey)) return 'h-zoom';
+    if (e && e.altKey) return 'v-zoom';
+    return 'none';
+  }
+  const MIN_SPLIT_EDGE = 0.1;
+  function clipAtTime(clips, time) {
+    let hit = null;
+    for (const c of (clips || [])) if (time >= c.start - 1e-6 && time < c.start + c.duration - 1e-6) hit = c;
+    return hit;
+  }
+  /** Splits ONLY this track's clip under the playhead. Returns { clips, split, leftId, rightId }. */
+  function splitTrackClip(trk, time, totalDuration) {
+    const clips = ensureTrackClips(trk, totalDuration);
+    const hit = clipAtTime(clips, time);
+    if (!hit || time <= hit.start + MIN_SPLIT_EDGE || time >= hit.start + hit.duration - MIN_SPLIT_EDGE) return { clips, split: false, leftId: hit ? hit.id : null, rightId: null };
+    const next = splitClipAtTime(clips, time);
+    const right = next.find(c => c.id !== hit.id && Math.abs(c.start - Math.round(time * 1000) / 1000) < 1e-3 && c.srcStart > (hit.srcStart || 0));
+    return { clips: next, split: true, leftId: hit.id, rightId: right ? right.id : null };
+  }
+  /** Removes one clip (the rest of a music bed, a mistake…). The last clip of a track cannot be deleted (remove the track instead). */
+  function deleteClip(clips, clipId) {
+    const list = clips || [];
+    if (list.length <= 1 || !list.some(c => c.id === clipId)) return { clips: list.map(c => Object.assign({}, c)), deleted: false };
+    return { clips: list.filter(c => c.id !== clipId).map(c => Object.assign({}, c)), deleted: true };
+  }
+  /** Linear gain 0..1 of a clip's own fade in / fade out at timeline time t (the exact same curve the mixer uses). */
+  function clipFadeGainAt(clip, t) {
+    const cDur = Math.max(0, Number(clip.duration) || 0), rel = t - (Number(clip.start) || 0);
+    if (rel < 0 || rel > cDur) return 0;
+    const fi = Math.max(0, Math.min(Number(clip.fadeIn) || 0, cDur * 0.5)), fo = Math.max(0, Math.min(Number(clip.fadeOut) || 0, cDur * 0.5));
+    let g = 1;
+    if (fi > 1e-4 && rel < fi) g *= 0.5 - 0.5 * Math.cos((Math.PI * Math.max(0, rel)) / fi);
+    if (fo > 1e-4 && (cDur - rel) < fo) g *= 0.5 - 0.5 * Math.cos((Math.PI * Math.max(0, cDur - rel)) / fo);
+    return g;
   }
 
   function fmtAssTime(sec) {
@@ -3615,6 +3675,8 @@
     moveClip,
     trimClip,
     setClipFade,
+    TRACK_H_MIN, TRACK_H_MAX, TRACK_H_DEFAULT, clampTrackHeight, stepTrackHeight, timelineWheelIntent,
+    clipAtTime, splitTrackClip, deleteClip, clipFadeGainAt,
     exportAss,
     findCaptionOverlaps,
     fixCaptionOverlaps,

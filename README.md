@@ -1,10 +1,18 @@
-# Podcast Studio (v4.6)
+# Podcast Studio (v5.0)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
 
-## What's New in v4.6 — 1-click Transcribe, Auto-Level Mics, floating monitor
+## What's New in v5.0 — Audio edit like Resolve, Grading tab, graphics, hovering transport
+- **Audio edit**: sticky timeline bar with horizontal zoom (Fit take / Fit all cams; Ctrl/Cmd + wheel) and a track-height slider 48-180 px (Alt/Option + wheel). Per-track ✂ split (`B` splits only the selected track, Split All splits everything), delete / trim / move clips, per-clip fade handles + numeric fades + quick buttons (baked into live playback and every export). Undo/Redo and Save/Load keep clips and fades.
+- **Grading tab** (`grade.js`): auto-detects each camera's profile (container colour tag + frame statistics: Rec.709, Flat / Log, Phone HDR HLG/PQ), **Auto-Match All Cameras** to Cam 1 or a Natural Podcast Target, per-camera input profile + exposure / contrast / highlights / shadows / temperature / tint / saturation / vibrance / lift-gamma-gain, Before/After, Copy/Paste, Reset, `.cube` LUT export (17³ / 33³). Live in the Program Monitor, Floating Monitor, Fullscreen preview and the 4K/1080p export (WebGL with a Canvas2D fallback).
+- **Whisper**: the in-browser model stays warm across takes (no more stuck "Loading Whisper" on take 2), a 25 s load-stall watchdog retries once and then offers Retry, clearer statuses. Native Apple-silicon transcription via the Mac Helper stays optional: one `pip3 install mlx-whisper`.
+- **Spacebar + hovering transport bar**: Space is always Play/Pause (never scrolls the page); floating bar with ⏮, -5 s, -1 frame, Play/Pause, +1 frame, +5 s, speed 0.5 / 1 / 1.25 / 1.5 / 2x (really changes audio + video speed) and J / K / L shuttle.
+- **Graphics** (`graphics.js`): lower thirds (5 presets, animated slide in/out), timed text, logo / watermark, QR code overlay at any position, on a G1 lane beside C1; rendered in the monitors, preview and the burned-in 4K/1080p export; saved in `.podcast.json`.
+- Tests: `node test-unit.js && node test-takes.js && node test-mxf.js && node test-v45.js && node test-v46.js && node test-grade.js && node test-graphics.js && node test-v50.js`, then `python3 test-e2e-v50.py`.
+
+## Earlier: v4.6 — 1-click Transcribe, Auto-Level Mics, floating monitor
 - **Transcribe works out of the box**: Whisper (Transformers.js, `whisper-worker.js`) runs 100% in your browser — Auto / Dutch / English / German / French, Base (~150 MB) or Small (~500 MB) model cached after the first download, progress bar + Cancel, fills the transcript and the C1 caption timeline. The Mac Helper is optional (used only when it has Whisper and the language is fixed); there is no `pip` dead end any more.
 - **DaVinci Resolve**: `.fcpxml` / `.otio` carry captions as *timeline markers* (one per cue, named with the text). They also download a matching `.srt` (untick to skip) — in Resolve use File > Import > Subtitle... to get real subtitles.
 - **Preview flicker fix**: the Program Monitor holds the last good frame, skips redundant seeks and coalesces scrub seeks, so play start and scrub-resume no longer flash.

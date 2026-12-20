@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio"><svg class="ico brand-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v4.6</span>
+    <span class="pill ver" id="verPill">v5.0</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -154,22 +154,14 @@
           <button id="wsModeAll" class="seg-btn on" title="Show Program/Multiview, Video Tracks (V1-V5), Captions (C1), and Audio Tracks"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 12.5 9 5 9-5"/></svg>All Layers</button>
           <button id="wsModeAudio" class="seg-btn" title="Full-height multitrack audio waveform editing for coughs, clips & fades"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 10.5v3"/></svg>Multitrack Audio</button>
           <button id="wsModeCam" class="seg-btn" title="Emphasize large Program/Multiview monitor + Video Tracks + Camera Cuts"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="6" width="12.5" height="12" rx="2"/><path d="m15.5 10.5 5.5-3v9l-5.5-3z"/></svg>Multicam</button>
+          <button id="wsModeGrade" class="seg-btn" title="Grading: auto-detect each camera's colour profile, match all cameras with one click, fine-tune per camera, export .cube"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M3.5 12h17" opacity=".45"/><circle cx="12" cy="12" r="3.2"/></svg>Grading</button>
         </div>
         <div class="nle-tools">
-          <button id="splitClipBtn" title="Split selected audio/video clip at playhead (B)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="6" cy="6.5" r="2.5"/><circle cx="6" cy="17.5" r="2.5"/><path d="M8.1 8.1 20 19M8.1 15.9 20 5"/></svg>Split Clip (B)</button>
           <button id="syncWaveToggleBtn" title="Show camera scratch-audio waveform inside V1-V5 video tracks for visual sync (never mixed into export)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 12h2l2-5 3 10 3-13 3 16 3-10 2 2h2"/></svg>Sync Wave</button>
           <button id="addVideoTrackBtn" title="Add another camera or B-roll video track"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>Video Track</button>
           <button id="addAudioTrackBtn" title="Add an extra audio track (intro music, jingle, or mic WAV)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>Audio Track</button>
           <button id="autoLevelMicsBtn" class="accent2" title="Opt-in: measures each mic's active speech level (pauses ignored) and sets every mic's gain so they all match -18 dBFS speech. Peak-safe, one undo step (⌘Z)."><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 18V9M9 18V5M14 18v-7M19 18V7"/><path d="M3 21h18" /></svg>Auto-Level Mics</button>
           <button id="addCaptionCueBtn" title="Add a new Dutch caption cue at the playhead on C1"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>Caption Cue</button>
-          <span class="tool-sep"></span>
-          <label class="zoom-wrap" title="Zoom timeline (or ⌘/Ctrl + mouse wheel)">
-            <span>Zoom</span>
-            <input id="zoomSlider" type="range" min="1" max="20" step="0.5" value="1">
-          </label>
-          <button id="fitTakeBtn" class="fit-btn on" title="Fit the whole open take in the window (zoom out all the way)">Fit take</button>
-          <button id="fitAllBtn" class="fit-btn" title="Zoom out far enough to see the FULL length of every camera clip next to the take — handy for sliding a long continuous camera into sync (also: Ctrl/⌘ + scroll out past the take)">Fit all cams</button>
-          <span id="viewSpanInfo" class="muted view-span-info"></span>
           <button id="goToExportBtn" class="primary">Next: Export →</button>
           <input id="addVideoTrackInput" type="file" accept="video/*,.mp4,.mov,.webm,.m4v" multiple hidden>
           <input id="addAudioTrackInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" multiple hidden>
@@ -202,6 +194,7 @@
         <div class="tool-group">
           <button id="undoBtn" title="Undo (⌘Z)" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8.5 5 4 9.5l4.5 4.5"/><path d="M4 9.5h10a5.5 5.5 0 0 1 0 11h-3"/></svg></button>
           <button id="redoBtn" title="Redo (⌘⇧Z)" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M15.5 5 20 9.5l-4.5 4.5"/><path d="M20 9.5H10a5.5 5.5 0 0 0 0 11h3"/></svg></button>
+          <button id="gfxToggleBtn" title="Graphics &amp; Overlays: lower thirds, on-screen text, logo / watermark and QR codes (G1 lane)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M6 15h7M6 12h4"/><rect x="15" y="9" width="3.5" height="3.5" rx=".6"/></svg>Graphics</button>
           <button id="transcriptToggleBtn" title="Toggle Transcript &amp; Captions text-based editor (Auto-Transcribe lives here)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10.5 10.2a2.2 2.2 0 1 0 0 3.6M17 10.2a2.2 2.2 0 1 0 0 3.6"/></svg>Transcript</button>
         </div>
 
@@ -410,10 +403,42 @@
             <progress id="trProgBar" max="1" value="0"></progress>
             <span id="trProgText" class="muted" role="status" aria-live="polite"></span>
             <button id="trCancelBtn" class="danger" hidden>Cancel</button>
+            <button id="trRetryBtn" class="primary" hidden>Retry</button>
           </div>
         </div>
         <div id="trFillersBar" class="tr-fillers" hidden></div>
         <div id="trWordsFlow" class="tr-words-flow"></div>
+      </div>
+
+      <div id="gradePanel" class="grade-panel" hidden>
+        <div class="grade-head">
+          <strong>Grading</strong>
+          <span class="muted">Each camera's colour profile is auto-detected (container tag + frame statistics). Match everything to one reference with a click, then fine-tune. Rendered live in the Program Monitor, Floating Monitor, Full-screen Preview and the 4K / 1080p export — all local.</span>
+        </div>
+        <div class="grade-actions">
+          <label class="grade-ref">Reference <select id="gradeRefSel" title="Camera every other camera is matched to"></select></label>
+          <button id="gradeAutoAllBtn" class="primary" title="Samples the same synced moments on every camera, converts each from its input profile, then matches luma range, white balance and saturation to the reference">✨ Auto-Match All Cameras</button>
+          <span id="gradeStatus" class="muted" role="status" aria-live="polite"></span>
+        </div>
+        <div id="gradeCams" class="grade-cams"></div>
+      </div>
+
+      <div id="graphicsPanel" class="gfx-panel" hidden>
+        <div class="gfx-head">
+          <strong>Graphics &amp; Overlays</strong>
+          <span class="muted">Lower thirds, on-screen text, logo / watermark and QR codes. Drawn into the monitors, the full-screen preview and the 4K / 1080p burn-in export. Times follow the edited timeline (like captions).</span>
+          <span class="spacer"></span>
+          <button id="gfxAddLT" title="Add an animated lower third at the playhead">＋ Lower Third</button>
+          <button id="gfxAddText" title="Add on-screen text at the playhead">＋ Text</button>
+          <button id="gfxAddLogo" title="Upload a logo / watermark image (stays on this computer)">＋ Logo / Watermark…</button>
+          <button id="gfxAddQr" title="Add a QR code (website / link) at the playhead">＋ QR Code</button>
+          <input id="gfxLogoInput" type="file" accept="image/*" hidden>
+          <button id="gfxCloseBtn" class="trk-btn" title="Hide this panel (graphics stay)">Hide</button>
+        </div>
+        <div class="gfx-body">
+          <div id="gfxList" class="gfx-list"></div>
+          <div id="gfxInspector" class="gfx-inspector"></div>
+        </div>
       </div>
 
       <div class="edit-hint muted" id="editHint">
@@ -421,6 +446,36 @@
       </div>
 
       <div id="timelineWrap" class="timeline-wrap">
+        <div id="tlStickyBar" class="tl-sticky" role="toolbar" aria-label="Timeline zoom and clip tools">
+          <div class="tl-row">
+            <div class="tl-grp" title="Horizontal zoom (⌘/Ctrl + mouse wheel)">
+              <span class="tl-lbl">↔ Zoom</span>
+              <input id="zoomSlider" type="range" min="1" max="20" step="0.5" value="1" aria-label="Horizontal timeline zoom">
+              <button id="fitTakeBtn" class="fit-btn on" title="Fit the whole open take in the window (zoom out all the way)">Fit take</button>
+              <button id="fitAllBtn" class="fit-btn" title="Zoom out far enough to see the FULL length of every camera clip next to the take — handy for sliding a long continuous camera into sync (also: Ctrl/⌘ + scroll out past the take)">Fit all cams</button>
+              <span id="viewSpanInfo" class="muted view-span-info"></span>
+            </div>
+            <div class="tl-grp" title="Track height (⌥/Alt + mouse wheel)">
+              <span class="tl-lbl">↕ Track height</span>
+              <input id="trackHeightSlider" type="range" min="48" max="180" step="2" value="84" aria-label="Track height">
+              <span id="trackHeightVal" class="mono tl-val">84 px</span>
+            </div>
+            <span class="tl-hint muted">⌘/Ctrl + wheel = zoom · ⌥/Alt + wheel = track height</span>
+          </div>
+          <div class="tl-row tl-clip-row">
+            <button id="splitClipBtn" class="tl-btn" title="Split Track (B): splits ONLY the selected track at the playhead into two independent clips"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="6" cy="6.5" r="2.5"/><circle cx="6" cy="17.5" r="2.5"/><path d="M8.1 8.1 20 19M8.1 15.9 20 5"/></svg>Split Track (B)</button>
+            <button id="splitAllBtn" class="tl-btn" title="Split All Tracks (Shift+B): razor — splits every audio track at the playhead"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3v18M5 7l7 5-7 5M19 7l-7 5 7 5"/></svg>Split All (⇧B)</button>
+            <button id="delClipBtn" class="tl-btn danger" title="Delete the selected clip (Del) — e.g. the rest of a music bed" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg>Delete Clip (Del)</button>
+            <span class="tl-sep2"></span>
+            <span id="clipSelInfo" class="tl-sel muted">Click a clip (or its ✂) to select it</span>
+            <label class="tl-fade" title="Fade-in length of the selected clip, seconds"><span>Fade in</span><input id="clipFadeInInp" type="number" min="0" max="60" step="0.1" value="0" disabled><span>s</span></label>
+            <label class="tl-fade" title="Fade-out length of the selected clip, seconds"><span>Fade out</span><input id="clipFadeOutInp" type="number" min="0" max="60" step="0.1" value="0" disabled><span>s</span></label>
+            <select id="fadeQuickSel" class="tl-sel-dur" title="Quick fade length" aria-label="Quick fade length"><option value="0.5">0.5 s</option><option value="1">1 s</option><option value="2" selected>2 s</option><option value="3">3 s</option><option value="5">5 s</option></select>
+            <button id="fadeInQuickBtn" class="tl-btn" title="Fade the selected clip IN over the quick length" disabled>↗ Fade in</button>
+            <button id="fadeOutQuickBtn" class="tl-btn" title="Fade the selected clip OUT over the quick length — e.g. fade out a music bed" disabled>↘ Fade out</button>
+          </div>
+        </div>
+        <div id="tlZoomHint" class="tl-zoom-hint" hidden></div>
         <div id="rulerRow" class="ruler-row">
           <div class="track-head-spacer">
             <span class="muted">Tracks</span>
@@ -465,6 +520,23 @@
             </div>
           </div>
           <div id="captionLaneTrack" class="caption-lane-track"></div>
+        </div>
+
+        <div id="graphicsLaneRow" class="caption-lane-row gfx-lane-row" hidden>
+          <div class="track-header caption-lane-head gfx-lane-head">
+            <div class="trk-title-row">
+              <span class="trk-dot" style="background:#22d3ee"></span>
+              <strong>G1 — Graphics</strong>
+              <span id="g1Count" class="muted"></span>
+            </div>
+            <div class="cap-lane-ctrls">
+              <button id="g1AddLT" class="trk-btn" title="Add a lower third at the playhead">+ Lower third</button>
+              <button id="g1AddText" class="trk-btn" title="Add on-screen text at the playhead">+ Text</button>
+              <button id="g1AddQr" class="trk-btn" title="Add a QR code at the playhead">+ QR</button>
+              <button id="g1DelBtn" class="trk-btn danger" title="Delete the selected graphic (Del)" disabled>✕</button>
+            </div>
+          </div>
+          <div id="graphicsLaneTrack" class="caption-lane-track gfx-lane-track"></div>
         </div>
 
         <div id="tracksContainer" class="tracks-container"></div>
@@ -737,7 +809,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v4.6 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v5.0 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -837,6 +909,27 @@
 
 
   <!-- v4.3: Storyboard-style Full-Screen Preview -->
+  <div id="hoverTransport" class="ht" hidden role="toolbar" aria-label="Playback transport">
+    <button id="htCollapse" class="ht-collapse" title="Collapse / expand the transport bar" aria-label="Collapse transport" aria-expanded="true"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+    <div class="ht-extra">
+      <button id="htHome" class="ht-btn" title="Rewind to the beginning (Home)" aria-label="Rewind to start"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14M19 5v14l-10-7z"/></svg></button>
+      <button id="htBack5" class="ht-btn" title="Back 5 seconds (J)">−5s</button>
+      <button id="htBack1f" class="ht-btn" title="Back 1 frame (,)">−1f</button>
+    </div>
+    <button id="htPlay" class="ht-btn ht-play" title="Play / Pause (Space)" aria-label="Play"></button>
+    <div class="ht-extra">
+      <button id="htFwd1f" class="ht-btn" title="Forward 1 frame (.)">+1f</button>
+      <button id="htFwd5" class="ht-btn" title="Forward 5 seconds (→)">+5s</button>
+      <span class="ht-sep"></span>
+      <div class="ht-speed" role="group" aria-label="Playback speed" title="Playback speed — L cycles 1× → 1.5× → 2×, K pauses, J jumps back 5 s">
+        <button data-speed="0.5">0.5×</button><button data-speed="1" class="on">1×</button><button data-speed="1.25">1.25×</button><button data-speed="1.5">1.5×</button><button data-speed="2">2×</button>
+      </div>
+    </div>
+    <span class="ht-sep"></span>
+    <span id="htTime" class="ht-time mono">00:00.0 / 00:00.0</span>
+    <span id="htTake" class="ht-take" title="Active take">Single take</span>
+  </div>
+
   <div id="fsPreviewOverlay" class="fs-overlay" hidden role="dialog" aria-label="Full-screen preview">
     <div class="fs-stage">
       <canvas id="fsPreviewCanvas" width="1920" height="1080"></canvas>
@@ -863,6 +956,8 @@
   <script src="takes.js"></script>
   <script src="mxf.js"></script>
   <script src="livemix.js"></script>
+  <script src="grade.js"></script>
+  <script src="graphics.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

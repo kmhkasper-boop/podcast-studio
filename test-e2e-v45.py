@@ -37,7 +37,7 @@ def run(url):
             pg.on("dialog", lambda d: d.dismiss())
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.5", "v4.6")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.5", "v4.6", "v5.0")
             ok("v4.5 shell loaded")
             for f in ("mxf.js", "livemix.js", "takes.js"):
                 code = urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode(); assert code == 200, f
