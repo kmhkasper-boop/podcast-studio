@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio"><svg class="ico brand-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v4.3</span>
+    <span class="pill ver" id="verPill">v4.4</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -93,6 +93,28 @@
           <span id="importProgressText">Decoding audio…</span>
         </div>
 
+        <!-- v4.4: Takes found in an unsorted multi-take folder -->
+        <div id="takesPanel" class="card takes-card" hidden>
+          <div class="summary-head" style="margin-bottom:12px">
+            <div>
+              <h2 id="takesTitle" style="margin:0">Takes</h2>
+              <div id="takesSub" class="muted" style="font-size:12px;max-width:760px"></div>
+            </div>
+            <div class="inline-row">
+              <label class="inline-ctrl" title="How Podcast Studio decides what belongs together"><span class="muted">Grouping</span>
+                <select id="takeModeSel">
+                  <option value="auto">Auto (recorder folders, take numbers, clock)</option>
+                  <option value="folder">One take per folder</option>
+                  <option value="time">By recording time</option>
+                  <option value="single">Everything is one take</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div id="takesGrid" class="takes-grid"></div>
+          <div id="takesWarn" class="summary-notes"></div>
+        </div>
+
         <div id="importSummary" class="card summary-card" hidden>
           <div class="summary-head">
             <div>
@@ -122,6 +144,11 @@
 
     <!-- ==================== STEP 2: CLEAN & CUT ==================== -->
     <section id="viewEdit" class="view" hidden>
+      <div class="take-bar" id="takeBar" hidden>
+        <span class="take-bar-label">Takes</span>
+        <div id="takeBarPills" class="take-bar-pills" role="tablist" aria-label="Takes"></div>
+        <span id="takeBarInfo" class="muted take-bar-info"></span>
+      </div>
       <div class="nle-mode-bar" id="nleModeBar">
         <div class="seg-group" role="group" aria-label="Workspace mode">
           <button id="wsModeAll" class="seg-btn on" title="Show Program/Multiview, Video Tracks (V1-V5), Captions (C1), and Audio Tracks"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 12.5 9 5 9-5"/></svg>All Layers</button>
@@ -665,7 +692,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v4.3 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v4.4 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -764,6 +791,7 @@
 
   <script src="vendor/mp4-muxer.min.js"></script>
   <script src="lib.js"></script>
+  <script src="takes.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -1,8 +1,17 @@
-# Podcast Studio (v4.0)
+# Podcast Studio (v4.4)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
+
+## What's New in v4.4 — Multi-take shoots
+Drop an unsorted shoot folder with several takes, several cameras and multitrack mics, and Podcast Studio now works it out instead of piling every file onto one timeline:
+- **Takes are detected automatically** from RØDECaster recording folders (`Meta.xml`), take numbers in file names, or time gaps (BWF timestamps / file times). The **Grouping** menu in the Takes panel lets you override it (Auto, Recorder folders, Time gaps, One take).
+- **One take open at a time.** Each take has its own tracks, cuts, captions and camera sync; switch in the **Takes** bar. Nothing from other takes plays.
+- **Cameras that roll through the whole session are shared** by every take. They are synced once and the offset is carried to the other takes through the recorder's own clock (labelled *inherited* — verify with Auto-Sync). Camera clocks are never trusted.
+- **Huge camera files are fine:** camera audio is read straight from the MP4/MOV (a few seconds around the take), so 20–40 GB clips are audio-synced without loading them into memory. If a camera file has no audio, it is synced by picture around the take.
+- Save/Load stores all takes; exports are named per take (`Show - Take 3.fcpxml`). Old single-take folders behave exactly as before.
+- Limitation: cameras split into 4 GB FAT32 chunks load the first part only (a note is shown).
 
 ## What's New in v3.0 (Phases 3 & 4)
 - **Clean Transparent Limiter (Default):** `-1.0 dBTP` 8 ms lookahead brickwall true-peak limiter with optional 80 Hz HPF — bit-transparent below ceiling, zero hard clipping, no aggressive loudness distortion in both browser and local helper renders.

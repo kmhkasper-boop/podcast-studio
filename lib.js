@@ -1,4 +1,4 @@
-/* Podcast Studio v2.0 — Core Audio, PolyWAV, Clean Limiter, Multicam Sync & Auto-Switch Engine
+/* Podcast Studio v4.4 — Core Audio, PolyWAV, Clean Limiter, Multicam Sync & Auto-Switch Engine
  * Pure JS, zero dependencies. Works in browser (window.PodcastLib) and Node (module.exports).
  */
 (function (root, factory) {
@@ -2221,6 +2221,8 @@
     }
 
     cameras.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+    const allCameras = cameras.slice();
+    const mxfVideos = other.filter(f => /\.mxf$/i.test(f.name));
 
     let audio = audioAll.slice();
     let skippedStereoAudio = [];
@@ -2242,6 +2244,8 @@
       audio,
       skippedStereoAudio,
       cameras: cameras.slice(0, 5),
+      allCameras,
+      mxfVideos,
       project,
       preset,
       transcript: transcripts[0] || null,
@@ -2976,6 +2980,7 @@
       micToCam: obj.micToCam || {},
       speakerToCam: obj.speakerToCam || {},
       activePresetName: String(obj.activePresetName || ''),
+      takes: obj.takes && Array.isArray(obj.takes.items) ? obj.takes : null,
       transcript: obj.transcript && Array.isArray(obj.transcript.words) ? obj.transcript : { language: 'nl', words: [] },
       captions: {
         style: obj.captions?.style || 'studio',

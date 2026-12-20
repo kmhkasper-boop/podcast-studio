@@ -724,3 +724,27 @@ body.fs-preview-on{overflow:hidden}
 #unusedToggleWrap{font-size:12px;gap:4px}
 .vtrack-head .trk-ctrls{gap:3px}
 .vtrack-head .trk-btn{padding:1px 4px}
+
+/* ===================== v4.4 Multi-take workflow ===================== */
+.takes-card { border-color: #2c3a55; }
+.takes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+.take-card { background: #131824; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.take-card.active { border-color: #6aa8ff; box-shadow: 0 0 0 1px #6aa8ff55 inset; background: #141c2d; }
+.take-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.take-card-meta { font-size: 12px; }
+.take-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.take-files summary { cursor: pointer; font-size: 12px; color: #8aa0c8; }
+.take-file-list { font-size: 11px; line-height: 1.5; margin-top: 4px; max-height: 96px; overflow: auto; word-break: break-word; }
+.take-bar { display: flex; align-items: center; gap: 10px; padding: 6px 14px; background: #0f131b; border-bottom: 1px solid var(--line); min-height: 38px; }
+.take-bar[hidden] { display: none; }
+.take-bar-label { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: #8aa0c8; font-weight: 700; }
+.take-bar-pills { display: flex; gap: 6px; overflow-x: auto; flex: 1; scrollbar-width: thin; }
+.take-bar-info { font-size: 12px; white-space: nowrap; }
+.take-pill { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; padding: 4px 11px; border-radius: 999px; border: 1px solid var(--line); background: #151a24; color: #cbd5e6; font-size: 12px; cursor: pointer; }
+.take-pill:hover { border-color: #4b6aa3; }
+.take-pill.on { background: #1d3358; border-color: #6aa8ff; color: #fff; font-weight: 600; }
+.tp-dot { width: 8px; height: 8px; border-radius: 50%; background: #55607a; display: inline-block; }
+.tp-dot.synced { background: #4fd18b; } .tp-dot.inherited { background: #7dd3fc; } .tp-dot.unsynced { background: #f6b76b; }
+body.takes-loading, body.takes-loading * { cursor: progress !important; }
+body.takes-loading .take-pill { opacity: .6; pointer-events: none; }
+@media (max-height: 820px) { .take-bar { padding: 4px 12px; min-height: 34px; } }

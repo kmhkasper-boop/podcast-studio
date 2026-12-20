@@ -1,8 +1,9 @@
-/* Podcast Studio v2.0 — Clean Limiter, Multicam Sync, Live 1-5 Switching & Multicam MP4 Export */
+/* Podcast Studio v4.4 — Multi-take shoots, Clean Limiter, Multicam Sync, Live 1-5 Switching & Multicam MP4 Export */
 (function () {
   'use strict';
 
   const L = window.PodcastLib;
+  const T = window.PodcastTakes;
   const $ = id => document.getElementById(id);
 
   // =========================================================================
@@ -56,6 +57,11 @@
     activePresetName: '',
     sourceChannelCount: 2,
     workspaceMode: 'all', // 'all' | 'audio' | 'multicam'
+    takes: [],            // v4.4 multi-take shoot: { id, label, files, cams, camSync, saved, ... }
+    activeTakeId: null,
+    shootMode: 'auto',    // 'auto' | 'folder' | 'time' | 'single'
+    shoot: null,
+    lastShoot: null,
     showSyncWave: false,
     selectedClip: null, // { kind: 'audio'|'video', id, trackId }
     customCues: null, // editable C1 caption cues array
@@ -84,6 +90,8 @@
   let rafId = null;
   let pendingProjectSettings = null;
   let pendingCameraSettings = null;
+  let pendingTakesProject = null;
+  let takeSwitching = false;
   let renderDebounceTimer = null;
   let syncCheckSources = [];
   const deletedBuffersCache = {};
@@ -309,7 +317,8 @@
     return await decodeViaBrowser(buf);
   }
 
-  async function handleFiles(fileList) {
+  async function handleFiles(fileList, opts) {
+    opts = opts || {};
     const files = Array.from(fileList || []).filter(Boolean);
     if (files.length === 0) return;
     stopPlayback();
@@ -326,7 +335,7 @@
         state.sourceChannelCount = wavData.channels.length;
         analyzed.tracks.forEach(t => { t.sourceFile = files[0].name; });
         layoutName = analyzed.layoutName + ' · ' + wavData.bitsPerSample + '-bit ' + (sampleRate / 1000).toFixed(1) + ' kHz';
-        if (state.title === 'Untitled Episode') {
+        if (state.title === 'Untitled Episode' && !opts.take) {
           state.title = baseName;
           $('titleInput').value = state.title;
           $('exportTitleInput').value = state.title;
@@ -336,40 +345,56 @@
         for (const f of files) {
           setImportBusy(true, 'Decoding ' + f.name + '…');
           decoded.push({ name: f.name.replace(/\.[^.]+$/, ''), filename: f.name, data: await decodeSingleFile(f) });
+          if (opts.take) setImportBusy(true, opts.take.label + ': decoded ' + decoded.length + '/' + files.length + ' — ' + f.name);
         }
         sampleRate = decoded[0].data.sampleRate;
         let maxFrames = 0;
         for (const d of decoded) maxFrames = Math.max(maxFrames, d.data.totalFrames);
         duration = maxFrames / sampleRate;
         const tracks = [], buffers = {};
+        const sharedZero = opts.take ? new Float32Array(maxFrames) : null;
+        const equalArr = (a, b) => { for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false; return true; };
         decoded.forEach((d, idx) => {
-          const chs = d.data.channels.map(ch => {
+          let chs = d.data.channels.map(ch => {
             if (ch.length === maxFrames) return ch;
             const padded = new Float32Array(maxFrames);
             padded.set(ch.subarray(0, Math.min(ch.length, maxFrames)));
             return padded;
           });
+          d.data.channels = null;
           const m = L.computeRmsAndPeakDb(chs[0]);
+          if (opts.take) {
+            // Keep memory small for big multi-take folders: silent inputs share one zero buffer, dual-mono pairs share one channel
+            if (m.rmsDb < -70 && (chs.length < 2 || L.computeRmsAndPeakDb(chs[1]).rmsDb < -70)) chs = chs.map(() => sharedZero);
+            else if (chs.length === 2 && equalArr(chs[0], chs[1])) chs = [chs[0], chs[0]];
+          }
           const id = 'trk_' + (idx + 1);
           tracks.push({
             id, name: d.name, sourceFile: d.filename, sourceChannel1Based: 1, channelCount: chs.length, collapsedDualMono: false,
-            isMainMix: false, isSilent: m.rmsDb < -70, hidden: false, muted: false, solo: false,
+            isMainMix: !!(opts.take && T.isMainMixName(d.filename)), isSilent: m.rmsDb < -70, hidden: !!(opts.take && m.rmsDb < -70), muted: false, solo: false,
             gainDb: 0, autoLevel: false, rmsDb: Math.round(m.rmsDb * 10) / 10,
             peakDb: Math.round(m.peakDb * 10) / 10, color: L.TRACK_COLORS[idx % L.TRACK_COLORS.length], regions: []
           });
           buffers[id] = chs;
         });
+        let hasMainMix = false, hiddenCount = 0;
+        if (opts.take) {
+          const hasMics = tracks.some(t => !t.isMainMix && !t.isSilent);
+          for (const t of tracks) { if (t.isMainMix) { hasMainMix = true; if (hasMics) t.muted = true; t.hidden = false; } if (t.hidden) hiddenCount++; }
+        }
         analyzed = {
-          layoutName: files.length + ' Separate Audio Tracks', isMultitrack: true, hasMainMix: false,
-          activeCount: tracks.length, hiddenCount: 0, tracks, buffers
+          layoutName: files.length + ' Separate Audio Tracks', isMultitrack: true, hasMainMix,
+          activeCount: opts.take ? tracks.filter(t => !t.hidden && !t.isMainMix).length : tracks.length, hiddenCount, tracks, buffers
         };
-        layoutName = analyzed.layoutName + ' · ' + (sampleRate / 1000).toFixed(1) + ' kHz';
+        layoutName = (opts.take ? opts.take.label + ' · ' : '') + analyzed.layoutName + ' · ' + (sampleRate / 1000).toFixed(1) + ' kHz';
       }
 
+      if (opts.take && files.length === 1) layoutName = opts.take.label + ' · ' + layoutName;
       loadAnalyzedSession(analyzed, sampleRate, duration, layoutName);
       setImportBusy(false);
-      toast('Loaded ' + layoutName);
+      if (!opts.take) toast('Loaded ' + layoutName);
     } catch (err) {
+      if (opts.take) { setImportBusy(false); throw err; }
       setImportBusy(false);
       console.error(err);
       toast('Import failed: ' + err.message);
@@ -501,7 +526,7 @@
     opts = opts || {};
     if (state.cameras.length >= 5) { toast('Maximum 5 camera angles supported'); return null; }
     const idx = state.cameras.length;
-    const id = 'cam_' + (idx + 1);
+    const id = opts.id || ('cam_' + (idx + 1));
     const url = URL.createObjectURL(blob);
     const videoEl = document.createElement('video');
     videoEl.src = url;
@@ -539,7 +564,10 @@
       duration: isFinite(videoEl.duration) ? videoEl.duration : 0,
       offsetSec: opts.offsetSec || 0,
       fit: 'cover',
-      color: L.CAM_COLORS[idx % L.CAM_COLORS.length],
+      color: L.CAM_COLORS[(opts.slot ? opts.slot - 1 : idx) % L.CAM_COLORS.length],
+      takeKey: opts.takeKey || null,
+      shared: !!opts.shared,
+      probe: opts.probe || null,
       syncConfidence: null,
       syncMethod: null,
       hasAudio: true,
@@ -628,6 +656,7 @@
     pushUndo();
     const [removed] = state.cameras.splice(idx, 1);
     deletedCamerasCache[removed.id] = removed;
+    { const at = activeTake(); const slot = Number(String(removed.id).replace('cam_', '')); if (at && removed.takeKey && !at.removedSlots.includes(slot)) at.removedSlots.push(slot); }
     try { removed.videoEl.pause(); } catch {}
     const fallback = state.cameras[0] ? state.cameras[0].id : null;
     if (!fallback) {
@@ -702,7 +731,13 @@
       fitSel.onchange = () => { cam.fit = fitSel.value; updateMulticamMonitors(true); };
       const syncPill = document.createElement('span');
       const sign = cam.offsetSec >= 0 ? '+' : '';
-      if (cam.hasAudio === false && (!cam.syncMethod || cam.syncMethod === 'none')) {
+      if (cam.syncMethod === 'inherited') {
+        syncPill.className = 'pill vis';
+        syncPill.textContent = '↪ From ' + (cam.inheritedFrom || 'another take') + ' ' + sign + cam.offsetSec.toFixed(2) + 's · verify';
+      } else if (cam.syncMethod === 'estimate') {
+        syncPill.className = 'pill warn';
+        syncPill.textContent = 'Clock estimate ' + sign + cam.offsetSec.toFixed(2) + 's · sync to confirm';
+      } else if (cam.hasAudio === false && (!cam.syncMethod || cam.syncMethod === 'none')) {
         syncPill.className = 'pill warn';
         syncPill.textContent = '🔇 No Audio · ' + sign + cam.offsetSec.toFixed(2) + 's';
       } else if (cam.syncMethod === 'visual' || cam.syncMethod === 'visual-spike') {
@@ -717,6 +752,7 @@
         syncPill.textContent = 'Offset ' + sign + cam.offsetSec.toFixed(2) + 's';
       }
       row2.append(fitSel, syncPill);
+      if (cam.chainNote) { const cn = document.createElement('span'); cn.className = 'pill warn'; cn.textContent = cam.chainNote; row2.append(cn); }
 
       body.append(row1, row2);
       card.append(tw, body);
@@ -914,10 +950,18 @@
       return { hasAudio: false, rmsDb: -120 };
     }
     try {
-      const buf = await cam.blob.arrayBuffer();
-      const ctx = ensureAudioCtx();
-      const abuf = await ctx.decodeAudioData(buf.slice(0));
-      const mono = new Float32Array(abuf.getChannelData(0));
+      let mono, abufRate;
+      if (needsWindowedAudio(cam)) {
+        // Huge camera file: read only the first 90 s of its audio instead of the whole file
+        const w = await readCamWindow(cam, 0, Math.min(90, cam.duration || 90));
+        if (!w || !w.samples.length) throw new Error('no windowed audio');
+        mono = w.samples; abufRate = w.sampleRate;
+      } else {
+        const buf = await cam.blob.arrayBuffer();
+        const ctx = ensureAudioCtx();
+        const abuf = await ctx.decodeAudioData(buf.slice(0));
+        mono = new Float32Array(abuf.getChannelData(0)); abufRate = abuf.sampleRate;
+      }
       const sc = L.isAudioSilent(mono, -65);
       if (sc.silent) {
         cam.hasAudio = false;
@@ -928,7 +972,7 @@
       }
       cam.hasAudio = true;
       cam.scratchAudio = mono;
-      cam.scratchSr = abuf.sampleRate;
+      cam.scratchSr = abufRate;
       return { hasAudio: true, rmsDb: sc.rmsDb };
     } catch {
       cam.hasAudio = false;
@@ -967,13 +1011,14 @@
     return { samples: master.samples, sr: master.sr, label: 'Master Mix' };
   }
 
-  async function extractCameraVisualEnvelope(cam, fps, maxSec) {
+  async function extractCameraVisualEnvelope(cam, fps, maxSec, startSec) {
     fps = fps || 3;
     maxSec = maxSec || 28;
-    if (cam.visualEnv && cam.visualFlashEnv && cam.visualFps === fps) {
+    startSec = Math.max(0, startSec || 0);
+    if (cam.visualEnv && cam.visualFlashEnv && cam.visualFps === fps && (cam.visualStart || 0) === startSec && (cam.visualMax || 28) === maxSec) {
       return { motionEnv: cam.visualEnv, flashEnv: cam.visualFlashEnv, fps };
     }
-    const dur = Math.min(cam.duration || 0, maxSec);
+    const dur = Math.max(0, Math.min((cam.duration || 0) - startSec, maxSec));
     const totalFrames = Math.max(2, Math.floor(dur * fps));
     const W = 64, H = 36;
     const cv = document.createElement('canvas');
@@ -1002,7 +1047,7 @@
     try {
       if (vid.readyState < 1) await waitEvent(vid, 'loadedmetadata', 3000);
       for (let i = 0; i < totalFrames; i++) {
-        const targetT = Math.min(Math.max(0, (vid.duration || dur) - 0.02), i / fps);
+        const targetT = Math.min(Math.max(0, (vid.duration || dur) - 0.02), startSec + i / fps);
         if (Math.abs((vid.currentTime || 0) - targetT) > 0.01) {
           const pSeek = waitEvent(vid, 'seeked', 400);
           vid.currentTime = targetT;
@@ -1048,6 +1093,8 @@
     cam.visualEnv = motionEnv;
     cam.visualFlashEnv = flashEnv;
     cam.visualFps = fps;
+    cam.visualStart = startSec;
+    cam.visualMax = maxSec;
     return { motionEnv, flashEnv, fps };
   }
 
@@ -1057,11 +1104,18 @@
     if (!opts.skipUndo) pushUndo();
     const ref = getReferenceAudioForCamera(cam);
     if (!opts.quiet) toast('Visual Sync: scanning ' + cam.name + ' against ' + ref.label + '…');
-    const env = await extractCameraVisualEnvelope(cam, 3, 28);
+    // v4.4: a camera that rolled through several takes is scanned around the take (anchored on already-synced cameras), not at the start of its file
+    let startSec = 0, maxSec = 28, maxLag = 60;
+    if (cam.shared && isMultiTake()) {
+      const anchors = state.cameras.filter(c => c !== cam && c.shared && c.syncMethod === 'audio').map(c => -c.offsetSec).sort((a, b) => a - b);
+      if (anchors.length) { startSec = Math.max(0, anchors[anchors.length >> 1] - 35); maxSec = 100; maxLag = 50; }
+    }
+    const env = await extractCameraVisualEnvelope(cam, 3, maxSec, startSec);
     const res = L.computeVisualSyncOffset(ref.samples, ref.sr, env.motionEnv, env.fps, {
-      maxLagSec: 60,
+      maxLagSec: maxLag,
       visualFlashEnv: env.flashEnv
     });
+    res.offsetSec = Math.round((res.offsetSec - startSec) * 1000) / 1000;
     cam.offsetSec = res.offsetSec;
     cam.syncConfidence = res.label;
     cam.syncMethod = res.method;
@@ -1086,6 +1140,7 @@
     cam.offsetSec = Math.round(((Number(cam.offsetSec) || 0) + deltaSec) * 1000) / 1000;
     cam.syncConfidence = 'Manual';
     cam.syncMethod = 'manual';
+    propagateCamSyncToTakes();
     renderCameraImportCards();
     if (state.step === 'edit') {
       renderMultiviewTiles();
@@ -1111,6 +1166,19 @@
 
   async function syncSingleCameraSmart(cam) {
     if (!cam || state.tracks.length === 0) return null;
+    if (needsWindowedAudio(cam)) {
+      try {
+        const wres = await syncCameraWindowed(cam);
+        if (wres && !wres.silent) {
+          pushUndo();
+          renderCameraImportCards();
+          if (state.step === 'edit') { renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); }
+          propagateCamSyncToTakes();
+          toast('Audio-synced ' + cam.name + ': ' + (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's (' + wres.label + ')');
+          return wres;
+        }
+      } catch (err) { console.warn('Windowed sync failed', err); }
+    }
     const master = getMasterMonoForSync();
     const audioInfo = await ensureCameraScratchAudio(cam);
     if (audioInfo.hasAudio && cam.scratchAudio) {
@@ -1141,6 +1209,14 @@
 
     for (const cam of state.cameras) {
       try {
+        if (needsWindowedAudio(cam)) {
+          const wres = await syncCameraWindowed(cam);
+          if (wres && !wres.silent) {
+            audioCount++;
+            results.push({ id: cam.id, name: cam.name, offsetSec: cam.offsetSec, label: wres.label, confidence: wres.confidence, method: 'audio' });
+            continue;
+          }
+        }
         const audioInfo = await ensureCameraScratchAudio(cam);
         if (audioInfo.hasAudio && cam.scratchAudio) {
           const res = L.syncAudioOffset(master.samples, master.sr, cam.scratchAudio, cam.scratchSr, { maxLagSec: 60 });
@@ -1164,6 +1240,9 @@
       }
     }
 
+    const silentShared = state.cameras.filter(c => c.shared && c.hasAudio === false && isMultiTake());
+    if (silentShared.length) toast(silentShared.map(c => c.name).join(', ') + ': no usable audio in this file — synced by picture; confirm with Match Playhead (⌖) if it looks off');
+    const carried = propagateCamSyncToTakes();
     renderCameraImportCards();
     if (state.step === 'edit') {
       renderMultiviewTiles();
@@ -1171,6 +1250,7 @@
       updateMulticamMonitors(true);
     }
     const parts = [];
+    if (carried > 0) parts.push('carried to ' + state.takes.length + ' takes');
     if (audioCount > 0) parts.push(audioCount + ' audio');
     if (visualCount > 0) parts.push(visualCount + ' visual (no audio)');
     toast('Synced ' + results.length + ' camera(s)' + (parts.length ? ' (' + parts.join(', ') + ')' : '') + '!');
@@ -2774,7 +2854,7 @@
     const bitrate = preset >= 1080 ? (isMulticam ? 6_500_000 : 4_500_000) : (isMulticam ? 3_500_000 : 2_500_000);
     const total = masterCache.duration;
     const totalFrames = Math.max(1, Math.ceil(total * fps));
-    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    const safeName = exportBaseName();
     const filename = safeName + (isMulticam ? ' (Multicam)' : '') + '.mp4';
 
     const onProgress = opts.onProgress || ((p, msg) => {
@@ -2888,7 +2968,7 @@
     const bits = Number(opts.bitDepth || state.visual.wavBitDepth || 16);
     const wavBuf = L.encodeWav(masterCache.left, masterCache.right, masterCache.sampleRate, bits);
     const blob = new Blob([wavBuf], { type: 'audio/wav' });
-    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    const safeName = exportBaseName();
     const filename = safeName + '.wav';
     if (!opts.noDownload) triggerDownload(blob, filename);
     toast('Downloaded ' + filename + ' (' + bits + '-bit, Peak ' + masterCache.outputPeakDb.toFixed(1) + ' dBTP)');
@@ -2907,7 +2987,8 @@
   // Project Save / Load (.podcast.json v2 + v1 compat)
   // =========================================================================
   function saveProject() {
-    const json = L.serializeProject(state);
+    let json = L.serializeProject(state);
+    if (isMultiTake()) { const o = JSON.parse(json); o.takes = buildTakesProjectObject(); json = JSON.stringify(o, null, 2); }
     const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
     triggerDownload(new Blob([json], { type: 'application/json' }), safeName + '.podcast.json');
     toast('Saved ' + safeName + '.podcast.json');
@@ -3086,7 +3167,7 @@
     if (!folderPath) { toast('Enter your local 4K shoot folder path first'); return; }
     if (statusEl) { statusEl.hidden = false; statusEl.className = 'summary-note'; statusEl.textContent = 'Rendering directly from local 4K files in ' + folderPath + '…'; }
     try {
-      const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+      const safeName = exportBaseName();
       const srt = state.captions.burnIn ? L.exportSrt(state.captionCuesCache) : '';
       const r = await fetch(state.helper.url + '/api/render-local', {
         method: 'POST',
@@ -3233,7 +3314,7 @@
       const r = await fetch(state.helper.url + '/api/render', { method: 'POST', headers: helperHeaders(false), body: fd });
       if (!r.ok) throw new Error('Helper render error ' + r.status);
       const blob = await r.blob();
-      const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+      const safeName = exportBaseName();
       triggerDownload(blob, safeName + ' (Native).mp4');
       $('exportProgBar').value = 1;
       $('exportProgText').textContent = 'Done! Downloaded native MP4.';
@@ -3475,7 +3556,7 @@
     refreshCaptionCues();
     if (state.captionCuesCache.length === 0) { toast('No transcript words to export'); return ''; }
     const srt = L.exportSrt(state.captionCuesCache);
-    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    const safeName = exportBaseName();
     triggerDownload(new Blob([srt], { type: 'text/plain;charset=utf-8' }), safeName + '.srt');
     toast('Downloaded ' + safeName + '.srt (' + state.captionCuesCache.length + ' Dutch cues)');
     return srt;
@@ -3485,7 +3566,7 @@
     refreshCaptionCues();
     if (state.captionCuesCache.length === 0) { toast('No transcript words to export'); return ''; }
     const vtt = L.exportVtt(state.captionCuesCache);
-    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    const safeName = exportBaseName();
     triggerDownload(new Blob([vtt], { type: 'text/vtt;charset=utf-8' }), safeName + '.vtt');
     toast('Downloaded ' + safeName + '.vtt');
     return vtt;
@@ -3771,6 +3852,17 @@
   function applySmartLoadedText(text, filename) {
     const parsed = L.detectAndParseJsonOrTextFile(text, filename);
     if (parsed.kind === 'project') {
+      if (parsed.project.takes) {
+        if (isMultiTake()) {
+          const aid = restoreTakesFromProject(parsed.project);
+          toast('Loaded takes project "' + (parsed.project.title || filename) + '"');
+          activateTake(aid || state.takes[0].id, { force: true, skipCapture: true });
+        } else {
+          pendingTakesProject = parsed.project;
+          toast('Takes project queued — drop the original shoot folder to apply it');
+        }
+        return parsed;
+      }
       if (state.tracks.length > 0) {
         pushUndo();
         applyLoadedProject(parsed.project);
@@ -3844,6 +3936,471 @@
     return Array.from(dt.files || []);
   }
 
+
+  // =========================================================================
+  // v4.4: Multi-take shoots — take detection, per-take workspace, continuous cameras
+  // =========================================================================
+  function fileRel(f) { return T.relPathOf(f); }
+  function fileSource(f) {
+    return { size: f.size, read: async (o, l) => new Uint8Array(await f.slice(o, Math.min(f.size, o + l)).arrayBuffer()) };
+  }
+  function isMultiTake() { return state.takes.length > 1; }
+  function activeTake() { return state.takes.find(t => t.id === state.activeTakeId) || null; }
+  function exportBaseName() {
+    const base = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    const t = activeTake();
+    return isMultiTake() && t ? base + ' - ' + t.label : base;
+  }
+
+  async function probeShootFiles(cls, rawFiles) {
+    const metaByDir = {};
+    for (const f of rawFiles) {
+      if (/^meta\.xml$/i.test(f.name)) {
+        try { const m = T.parseRodeMetaXml(await f.text()); if (m) metaByDir[fileRel(f).replace(/[^/]*$/, '').replace(/\/$/, '')] = m; } catch {}
+      }
+    }
+    const descs = [];
+    let n = 0;
+    const total = cls.audio.length + (cls.allCameras || []).length;
+    for (const f of cls.audio) {
+      n++;
+      if (n % 8 === 0) setImportBusy(true, 'Reading recording info… (' + n + '/' + total + ')');
+      const path = fileRel(f);
+      const d = { file: f, path, name: f.name, size: f.size, lastModified: f.lastModified, kind: 'audio' };
+      if (/\.(wav|wave|bwf)$/i.test(f.name)) {
+        try {
+          const info = T.parseWavInfo(await f.slice(0, 65536).arrayBuffer(), f.size);
+          if (info) { d.durationSec = info.durationSec; d.sampleRate = info.sampleRate; d.channels = info.channels; d.bext = info.bext; }
+        } catch {}
+      }
+      const timing = T.resolveAudioTiming(d, { rodeMeta: metaByDir[path.replace(/[^/]*$/, '').replace(/\/$/, '')] });
+      d.startMs = timing.startMs; d.startSource = timing.startSource;
+      if (d.durationSec == null && timing.durationSec != null) d.durationSec = timing.durationSec;
+      descs.push(d);
+    }
+    for (const f of (cls.allCameras || [])) {
+      n++;
+      setImportBusy(true, 'Reading camera info… ' + f.name);
+      const d = { file: f, path: fileRel(f), name: f.name, size: f.size, lastModified: f.lastModified, kind: 'video' };
+      if (/\.(mp4|mov|m4v)$/i.test(f.name)) {
+        try {
+          const probe = await T.probeMp4(fileSource(f));
+          d.probe = probe; d.durationSec = probe.durationSec;
+          if (probe.video) { d.width = probe.video.width; d.height = probe.video.height; d.fps = probe.video.fps; d.codec = probe.video.codec; }
+          if (probe.creationMs > 9.5e11) { d.startMs = probe.creationMs; d.startSource = 'mvhd'; }
+        } catch (e) { console.warn('Camera probe failed for ' + f.name, e); }
+      }
+      if (d.startMs == null && d.durationSec && f.lastModified) { d.startMs = f.lastModified - Math.round(d.durationSec * 1000); d.startSource = 'file-time'; }
+      descs.push(d);
+    }
+    for (const f of (cls.mxfVideos || [])) {
+      descs.push({ file: f, path: fileRel(f), name: f.name, size: f.size, lastModified: f.lastModified, kind: 'video', playable: false });
+    }
+    return descs;
+  }
+
+  async function tryMultiTakeImport(rawFiles, cls) {
+    setImportBusy(true, 'Reading recording info…');
+    let descs;
+    try { descs = await probeShootFiles(cls, rawFiles); }
+    catch (err) { console.warn('Shoot probe failed, using classic import', err); setImportBusy(false); return false; }
+    const shoot = T.analyzeShoot(descs, { mode: state.shootMode });
+    state.lastShoot = { cls, rawFiles, descs };
+    if (!shoot.multi) { setImportBusy(false); return false; }
+    await importMultiTakeShoot(shoot, cls);
+    return true;
+  }
+
+  async function regroupTakes(mode) {
+    if (!state.lastShoot) return;
+    state.shootMode = mode;
+    const { cls, descs } = state.lastShoot;
+    for (const d of descs) { d.path = fileRel(d.file); }
+    const shoot = T.analyzeShoot(descs, { mode });
+    if (!shoot.multi) {
+      // One take: classic single-session import (everything on one timeline, as before v4.4)
+      state.takes = []; state.activeTakeId = null; state.shoot = null;
+      renderTakesUi();
+      await handleFiles(cls.audio);
+      if (cls.allCameras && cls.allCameras.length) { clearAllCameras(); await handleCameraFiles(cls.cameras); }
+      toast('Loaded as one take (' + cls.audio.length + ' audio files)');
+      return;
+    }
+    await importMultiTakeShoot(shoot, cls);
+  }
+
+  async function importMultiTakeShoot(shoot, cls) {
+    stopPlayback();
+    clearAllCameras();
+    state.takes = shoot.takes.map(t => ({
+      id: t.id, index: t.index, label: t.label, sourceLabel: t.sourceLabel, by: t.by,
+      startMs: t.startMs, endMs: t.endMs, durationSec: t.durationSec, startSource: t.startSource,
+      files: t.files, mainMix: t.mainMix, cams: t.cams, notes: t.notes || [],
+      camSync: {}, saved: null, removedSlots: []
+    }));
+    state.shoot = { cameras: shoot.cameras, warnings: shoot.warnings, notes: shoot.notes, clockConsistent: shoot.clockConsistent, mode: shoot.mode };
+    state.activeTakeId = null;
+    const allPaths = state.takes.flatMap(t => t.files.map(f => f.path));
+    const firstSeg = allPaths.length && allPaths.every(p => p.includes('/') && p.split('/')[0] === allPaths[0].split('/')[0]) ? allPaths[0].split('/')[0] : '';
+    if (firstSeg && state.title === 'Untitled Episode') {
+      state.title = firstSeg; $('titleInput').value = firstSeg; $('exportTitleInput').value = firstSeg;
+    }
+    let activeId = state.takes[0].id;
+    let note = '';
+    try {
+      const projFile = cls && cls.project;
+      let proj = pendingTakesProject; pendingTakesProject = null;
+      if (!proj && projFile) proj = L.deserializeProject(await projFile.text());
+      if (proj) {
+        if (proj.takes) activeId = restoreTakesFromProject(proj) || activeId;
+        else note = ' (ignored an old single-take project file — it was saved before takes existed)';
+      }
+    } catch (err) { console.warn('Project in folder skipped', err); }
+    await activateTake(activeId, { force: true, skipCapture: true, quiet: true });
+    const camTxt = state.shoot.cameras.length ? ' · ' + state.shoot.cameras.length + ' camera' + (state.shoot.cameras.length === 1 ? '' : 's') : '';
+    toast('Found ' + state.takes.length + ' takes' + camTxt + ' — opened ' + activeTake().label + '. Switch takes in the Takes bar.' + note);
+    if (state.cameras.length > 0) $('syncAllBtnStep1').classList.add('primary');
+    try { $('takesPanel').scrollIntoView({ block: 'start', behavior: 'auto' }); } catch {}
+  }
+
+  function clipFileOf(clip) { return (clip.segments && clip.segments[0] ? clip.segments[0] : clip); }
+
+  async function loadTakeCameras(take) {
+    const want = take.cams.filter(c => !take.removedSlots.includes(c.slot)).slice(0, 5);
+    const keyOf = w => clipFileOf(w.clip).path;
+    const same = want.length === state.cameras.length && want.every((w, i) => state.cameras[i] && state.cameras[i].takeKey === keyOf(w));
+    if (same) return;
+    clearAllCameras();
+    for (const w of want) {
+      const d = clipFileOf(w.clip);
+      setImportBusy(true, 'Loading ' + d.name + '…');
+      const label = 'Cam ' + w.slot + ' — ' + d.name.replace(/\.[^.]+$/, '').slice(0, 18);
+      const cam = await addCameraFromBlob(d.file, d.name, { id: 'cam_' + w.slot, slot: w.slot, name: label, takeKey: keyOf(w), shared: w.shared, probe: d.probe || null });
+      if (cam && w.clip.segments && w.clip.segments.length > 1) cam.chainNote = 'Part 1 of ' + w.clip.segments.length + ' (4 GB camera split)';
+    }
+  }
+
+  function captureTakeState(take) {
+    if (!take || state.tracks.length === 0) return;
+    try { take.saved = L.deserializeProject(L.serializeProject(state)); } catch (err) { console.warn('capture failed', err); }
+    for (const cam of state.cameras) {
+      const prev = take.camSync[cam.id];
+      if (prev && Math.abs(prev.offsetSec - cam.offsetSec) < 0.0005 && prev.syncMethod === (cam.syncMethod || prev.syncMethod)) continue;
+      take.camSync[cam.id] = { offsetSec: Number(cam.offsetSec) || 0, syncConfidence: cam.syncConfidence || null, syncMethod: cam.syncMethod || null, from: null };
+    }
+  }
+
+  function applyTakeCamSync(take) {
+    for (const cam of state.cameras) {
+      const rec = take.camSync[cam.id];
+      const w = take.cams.find(c => c.slot === Number(String(cam.id).replace('cam_', '')));
+      if (rec) {
+        cam.offsetSec = rec.offsetSec;
+        cam.syncConfidence = rec.syncConfidence;
+        cam.syncMethod = rec.syncMethod;
+        cam.inheritedFrom = rec.from || null;
+      } else if (w && w.camTimeEstSec != null) {
+        cam.offsetSec = -w.camTimeEstSec; cam.syncConfidence = 'Estimate'; cam.syncMethod = 'estimate';
+      } else if (w && !w.shared) {
+        cam.offsetSec = 0; cam.syncConfidence = null; cam.syncMethod = null;
+      }
+    }
+  }
+
+  async function activateTake(id, opts) {
+    opts = opts || {};
+    const take = state.takes.find(t => t.id === id);
+    if (!take) return;
+    if (state.activeTakeId === id && !opts.force) return;
+    if (takeSwitching) return;
+    takeSwitching = true;
+    document.body.classList.add('takes-loading');
+    stopPlayback();
+    try {
+      const prev = activeTake();
+      if (prev && !opts.skipCapture) captureTakeState(prev);
+      setImportBusy(true, 'Loading ' + take.label + '…');
+      toast('Loading ' + take.label + '…');
+      await loadTakeCameras(take);
+      if (take.saved) {
+        const s = JSON.parse(JSON.stringify(take.saved));
+        // Episode-wide settings always follow the current session; edits/sync/captions are per take
+        s.title = state.title; s.subtitle = state.subtitle; s.visual = Object.assign({}, state.visual); s.mastering = Object.assign({}, state.mastering);
+        pendingProjectSettings = s;
+      } else {
+        pendingProjectSettings = null;
+        state.cameraCuts = state.cameras[0] ? [{ id: L.uid('cc'), start: 0, camId: state.cameras[0].id }] : [];
+        state.micToCam = {};
+        state.transcript = { language: 'nl', words: [] };
+        state.trSelection = null; state.customCues = null; state.selectedCueIdx = -1; state.captionCuesCache = [];
+        state.diarization = { speakers: [], turns: [] };
+      }
+      await handleFiles(take.files.map(d => d.file), { take });
+      state.activeTakeId = id;
+      applyTakeCamSync(take);
+      if (state.cameras.length > 0) { state.exportMode = 'multicam'; }
+      refreshAfterTakeSwitch();
+      if (!opts.quiet) toast(take.label + ' ready · ' + L.fmtTime(take.durationSec) + ' · ' + state.cameras.length + ' camera(s) · only this take plays');
+    } catch (err) {
+      console.error(err);
+      toast('Could not open ' + take.label + ': ' + err.message);
+    } finally {
+      takeSwitching = false;
+      document.body.classList.remove('takes-loading');
+      setImportBusy(false);
+      renderTakesUi();
+    }
+  }
+
+  function refreshAfterTakeSwitch() {
+    updateMulticamVisibility();
+    renderCameraImportCards();
+    refreshAutoSwitchMicMap();
+    renderTranscriptPanel();
+    if (state.step === 'edit') {
+      renderTimeline();
+      if (state.cameras.length > 0) { renderMultiviewTiles(); renderCamLane(); renderVideoTracks(); updateMulticamMonitors(true); }
+    } else if (state.cameras.length > 0) {
+      updateMulticamMonitors(true);
+    }
+    updateTimeDisplay();
+    updateUndoButtons();
+  }
+
+  function takeSyncStatus(take) {
+    const shared = take.cams.filter(c => !take.removedSlots.includes(c.slot));
+    if (shared.length === 0) return { key: 'none', text: 'no cameras' };
+    const recs = take.id === state.activeTakeId
+      ? state.cameras.map(c => ({ syncMethod: c.syncMethod }))
+      : shared.map(c => take.camSync['cam_' + c.slot] || {});
+    const own = recs.filter(r => r.syncMethod === 'audio' || r.syncMethod === 'manual' || r.syncMethod === 'visual' || r.syncMethod === 'visual-spike').length;
+    const inh = recs.filter(r => r.syncMethod === 'inherited').length;
+    if (own === recs.length) return { key: 'synced', text: 'cameras synced' };
+    if (own + inh === recs.length && inh > 0) return { key: 'inherited', text: 'sync carried over — verify' };
+    return { key: 'unsynced', text: 'cameras not synced yet' };
+  }
+
+  function renderTakesUi() {
+    const multi = isMultiTake();
+    const panel = $('takesPanel'), bar = $('takeBar');
+    if (panel) panel.hidden = !multi && !(state.lastShoot && state.shootMode !== 'auto');
+    if (bar) bar.hidden = !multi;
+    if (!multi) { if (panel && state.lastShoot && state.shootMode === 'single') { $('takesGrid').innerHTML = ''; $('takesTitle').textContent = 'Loaded as one take'; $('takesSub').textContent = 'Everything is on a single timeline. Choose Auto to split into takes again.'; $('takeModeSel').value = state.shootMode; } return; }
+    const cams = state.shoot ? state.shoot.cameras.length : 0;
+    const sharedCams = state.shoot ? state.shoot.cameras.filter(c => c.mode === 'session').length : 0;
+    $('takesTitle').textContent = state.takes.length + ' takes found';
+    $('takesSub').textContent = (sharedCams ? sharedCams + ' camera' + (sharedCams === 1 ? '' : 's') + ' rolled continuously through the recording and are shared by every take — each take gets its own synced slice. ' : (cams ? cams + ' camera angle' + (cams === 1 ? '' : 's') + ' matched to the takes. ' : '')) +
+      'Only one take is open (and plays) at a time; each take keeps its own cuts, captions and camera sync.';
+    $('takeModeSel').value = state.shootMode;
+    const grid = $('takesGrid');
+    grid.innerHTML = '';
+    for (const t of state.takes) {
+      const st = takeSyncStatus(t);
+      const card = document.createElement('div');
+      card.className = 'take-card' + (t.id === state.activeTakeId ? ' active' : '');
+      card.dataset.takeId = t.id;
+      const when = t.startMs ? new Date(t.startMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+      const head = document.createElement('div'); head.className = 'take-card-head';
+      const nm = document.createElement('strong'); nm.textContent = t.label;
+      const open = document.createElement('button');
+      open.className = t.id === state.activeTakeId ? 'trk-btn' : 'trk-btn primary';
+      open.textContent = t.id === state.activeTakeId ? '● Open' : 'Open';
+      open.disabled = t.id === state.activeTakeId;
+      open.onclick = () => activateTake(t.id);
+      head.append(nm, open);
+      const meta = document.createElement('div'); meta.className = 'take-card-meta muted';
+      meta.textContent = L.fmtTime(t.durationSec) + (when ? ' · started ' + when : '') + (t.sourceLabel ? ' · ' + t.sourceLabel : '');
+      const chips = document.createElement('div'); chips.className = 'take-chips';
+      const mk = (txt, cls) => { const s = document.createElement('span'); s.className = 'pill' + (cls ? ' ' + cls : ''); s.textContent = txt; return s; };
+      chips.append(mk(t.cams.length + ' cam' + (t.cams.length === 1 ? '' : 's')), mk(t.files.length + ' audio file' + (t.files.length === 1 ? '' : 's')),
+        mk(st.text, st.key === 'synced' ? 'ok' : (st.key === 'unsynced' ? 'warn' : 'vis')));
+      const det = document.createElement('details'); det.className = 'take-files';
+      const sm = document.createElement('summary'); sm.textContent = 'Files in this take';
+      const ul = document.createElement('div'); ul.className = 'take-file-list muted';
+      ul.textContent = t.files.map(f => f.name).join(' · ') + (t.cams.length ? '  ||  ' + t.cams.map(c => 'Cam ' + c.slot + ': ' + clipFileOf(c.clip).name + (c.shared ? ' (shared)' : '')).join(' · ') : '');
+      det.append(sm, ul);
+      card.append(head, meta, chips, det);
+      grid.appendChild(card);
+    }
+    const warn = $('takesWarn');
+    warn.innerHTML = '';
+    const lines = [].concat((state.shoot && state.shoot.warnings) || [], (state.shoot && state.shoot.notes) || []);
+    for (const w of lines.slice(0, 8)) { const d = document.createElement('div'); d.className = 'summary-note'; d.textContent = w; warn.appendChild(d); }
+    // Edit-step Takes bar
+    const pills = $('takeBarPills');
+    pills.innerHTML = '';
+    for (const t of state.takes) {
+      const st = takeSyncStatus(t);
+      const b = document.createElement('button');
+      b.className = 'take-pill' + (t.id === state.activeTakeId ? ' on' : '');
+      b.dataset.takeId = t.id;
+      b.title = t.label + ' · ' + L.fmtTime(t.durationSec) + (t.sourceLabel ? ' · ' + t.sourceLabel : '') + ' · ' + st.text;
+      b.innerHTML = '<span class="tp-dot ' + st.key + '"></span>';
+      const sp = document.createElement('span'); sp.textContent = t.label + ' · ' + L.fmtTime(t.durationSec);
+      b.appendChild(sp);
+      b.onclick = () => activateTake(t.id);
+      pills.appendChild(b);
+    }
+    const at = activeTake();
+    $('takeBarInfo').textContent = at ? ('Playing ' + at.label + ' only · ' + state.cameras.length + ' cam' + (state.cameras.length === 1 ? '' : 's')) : '';
+  }
+
+  // ---- Save / Load: per-take edits ride along in the same .podcast.json ----
+  function buildTakesProjectObject() {
+    const at = activeTake();
+    if (at) captureTakeState(at);
+    return {
+      activeTakeId: state.activeTakeId, shootMode: state.shootMode,
+      items: state.takes.map(t => ({
+        id: t.id, label: t.label, sourceLabel: t.sourceLabel || '', startMs: t.startMs, durationSec: t.durationSec, startSource: t.startSource,
+        fileCount: t.files.length, camSync: t.camSync, removedSlots: t.removedSlots, saved: t.saved
+      }))
+    };
+  }
+  function restoreTakesFromProject(proj) {
+    const items = (proj.takes && proj.takes.items) || [];
+    let activeId = null;
+    state.takes.forEach((t, i) => {
+      const it = items.find(x => x.startMs != null && t.startMs != null && Math.abs(x.startMs - t.startMs) < 1500) || items.find(x => x.id === t.id && x.sourceLabel === (t.sourceLabel || '')) || (items.length === state.takes.length ? items[i] : null);
+      if (!it) return;
+      t.saved = it.saved || null; t.camSync = it.camSync || {}; t.removedSlots = it.removedSlots || [];
+      if (proj.takes.activeTakeId === it.id) activeId = t.id;
+    });
+    if (proj.title && state.title === 'Untitled Episode') { state.title = proj.title; $('titleInput').value = proj.title; $('exportTitleInput').value = proj.title; }
+    if (proj.visual) state.visual = Object.assign({}, state.visual, proj.visual);
+    if (proj.mastering) state.mastering = Object.assign({}, state.mastering, proj.mastering);
+    return activeId;
+  }
+
+  // ---- Windowed camera audio (works on 20–40 GB camera files and for any take) ----
+  async function decodeAacToMono(adts) {
+    const ctx = ensureAudioCtx();
+    const ab = await ctx.decodeAudioData(adts.buffer.slice(adts.byteOffset, adts.byteOffset + adts.byteLength));
+    const n = ab.length, ch = ab.numberOfChannels;
+    const out = new Float32Array(n);
+    for (let c = 0; c < ch; c++) { const d = ab.getChannelData(c); for (let i = 0; i < n; i++) out[i] += d[i] / ch; }
+    return { samples: out, sampleRate: ab.sampleRate };
+  }
+  async function ensureCamMp4(cam) {
+    if (cam.mp4 !== undefined) return cam.mp4;
+    cam.mp4 = null;
+    if (!cam.blob || !/\.(mp4|mov|m4v)$/i.test(cam.filename || '')) return null;
+    try {
+      const src = fileSource(cam.blob);
+      cam.mp4 = { src, probe: cam.probe || await T.probeMp4(src) };
+    } catch (err) { console.warn('MP4 probe failed', err); }
+    return cam.mp4;
+  }
+  async function pickCamAudioTrack(cam, m) {
+    const dur = m.probe.durationSec;
+    let best = -1, bestDb = -62;
+    for (const a of m.probe.audio.slice(0, 8)) {
+      for (const frac of [0.25, 0.5, 0.75]) {
+        try {
+          const t0 = Math.max(0, Math.min(dur - 10, dur * frac));
+          const w = await T.readMp4AudioWindow(m.src, m.probe, a.trackIndex, t0, t0 + 10, { decodeAac: decodeAacToMono });
+          const r = L.computeRmsAndPeakDb(w.samples);
+          if (r.rmsDb > bestDb) { bestDb = r.rmsDb; best = a.trackIndex; }
+        } catch (err) { console.warn('audio probe failed', err); break; }
+      }
+    }
+    cam.audioTrackIndex = best;
+  }
+  async function readCamWindow(cam, t0, t1) {
+    const m = await ensureCamMp4(cam);
+    if (!m || m.probe.audio.length === 0) return null;
+    if (cam.audioTrackIndex == null) await pickCamAudioTrack(cam, m);
+    if (cam.audioTrackIndex < 0) return null;
+    return await T.readMp4AudioWindow(m.src, m.probe, cam.audioTrackIndex, t0, t1, { decodeAac: decodeAacToMono });
+  }
+  function needsWindowedAudio(cam) {
+    return !!(cam && cam.blob && (cam.shared || cam.blob.size > 1.2e9) && /\.(mp4|mov|m4v)$/i.test(cam.filename || ''));
+  }
+  async function fineWindowSync(cam, master, priorOffset, marginSec) {
+    const c = -priorOffset;
+    const refLen = Math.min(90, master.samples.length / master.sr);
+    const w0 = Math.max(0, c - marginSec);
+    const w1 = Math.min(cam.duration || 1e9, w0 + refLen + 0.5);
+    if (w1 - w0 < 6) return null;
+    const win = await readCamWindow(cam, w0, w1);
+    if (!win || win.samples.length < win.sampleRate * 4) return null;
+    const sil = L.isAudioSilent(win.samples, -65);
+    if (sil.silent) return { silent: true, label: 'No Audio', offsetSec: 0, confidence: 0 };
+    const r = L.syncAudioOffset(master.samples, master.sr, win.samples, win.sampleRate, { maxLagSec: 2 * marginSec + 10 });
+    if (r.silent) return r;
+    return Object.assign({}, r, { offsetSec: Math.round((r.offsetSec - win.startSec) * 1000) / 1000 });
+  }
+  async function coarseCamSearch(cam, master, m, quiet) {
+    const rate = 20, winSec = 120, dur = m.probe.durationSec;
+    if (!cam.coarseEnv) {
+      const env = new Float32Array(Math.ceil(dur * rate) + rate);
+      let done = 0;
+      for (let t = 0; t < dur; t += winSec) {
+        if (!quiet) toast('Scanning ' + cam.name + ' audio… ' + Math.round(100 * t / dur) + '%');
+        const w = await readCamWindow(cam, t, Math.min(dur, t + winSec));
+        if (!w || !w.samples.length) continue;
+        const e = L.computeAudioEnvelope(w.samples, w.sampleRate, rate);
+        const idx0 = Math.max(0, Math.round(w.startSec * rate));
+        env.set(e.subarray(0, Math.max(0, Math.min(e.length, env.length - idx0))), idx0);
+        done++;
+      }
+      if (!done) return null;
+      cam.coarseEnv = env;
+    }
+    const refLen = Math.min(120, master.samples.length / master.sr);
+    const mEnv = L.computeAudioEnvelope(master.samples.subarray(0, Math.round(refLen * master.sr)), master.sr, rate);
+    return L.computeEnvelopeOffset(mEnv, cam.coarseEnv, rate, { maxLagSec: dur + 5, minOverlapSec: Math.min(30, refLen * 0.5) });
+  }
+  function priorOffsetForCam(cam) {
+    if (cam.syncMethod && cam.syncMethod !== 'none' && (cam.syncMethod === 'audio' || cam.syncMethod === 'manual' || cam.syncMethod === 'inherited' || cam.syncMethod === 'estimate')) return cam.offsetSec;
+    return null;
+  }
+  /** Syncs one camera against the OPEN take by reading only small windows of the camera file. */
+  async function syncCameraWindowed(cam, opts) {
+    opts = opts || {};
+    const m = await ensureCamMp4(cam);
+    if (!m || m.probe.audio.length === 0 || state.tracks.length === 0) return null;
+    const master = getMasterMonoForSync();
+    let res = null;
+    const prior = priorOffsetForCam(cam);
+    if (prior != null) res = await fineWindowSync(cam, master, prior, 20);
+    if (res && res.silent) return res;
+    if (!res || res.label === 'Low') {
+      const coarse = await coarseCamSearch(cam, master, m, opts.quiet);
+      if (coarse) {
+        const fine = await fineWindowSync(cam, master, coarse.offsetSec, 6);
+        res = fine && !fine.silent && fine.label !== 'Low' ? fine : (fine && !fine.silent ? Object.assign({}, fine, { label: coarse.label === 'High' ? 'Medium' : 'Low' }) : Object.assign({}, coarse, { label: 'Low' }));
+      }
+    }
+    if (!res || res.silent) return res;
+    cam.offsetSec = res.offsetSec;
+    cam.syncConfidence = res.label;
+    cam.syncMethod = 'audio';
+    cam.inheritedFrom = null;
+    return Object.assign({ method: 'audio' }, res);
+  }
+
+  /** After a camera is synced in one take, carry the same continuous-camera offset into every other take via the recorder clock. */
+  function propagateCamSyncToTakes() {
+    const at = activeTake();
+    if (!at || !isMultiTake()) return 0;
+    let n = 0;
+    for (const cam of state.cameras) {
+      if (!cam.shared) continue;
+      if (!(cam.syncMethod === 'audio' || cam.syncMethod === 'manual' || cam.syncMethod === 'visual' || cam.syncMethod === 'visual-spike')) continue;
+      const map = T.propagateOffset(state.takes, at.id, cam.offsetSec);
+      for (const [tid, off] of Object.entries(map)) {
+        const t = state.takes.find(x => x.id === tid);
+        const rec = t.camSync[cam.id];
+        if (rec && rec.syncMethod !== 'inherited' && rec.syncMethod !== 'estimate') continue;
+        t.camSync[cam.id] = { offsetSec: off, syncConfidence: 'Inherited', syncMethod: 'inherited', from: at.label };
+        n++;
+      }
+    }
+    if (n) renderTakesUi();
+    return n;
+  }
+
   async function handleEpisodeBatch(rawFiles) {
     const files = Array.from(rawFiles || []);
     if (files.length === 0) return null;
@@ -3858,6 +4415,10 @@
     }
 
     const cls = L.classifyEpisodeFiles(files);
+    // v4.4: unsorted multi-take shoots (several recordings / folders) -> Takes workflow
+    if (cls.audio.length >= 2 && state.shootMode !== 'single' && !(cls.audio.length <= 2 && cls.skippedStereoAudio.length > 0)) {
+      try { if (await tryMultiTakeImport(files, cls)) return cls; } catch (err) { console.error(err); setImportBusy(false); toast('Take detection failed (' + err.message + ') — using classic import'); }
+    }
     const summary = [];
     let presetHasLogo = false;
 
@@ -3938,7 +4499,7 @@
     if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
     const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
     const otio = L.exportResolveOtio(state, { includeCameraStack });
-    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    const safeName = exportBaseName();
     triggerDownload(new Blob([otio], { type: 'application/json;charset=utf-8' }), safeName + '.otio');
     toast('Downloaded ' + safeName + '.otio for DaVinci Resolve!');
     return otio;
@@ -3963,7 +4524,7 @@
     if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
     const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
     const xml = L.exportResolveFcpxml(state, { includeCameraStack });
-    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    const safeName = exportBaseName();
     triggerDownload(new Blob([xml], { type: 'application/xml;charset=utf-8' }), safeName + '.fcpxml');
     toast('Downloaded ' + safeName + '.fcpxml for DaVinci Resolve!');
     return xml;
@@ -4398,7 +4959,7 @@
     refreshCaptionCues();
     if (state.captionCuesCache.length === 0) { toast('No caption cues to export'); return ''; }
     const ass = L.exportAss(state.captionCuesCache, { title: state.title, style: state.captions.style });
-    const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
+    const safeName = exportBaseName();
     triggerDownload(new Blob([ass], { type: 'text/plain;charset=utf-8' }), safeName + '.ass');
     toast('Downloaded ' + safeName + '.ass (' + state.captionCuesCache.length + ' styled cues)');
     return ass;
@@ -4411,6 +4972,7 @@
 
     for (const btn of document.querySelectorAll('.step-btn')) btn.onclick = () => setStep(btn.dataset.step);
     $('goToEditBtn').onclick = () => setStep('edit');
+    $('takeModeSel').onchange = e => { regroupTakes(e.target.value).catch(err => { console.error(err); toast('Regroup failed: ' + err.message); }); };
     $('goToExportBtn').onclick = () => setStep('export');
 
     $('saveProjBtn').onclick = saveProject;
@@ -4827,6 +5389,10 @@
           trimIn: c.trimIn || 0, trimOut: c.trimOut || 0, fadeIn: c.fadeIn || 0, fadeOut: c.fadeOut || 0, hidden: !!c.hidden
         })),
         cameraCuts: state.cameraCuts,
+        takes: state.takes.map(t => ({ id: t.id, label: t.label, sourceLabel: t.sourceLabel, durationSec: t.durationSec, startMs: t.startMs, startSource: t.startSource, camCount: t.cams.length, fileCount: t.files.length, files: t.files.map(f => f.name), syncStatus: takeSyncStatus(t).key, camSync: t.camSync })),
+        activeTakeId: state.activeTakeId,
+        shootMode: state.shootMode,
+        bufferCount: Object.keys(state.buffers).length,
         activeTrackId: state.activeTrackId,
         playheadSrc: state.playheadSrc,
         masterMetrics: masterCache ? {
@@ -4865,6 +5431,10 @@
       checkHelperHealth,
       applySmartLoadedText,
       handleEpisodeBatch,
+      activateTake: id => activateTake(id),
+      regroupTakes,
+      isPlaying: () => state.playing,
+      camerasPlaying: () => state.cameras.filter(c => !c.videoEl.paused).map(c => c.id),
       exportResolveOtio: () => exportResolveOtioFile(),
       exportResolveFcpxml: () => exportResolveFcpxmlFile(),
       setWorkspaceMode,
