@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Anonymised synthetic multi-take shoot fixture for Podcast Studio v4.4 tests.
+"""Anonymised synthetic multi-take shoot fixture for Podcast Studio tests.
 
 Mirrors the structure of a real unsorted shoot (no real names, no real media):
   * 6 RØDECaster-style recorder folders (Stereo Mix + Track1-Mic 1 .. + silent USB tracks + Meta.xml with epoch 'creation')
@@ -48,7 +48,7 @@ def write_wav(path, data, channels=1):
         w.setnchannels(channels); w.setsampwidth(2); w.setframerate(SR)
         w.writeframes(pcm.tobytes())
 
-def make_fixture(root, silent_cam=None):
+def make_fixture(root, silent_cam=None, mxf_sidecar=False):
     """Creates the dump under root/'Anon Shoot' and returns (dump_dir, truth)."""
     dump = os.path.join(root, 'Anon Shoot')
     os.makedirs(dump, exist_ok=True)
@@ -89,8 +89,19 @@ def make_fixture(root, silent_cam=None):
         os.utime(path, (wall_start + dur, wall_start + dur))
         truth['cams'].append({'file': rel, 'cam_start_session': cam_start})
     # MXF original twin of the 3rd camera (fake bytes, never playable) and a stale project from the old broken import
-    with open(os.path.join(dump, 'CLIPS001', 'X_0004C032.MXF'), 'wb') as f:
-        f.write(b'\x06\x0e+4' + b'\x00' * 4096)
+    mxf_path = os.path.join(dump, 'CLIPS001', 'X_0004C032.MXF')
+    if mxf_sidecar:
+        # a REAL (synthetic) OP1a MXF carrying the camera's sound: 4 channels, two of them silent, 16 kHz 16-bit
+        from scipy.signal import resample_poly
+        cam_start3 = CAMS[2][1]
+        seg3 = room[int(cam_start3 * SR):]
+        mono = resample_poly(seg3 * 0.7, 1, 3).astype('<f4')
+        raw = os.path.join(root, 'mxf_in.f32'); mono.tofile(raw)
+        here = os.path.dirname(os.path.abspath(__file__))
+        subprocess.run(['node', os.path.join(here, 'mxf-fixture.js'), mxf_path, raw, '16000', '%.3f' % (SESSION_SEC - cam_start3)], check=True)
+    else:
+        with open(mxf_path, 'wb') as f:
+            f.write(b'\x06\x0e+4' + b'\x00' * 4096)
     stale = {'schema': 'podcast-studio-v4', 'title': 'Untitled Episode', 'sourceInfo': {'layoutName': '60 Separate Audio Tracks', 'activeCount': 60},
              'tracks': [{'id': 'trk_%d' % i, 'name': 'Track1-Mic 1', 'sourceFile': 'Track1-Mic 1.wav', 'muted': True} for i in range(1, 7)],
              'cameras': [{'id': 'cam_1', 'name': 'Cam 1', 'filename': 'CAM_0048.MP4', 'offsetSec': -14}], 'cuts': []}

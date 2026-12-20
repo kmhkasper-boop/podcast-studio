@@ -4,6 +4,8 @@
 
   const L = window.PodcastLib;
   const T = window.PodcastTakes;
+  const LM = window.PodcastLiveMix;
+  const MX = window.PodcastMxf;
   const $ = id => document.getElementById(id);
 
   // =========================================================================
@@ -26,6 +28,8 @@
     showUnused: false,
     mixMode: 'multi',
     zoom: 1,
+    viewAll: false,
+    viewAllRange: null,
     playheadSrc: 0,
     playing: false,
     playbackRate: 1,
@@ -85,6 +89,10 @@
   let masterCache = null;
   let audioCtx = null;
   let activeSource = null;
+  let liveEngine = null;       // v4.5 live per-track Web Audio graph (gain/mute/solo/master react instantly while playing)
+  let liveStems = null;        // cached per-track stems for the live graph
+  const bufVersions = new WeakMap();
+  let bufVerN = 0;
   let playStartCtxTime = 0;
   let playStartOutTime = 0;
   let rafId = null;
@@ -430,6 +438,7 @@
     state.tracks = analyzed.tracks;
     state.buffers = analyzed.buffers;
     state.peaksCache = {};
+    liveStems = null;
     state.cuts = [];
     state.splitPoints = [];
     state.selection = null;
@@ -506,6 +515,7 @@
     state.cameras = [];
     state.cameraCuts = [];
     state.exportMode = 'card';
+    state.viewAllRange = null;
     updateMulticamVisibility();
   }
 
@@ -522,6 +532,13 @@
     });
   }
 
+  // v4.5: same-stem .MXF camera originals dropped with the folder (audio source when the mp4 transcode is silent)
+  let sidecarPool = [];
+  function findSidecarFor(filename) {
+    if (!MX || !sidecarPool.length) return null;
+    const stem = MX.sidecarStem(filename);
+    return sidecarPool.find(f => MX.sidecarStem(f.name) === stem) || null;
+  }
   async function addCameraFromBlob(blob, filename, opts) {
     opts = opts || {};
     if (state.cameras.length >= 5) { toast('Maximum 5 camera angles supported'); return null; }
@@ -568,6 +585,8 @@
       takeKey: opts.takeKey || null,
       shared: !!opts.shared,
       probe: opts.probe || null,
+      sidecar: opts.sidecar || findSidecarFor(filename),
+      sidecarProbe: opts.sidecarProbe || null,
       syncConfidence: null,
       syncMethod: null,
       hasAudio: true,
@@ -743,10 +762,10 @@
       } else if (cam.syncMethod === 'visual' || cam.syncMethod === 'visual-spike') {
         syncPill.className = 'pill vis';
         const icon = cam.syncMethod === 'visual-spike' ? '⚡ Clap/Visual ' : '👁 Visual ';
-        syncPill.textContent = icon + sign + cam.offsetSec.toFixed(2) + 's · ' + (cam.syncConfidence || 'Medium');
+        syncPill.textContent = icon + sign + cam.offsetSec.toFixed(2) + 's · ' + (cam.syncConfidence || 'Medium') + (cam.syncVia ? ' · ' + cam.syncVia : '');
       } else if (cam.syncConfidence) {
         syncPill.className = 'pill' + (cam.syncConfidence === 'High' ? ' ok' : '');
-        syncPill.textContent = 'Synced ' + sign + cam.offsetSec.toFixed(2) + 's · ' + cam.syncConfidence;
+        syncPill.textContent = 'Synced ' + sign + cam.offsetSec.toFixed(2) + 's · ' + cam.syncConfidence + (cam.audioFrom ? ' · audio from ' + cam.audioFrom : '');
       } else {
         syncPill.className = 'pill';
         syncPill.textContent = 'Offset ' + sign + cam.offsetSec.toFixed(2) + 's';
@@ -1098,27 +1117,51 @@
     return { motionEnv, flashEnv, fps };
   }
 
+  /** Best already-synced camera to use as a picture reference for a silent one. */
+  function pickReferenceCamera(cam) {
+    const rank = c => (c.syncMethod === 'manual' ? 3 : c.syncConfidence === 'High' ? 3 : c.syncConfidence === 'Medium' ? 2 : 1);
+    const ok = state.cameras.filter(c => c !== cam && !c.hidden && c.duration > 5 && (c.syncMethod === 'audio' || c.syncMethod === 'manual' || c.syncMethod === 'inherited') && (c.syncMethod !== 'audio' || c.syncConfidence === 'High' || c.syncConfidence === 'Medium'));
+    ok.sort((a, b) => rank(b) - rank(a));
+    return ok[0] || null;
+  }
+
   async function visualSyncCamera(cam, opts) {
     opts = opts || {};
     if (!cam || state.tracks.length === 0) return null;
     if (!opts.skipUndo) pushUndo();
     const ref = getReferenceAudioForCamera(cam);
-    if (!opts.quiet) toast('Visual Sync: scanning ' + cam.name + ' against ' + ref.label + '…');
-    // v4.4: a camera that rolled through several takes is scanned around the take (anchored on already-synced cameras), not at the start of its file
-    let startSec = 0, maxSec = 28, maxLag = 60;
-    if (cam.shared && isMultiTake()) {
-      const anchors = state.cameras.filter(c => c !== cam && c.shared && c.syncMethod === 'audio').map(c => -c.offsetSec).sort((a, b) => a - b);
-      if (anchors.length) { startSec = Math.max(0, anchors[anchors.length >> 1] - 35); maxSec = 100; maxLag = 50; }
+    const refCam = pickReferenceCamera(cam);
+    if (!opts.quiet) toast('Visual Sync: scanning ' + cam.name + ' against ' + ref.label + (refCam ? ' + ' + refCam.name + ' picture' : '') + '…');
+    // v4.5: a camera that rolled through several takes is scanned around the take (anchored on already-synced cameras), not at the start of its file
+    let startSec = 0, maxSec = 28, maxLag = 60, margin = 0;
+    const anchors = state.cameras.filter(c => c !== cam && c.shared === cam.shared && (c.syncMethod === 'audio' || c.syncMethod === 'manual' || c.syncMethod === 'inherited')).map(c => -c.offsetSec).sort((a, b) => a - b);
+    if (cam.shared && isMultiTake() && anchors.length) {
+      margin = 45;
+      startSec = Math.max(0, anchors[anchors.length >> 1] - margin);
+      maxSec = 90 + 2 * margin; maxLag = 2 * margin + 10;
     }
     const env = await extractCameraVisualEnvelope(cam, 3, maxSec, startSec);
-    const res = L.computeVisualSyncOffset(ref.samples, ref.sr, env.motionEnv, env.fps, {
-      maxLagSec: maxLag,
-      visualFlashEnv: env.flashEnv
-    });
-    res.offsetSec = Math.round((res.offsetSec - startSec) * 1000) / 1000;
+    const estimates = [];
+    const resA = L.computeVisualSyncOffset(ref.samples, ref.sr, env.motionEnv, env.fps, { maxLagSec: maxLag, visualFlashEnv: env.flashEnv });
+    resA.offsetSec = Math.round((resA.offsetSec - startSec) * 1000) / 1000;
+    estimates.push(Object.assign({}, resA, { via: ref.label }));
+    // picture-vs-picture against a synced camera: much more reliable than lip-motion vs microphone on a continuous multicam shoot
+    if (refCam) {
+      try {
+        const refStart = Math.max(0, -refCam.offsetSec);
+        const refLen = Math.max(8, Math.min(margin ? 90 : 28, (refCam.duration || 0) - refStart));
+        const renv = await extractCameraVisualEnvelope(refCam, 3, refLen, refStart);
+        const resB = L.computeCrossCamVisualOffset(L.combineMotionFlash(renv.motionEnv, renv.flashEnv), L.combineMotionFlash(env.motionEnv, env.flashEnv), env.fps, {
+          refOffsetSec: refCam.offsetSec, refStartSec: refStart, camStartSec: startSec, maxLagSec: maxLag
+        });
+        estimates.push(Object.assign({}, resB, { via: refCam.name }));
+      } catch (err) { console.warn('Camera-to-camera visual sync failed', err); }
+    }
+    const res = L.combineVisualEstimates(estimates) || resA;
     cam.offsetSec = res.offsetSec;
     cam.syncConfidence = res.label;
-    cam.syncMethod = res.method;
+    cam.syncMethod = res.method === 'visual-spike' ? 'visual-spike' : 'visual';
+    cam.syncVia = res.agreed ? 'mic + camera picture agree' : (estimates.length > 1 ? 'best of mic / camera picture' : 'mic motion');
     if (!opts.skipRender) {
       renderCameraImportCards();
       if (state.step === 'edit') {
@@ -1129,7 +1172,7 @@
     }
     if (!opts.quiet) {
       const sign = res.offsetSec >= 0 ? '+' : '';
-      toast('👁 Visual Sync ' + cam.name + ': ' + sign + res.offsetSec.toFixed(2) + 's (' + res.label + ' · vs ' + ref.label + ')');
+      toast('👁 Visual Sync ' + cam.name + ': ' + sign + res.offsetSec.toFixed(2) + 's (' + res.label + ' · ' + cam.syncVia + ')' + (res.label === 'Low' ? ' — confirm with Match Playhead (⌖)' : ''));
     }
     return res;
   }
@@ -1155,6 +1198,7 @@
     cam.offsetSec = L.computeMatchPlayheadOffset(masterMarkSec, camMarkSec);
     cam.syncConfidence = 'Manual';
     cam.syncMethod = 'manual';
+    propagateCamSyncToTakes();
     renderCameraImportCards();
     if (state.step === 'edit') {
       renderMultiviewTiles();
@@ -1198,7 +1242,13 @@
     return await visualSyncCamera(cam);
   }
 
+  let camSyncBusy = false;
   async function syncAllCameras() {
+    if (camSyncBusy) return [];
+    camSyncBusy = true;
+    try { return await syncAllCamerasRun(); } finally { camSyncBusy = false; }
+  }
+  async function syncAllCamerasRun() {
     if (state.cameras.length === 0 || state.tracks.length === 0) return [];
     stopPlayback();
     pushUndo();
@@ -1257,84 +1307,169 @@
     return results;
   }
 
-  // Match Playhead Modal (1-click manual visual lock for silent/tricky cameras)
+  // Match Playhead Modal (manual visual lock for silent/tricky cameras) — v4.5: side-by-side with an already-synced camera
   let matchModalCam = null;
   let matchPreviewVid = null;
+  let matchRefVid = null;
+  let matchPlayTimer = null, matchPlayRaf = null, matchPlaySrc = null;
+  function stopMatchPreviewPlay() {
+    clearTimeout(matchPlayTimer); matchPlayTimer = null;
+    if (matchPlayRaf) { cancelAnimationFrame(matchPlayRaf); matchPlayRaf = null; }
+    if (matchPlaySrc) { try { matchPlaySrc.stop(); matchPlaySrc.disconnect(); } catch {} matchPlaySrc = null; }
+    try { if (matchPreviewVid) matchPreviewVid.pause(); if (matchRefVid) matchRefVid.pause(); } catch {}
+  }
   function openMatchPlayheadModal(cam) {
     if (!cam) return;
     stopPlayback();
+    stopMatchPreviewPlay();
     matchModalCam = cam;
     const modal = $('matchSyncModal');
     if (!modal) return;
+    const refCam = pickReferenceCamera(cam) || state.cameras.find(c => c !== cam && !c.hidden && c.videoEl) || null;
     $('matchSyncTitle').textContent = '🎯 Match Playhead — ' + cam.name;
     const slider = $('matchCamSlider');
     const maxD = Math.max(0.1, (cam.duration || 60) - 0.04);
-    slider.max = maxD.toFixed(2);
-    const initCamT = L.clamp(cam.videoEl.currentTime || 0, 0, maxD);
+    slider.max = maxD.toFixed(2);          // the scrubber always spans the camera's FULL length
+    slider.step = '0.04';
+    const guess = L.clamp((state.playheadSrc || 0) - (cam.offsetSec || 0), 0, maxD);
+    const initCamT = L.clamp(cam.syncMethod && cam.syncMethod !== 'none' ? guess : (cam.videoEl.currentTime || 0), 0, maxD);
     slider.value = initCamT.toFixed(2);
     $('matchCamTimeInput').value = initCamT.toFixed(2);
     $('matchMasterTimeInput').value = (state.playheadSrc || 0).toFixed(2);
 
-    if (matchPreviewVid) { matchPreviewVid.pause(); matchPreviewVid.removeAttribute('src'); matchPreviewVid.load(); }
-    matchPreviewVid = document.createElement('video');
-    matchPreviewVid.muted = true;
-    matchPreviewVid.playsInline = true;
-    matchPreviewVid.preload = 'auto';
-    matchPreviewVid.src = cam.url;
+    const mkVid = c => { const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = c.url; return v; };
+    for (const v of [matchPreviewVid, matchRefVid]) { if (v) { v.pause(); v.removeAttribute('src'); v.load(); } }
+    matchPreviewVid = mkVid(cam);
+    matchRefVid = refCam ? mkVid(refCam) : null;
+    $('matchRefPane').hidden = false;
+    $('matchRefTitle').textContent = refCam ? 'Reference · ' + refCam.name + (refCam.syncMethod ? ' (' + (refCam.syncMethod === 'manual' ? 'manual' : refCam.syncConfidence || refCam.syncMethod) + ' sync)' : '') : 'Reference · master audio (no other camera loaded)';
+    $('matchCamTitle').textContent = 'This camera · ' + cam.name;
+    $('matchSuggestBtn').hidden = !refCam;
 
-    const drawPreviewAt = (sec) => {
-      const t = L.clamp(Number(sec) || 0, 0, maxD);
-      slider.value = t.toFixed(2);
-      $('matchCamTimeInput').value = t.toFixed(2);
-      updateMatchComputed();
-      if (!matchPreviewVid) return;
-      const paint = () => {
-        const cv = $('matchSyncCanvas');
-        if (!cv || !matchPreviewVid) return;
-        const cctx = cv.getContext('2d');
-        cctx.fillStyle = '#090a10';
-        cctx.fillRect(0, 0, cv.width, cv.height);
-        if (matchPreviewVid.readyState >= 2) cctx.drawImage(matchPreviewVid, 0, 0, cv.width, cv.height);
-      };
-      matchPreviewVid.onseeked = paint;
-      if (matchPreviewVid.readyState >= 1) {
-        try { matchPreviewVid.currentTime = t; } catch {}
-      } else {
-        matchPreviewVid.onloadedmetadata = () => { try { matchPreviewVid.currentTime = t; } catch {} };
+    const curCamT = () => L.clamp(parseFloat($('matchCamTimeInput').value) || 0, 0, maxD);
+    const curMasterT = () => Math.max(0, parseFloat($('matchMasterTimeInput').value) || 0);
+    const seekVid = (v, t) => new Promise(resolve => {
+      if (!v) return resolve();
+      const done = () => { v.removeEventListener('seeked', done); resolve(); };
+      v.addEventListener('seeked', done);
+      setTimeout(done, 700);
+      const go = () => { try { v.currentTime = L.clamp(t, 0, Math.max(0, (v.duration || t) - 0.02)); } catch { resolve(); } };
+      if (v.readyState >= 1) go(); else v.addEventListener('loadedmetadata', go, { once: true });
+    });
+    const paintVid = (cv, v) => {
+      if (!cv) return;
+      const cctx = cv.getContext('2d');
+      cctx.fillStyle = '#090a10'; cctx.fillRect(0, 0, cv.width, cv.height);
+      if (v && v.readyState >= 2) drawVideoFit(cctx, v, cv.width, cv.height, 'fit');
+    };
+    const paintMasterWave = () => {
+      const cv = $('matchRefCanvas'); if (!cv) return;
+      const cctx = cv.getContext('2d');
+      cctx.fillStyle = '#090a10'; cctx.fillRect(0, 0, cv.width, cv.height);
+      const m = getMasterMonoForSync(); const mT = curMasterT();
+      const span = 8, s0 = Math.max(0, Math.floor((mT - span / 2) * m.sr)), n = Math.floor(span * m.sr);
+      const mid = cv.height / 2;
+      cctx.fillStyle = '#6aa8ff';
+      for (let x = 0; x < cv.width; x++) {
+        const a = s0 + Math.floor((x / cv.width) * n), b = Math.max(a + 1, s0 + Math.floor(((x + 1) / cv.width) * n));
+        let mx = 0; for (let i = a; i < b && i < m.samples.length; i += 4) { const v = Math.abs(m.samples[i]); if (v > mx) mx = v; }
+        const h = Math.max(1, Math.min(mid - 4, mx * mid * 2.2));
+        cctx.fillRect(x, mid - h, 1, h * 2);
       }
+      cctx.strokeStyle = '#ffb84d'; cctx.beginPath(); cctx.moveTo(cv.width / 2 + 0.5, 0); cctx.lineTo(cv.width / 2 + 0.5, cv.height); cctx.stroke();
+      cctx.fillStyle = '#c7ccd9'; cctx.font = '12px ui-monospace, Menlo, monospace'; cctx.fillText('master audio ±4 s around ' + L.fmtTime(mT, true), 8, 16);
+    };
+    const refreshTimes = () => {
+      const t = L.matchPreviewTimes(curMasterT(), refCam ? refCam.offsetSec : 0, curCamT());
+      slider.value = t.camTime.toFixed(2);
+      $('matchComputedOffset').textContent = 'Offset: ' + (t.offsetSec >= 0 ? '+' : '') + t.offsetSec.toFixed(2) + 's';
+      $('matchRefTime').textContent = refCam ? refCam.name + ' @ ' + L.fmtTime(Math.max(0, t.refTime), true) : '';
+      $('matchCamTimeLabel').textContent = L.fmtRulerTime(t.camTime, 1) + ' / ' + L.fmtRulerTime(cam.duration || 0, 1);
+      return t;
+    };
+    const redraw = async () => {
+      const t = refreshTimes();
+      await Promise.all([seekVid(matchPreviewVid, t.camTime), refCam ? seekVid(matchRefVid, t.refTime) : Promise.resolve()]);
+      paintVid($('matchSyncCanvas'), matchPreviewVid);
+      if (refCam) paintVid($('matchRefCanvas'), matchRefVid); else paintMasterWave();
+    };
+    const setCamT = t => { $('matchCamTimeInput').value = L.clamp(t, 0, maxD).toFixed(2); return redraw(); };
+    modal._matchSetCamT = setCamT;   // exposed for tests
+
+    slider.oninput = () => { $('matchCamTimeInput').value = parseFloat(slider.value).toFixed(2); redraw(); };
+    $('matchCamTimeInput').onchange = () => redraw();
+    $('matchCamPrevF').onclick = () => setCamT(L.nudgeCamTime(curCamT(), -0.04, cam.duration));
+    $('matchCamNextF').onclick = () => setCamT(L.nudgeCamTime(curCamT(), 0.04, cam.duration));
+    for (const b of modal.querySelectorAll('[data-match-nudge]')) b.onclick = () => setCamT(L.nudgeCamTime(curCamT(), Number(b.dataset.matchNudge), cam.duration));
+    $('matchMasterTimeInput').oninput = redraw;
+    $('matchUsePlayheadBtn').onclick = () => { $('matchMasterTimeInput').value = (state.playheadSrc || 0).toFixed(2); redraw(); };
+
+    // ▶ Play 3 s: both pictures + the master audio, so you can SEE and HEAR whether the two angles move together
+    $('matchPlay3Btn').onclick = async () => {
+      stopMatchPreviewPlay();
+      const t = refreshTimes();
+      await Promise.all([seekVid(matchPreviewVid, t.camTime), refCam ? seekVid(matchRefVid, t.refTime) : Promise.resolve()]);
+      const ctx = ensureAudioCtx(), m = getMasterMonoForSync();
+      const n = Math.min(Math.round(3 * m.sr), Math.max(0, m.samples.length - Math.floor(curMasterT() * m.sr)));
+      if (n > 0) {
+        const ab = ctx.createBuffer(1, n, m.sr);
+        ab.getChannelData(0).set(m.samples.subarray(Math.floor(curMasterT() * m.sr), Math.floor(curMasterT() * m.sr) + n));
+        matchPlaySrc = ctx.createBufferSource(); matchPlaySrc.buffer = ab;
+        const g = ctx.createGain(); g.gain.value = 0.8; matchPlaySrc.connect(g).connect(ctx.destination);
+        matchPlaySrc.start();
+      }
+      try { matchPreviewVid.play(); if (refCam) matchRefVid.play(); } catch {}
+      const t0 = performance.now();
+      const frame = () => {
+        paintVid($('matchSyncCanvas'), matchPreviewVid);
+        if (refCam) paintVid($('matchRefCanvas'), matchRefVid);
+        if (performance.now() - t0 < 3000) matchPlayRaf = requestAnimationFrame(frame);
+      };
+      frame();
+      modal.dataset.playing = '1';
+      matchPlayTimer = setTimeout(() => { stopMatchPreviewPlay(); modal.dataset.playing = '0'; redraw(); }, 3000);
     };
 
-    const updateMatchComputed = () => {
-      const mT = parseFloat($('matchMasterTimeInput').value) || 0;
-      const cT = parseFloat($('matchCamTimeInput').value) || 0;
-      const off = L.computeMatchPlayheadOffset(mT, cT);
-      $('matchComputedOffset').textContent = 'Offset: ' + (off >= 0 ? '+' : '') + off.toFixed(2) + 's';
+    // ✨ Suggest: correlate this camera's picture with the synced camera's picture around the playhead
+    $('matchSuggestBtn').onclick = async () => {
+      if (!refCam) return;
+      const btn = $('matchSuggestBtn'); btn.disabled = true;
+      try {
+        toast('Comparing ' + cam.name + ' with ' + refCam.name + '…');
+        const mT = curMasterT();
+        const refT = Math.max(0, mT - refCam.offsetSec - 5);
+        const margin = 45, refLen = Math.min(40, Math.max(10, (refCam.duration || 0) - refT));
+        const guessCam = L.clamp(mT - (cam.offsetSec || 0), 0, maxD);
+        const camStart = Math.max(0, guessCam - 5 - margin);
+        const renv = await extractCameraVisualEnvelope(refCam, 3, refLen, refT);
+        const cenv = await extractCameraVisualEnvelope(cam, 3, refLen + 2 * margin, camStart);
+        const res = L.computeCrossCamVisualOffset(L.combineMotionFlash(renv.motionEnv, renv.flashEnv), L.combineMotionFlash(cenv.motionEnv, cenv.flashEnv), cenv.fps, { refOffsetSec: refCam.offsetSec, refStartSec: refT, camStartSec: camStart, maxLagSec: 2 * margin + 10 });
+        const camT = mT - res.offsetSec;
+        if (camT >= 0 && camT <= maxD) { await setCamT(camT); toast('✨ Suggested ' + L.fmtRulerTime(camT, 1) + ' (' + res.label + ' confidence) — check with ▶ Play 3 s, nudge if needed, then Lock Sync'); }
+        else toast('Could not find a matching moment in this camera — scrub manually');
+      } catch (err) { toast('Suggestion failed: ' + err.message); }
+      btn.disabled = false;
     };
-
-    slider.oninput = () => drawPreviewAt(parseFloat(slider.value));
-    $('matchCamTimeInput').onchange = () => drawPreviewAt(parseFloat($('matchCamTimeInput').value));
-    $('matchCamPrevF').onclick = () => drawPreviewAt((parseFloat($('matchCamTimeInput').value) || 0) - 0.04);
-    $('matchCamNextF').onclick = () => drawPreviewAt((parseFloat($('matchCamTimeInput').value) || 0) + 0.04);
-    $('matchMasterTimeInput').oninput = updateMatchComputed;
-    $('matchUsePlayheadBtn').onclick = () => { $('matchMasterTimeInput').value = (state.playheadSrc || 0).toFixed(2); updateMatchComputed(); };
 
     const closeModal = () => {
+      stopMatchPreviewPlay();
       modal.hidden = true;
       matchModalCam = null;
-      if (matchPreviewVid) { matchPreviewVid.pause(); matchPreviewVid.removeAttribute('src'); matchPreviewVid.load(); matchPreviewVid = null; }
+      for (const v of [matchPreviewVid, matchRefVid]) { if (v) { v.pause(); v.removeAttribute('src'); v.load(); } }
+      matchPreviewVid = null; matchRefVid = null;
     };
     $('matchSyncCloseBtn').onclick = closeModal;
     $('matchSyncCancelBtn').onclick = closeModal;
     $('matchSyncLockBtn').onclick = () => {
-      const mT = parseFloat($('matchMasterTimeInput').value) || 0;
-      const cT = parseFloat($('matchCamTimeInput').value) || 0;
+      const mT = curMasterT();
+      const cT = curCamT();
       const off = matchPlayheadSync(matchModalCam, mT, cT);
-      toast('🎯 Locked ' + matchModalCam.name + ' sync to ' + (off >= 0 ? '+' : '') + off.toFixed(2) + 's');
+      toast('🎯 Locked ' + matchModalCam.name + ' sync to ' + (off >= 0 ? '+' : '') + off.toFixed(2) + 's' + (isMultiTake() ? ' — carried to the other takes' : ''));
       closeModal();
     };
 
     modal.hidden = false;
-    drawPreviewAt(initCamT);
+    redraw();
   }
 
   function playSyncCheck(cam) {
@@ -1700,12 +1835,13 @@
           e.stopPropagation();
           pushUndo();
           const startX = e.clientX;
+          const dragSpan = viewSpan();
           const origStart = c.start;
           const minT = cuts[i - 1].start + 0.15;
           const maxT = nextStart - 0.15;
           const onMove = ev => {
             const dx = ev.clientX - startX;
-            const dt = (dx / w) * state.duration;
+            const dt = (dx / w) * dragSpan;
             c.start = Math.round(L.clamp(origStart + dt, minT, maxT) * 100) / 100;
             renderCamLane();
             updateMulticamMonitors(true);
@@ -1812,8 +1948,57 @@
     return state.tracks;
   }
 
+  // ---- v4.5: live mix while playing -------------------------------------------------
+  function liveStemTracks() { return state.tracks.filter(t => (!t.hidden || t.isMainMix) && state.buffers[t.id] && state.buffers[t.id].length > 0); }
+  function bufVersionOf(trk) {
+    const chs = state.buffers[trk.id];
+    if (!chs) return 0;
+    let v = bufVersions.get(chs);
+    if (!v) { v = ++bufVerN; bufVersions.set(chs, v); }
+    return v;
+  }
+  function currentStemSig() { return LM.stemSignature(liveStemTracks(), state.cuts, state.duration, state.sampleRate, bufVersionOf); }
+  function liveMemoryOk() {
+    let ch = 0;
+    for (const t of liveStemTracks()) ch += state.buffers[t.id].length > 1 ? 2 : 1;
+    return ch * Math.round(state.duration * (state.sampleRate || 48000)) * 4 < 1.6e9;
+  }
+  function ensureLiveStems(ctx) {
+    const sig = currentStemSig();
+    if (liveStems && liveStems.sig === sig && liveStems.ctx === ctx) return liveStems;
+    liveStems = null;
+    const items = [];
+    for (const trk of liveStemTracks()) {
+      const neutral = Object.assign({}, trk, { gainDb: 0, muted: false, solo: false, hidden: false });
+      const r = L.renderMix([neutral], state.buffers, { sampleRate: state.sampleRate, duration: state.duration, cuts: state.cuts });
+      const stereo = state.buffers[trk.id].length > 1;
+      const ab = ctx.createBuffer(stereo ? 2 : 1, Math.max(1, r.left.length), r.sampleRate);
+      ab.copyToChannel(r.left, 0);
+      if (stereo) ab.copyToChannel(r.right, 1);
+      items.push({ id: trk.id, buffer: ab });
+    }
+    liveStems = { sig, ctx, items };
+    return liveStems;
+  }
+  function liveAppliedGainDb() {
+    const mode = state.mastering.masterMode || 'limiter';
+    return (mode !== 'limiter' && masterCache && isFinite(masterCache.gainAppliedDb)) ? masterCache.gainAppliedDb : null;
+  }
+  /** Pushes the current gains / mute / solo / mix mode / master settings into the playing graph. Returns true when handled live. */
+  function applyLiveMix(afterRebuild) {
+    if (!liveEngine || !state.playing) return false;
+    if (liveEngine.stemSig !== currentStemSig()) {
+      if (!afterRebuild) return false;                 // structural edit (cuts, clips, Auto-Level…): reseat the graph from the current position
+      startPlayback(state.playbackRate);
+      return true;
+    }
+    liveEngine.update(getEffectiveTracksForMix(), state.mastering, liveAppliedGainDb());
+    return true;
+  }
+
   function rebuildMasterCache(immediate) {
     clearTimeout(renderDebounceTimer);
+    applyLiveMix(false);
     const run = () => {
       if (state.tracks.length === 0) { masterCache = null; return; }
       const effTracks = getEffectiveTracksForMix();
@@ -1828,6 +2013,7 @@
         inputPeakDb: mastered.inputPeakDb, outputPeakDb: mastered.outputPeakDb,
         gainAppliedDb: mastered.gainAppliedDb, maxGainReductionDb: mastered.maxGainReductionDb
       };
+      applyLiveMix(true);
       refreshCaptionCues();
       updateLoudnessBadge();
       updateTimeDisplay();
@@ -1851,6 +2037,7 @@
   // =========================================================================
   function stopPlayback() {
     stopSyncCheck();
+    if (liveEngine) { try { liveEngine.stop(); } catch {} liveEngine = null; }
     if (activeSource) {
       try { activeSource.onended = null; activeSource.stop(); activeSource.disconnect(); } catch {}
       activeSource = null;
@@ -1871,31 +2058,39 @@
     const outStart = L.mapSourceToOutput(state.playheadSrc, masterCache.segments);
     const startSec = outStart >= masterCache.duration - 0.05 ? 0 : outStart;
 
-    const abuf = ctx.createBuffer(2, masterCache.left.length, masterCache.sampleRate);
-    abuf.copyToChannel(masterCache.left, 0);
-    abuf.copyToChannel(masterCache.right, 1);
-
-    const src = ctx.createBufferSource();
-    src.buffer = abuf;
-    src.playbackRate.value = rate || 1;
-    src.connect(ctx.destination);
-    src.start(0, startSec);
-    activeSource = src;
+    const endPlayback = () => {
+      stopPlayback();
+      state.playheadSrc = masterCache.segments.length ? masterCache.segments[0].sourceStart : 0;
+      drawAllPlayheads();
+      updateTimeDisplay();
+      updateMulticamMonitors(true);
+    };
+    let live = null;
+    if (LM && liveMemoryOk()) {
+      try { live = ensureLiveStems(ctx); } catch (err) { console.warn('Live mix unavailable, using the pre-mixed master', err); live = null; }
+    }
+    if (live && live.items.length) {
+      const eng = LM.create(ctx, live.items, { stemSig: live.sig });
+      eng.update(getEffectiveTracksForMix(), state.mastering, liveAppliedGainDb(), true);
+      eng.start(startSec, rate || 1, () => { if (liveEngine === eng) endPlayback(); });
+      liveEngine = eng;
+    } else {
+      const abuf = ctx.createBuffer(2, masterCache.left.length, masterCache.sampleRate);
+      abuf.copyToChannel(masterCache.left, 0);
+      abuf.copyToChannel(masterCache.right, 1);
+      const src = ctx.createBufferSource();
+      src.buffer = abuf;
+      src.playbackRate.value = rate || 1;
+      src.connect(ctx.destination);
+      src.start(0, startSec);
+      activeSource = src;
+      src.onended = () => { if (activeSource === src) endPlayback(); };
+    }
     playStartCtxTime = ctx.currentTime;
     playStartOutTime = startSec;
     state.playing = true;
     state.playbackRate = rate || 1;
     $('playBtn').innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M7 5h3.6v14H7zM13.4 5H17v14h-3.6z\" fill=\"currentColor\" stroke=\"none\"/></svg><span>Pause</span>";
-
-    src.onended = () => {
-      if (activeSource === src) {
-        stopPlayback();
-        state.playheadSrc = masterCache.segments.length ? masterCache.segments[0].sourceStart : 0;
-        drawAllPlayheads();
-        updateTimeDisplay();
-        updateMulticamMonitors(true);
-      }
-    };
 
     const tick = () => {
       if (!state.playing) return;
@@ -2153,14 +2348,62 @@
   // =========================================================================
   // Timeline & Waveform Rendering
   // =========================================================================
-  function getTimelinePixelWidth() {
+  // v4.5: the timeline shows either the open take ("Fit take") or the take plus the FULL length of every camera clip ("Fit all cams").
+  // The pixel width never exceeds the canvas limit and zoom 1 always fits the whole view in the viewport.
+  let viewFreeze = null; // keeps the mapping stable while a clip is being dragged
+  function getTimelineView() {
+    if (viewFreeze) return viewFreeze;
     const wrap = $('rulerScroll');
-    const base = Math.max(500, wrap ? wrap.clientWidth : 800);
-    return Math.round(base * state.zoom);
+    const v = L.computeTimelineView({ duration: state.duration, cameras: state.cameras, mode: state.viewAll ? 'all' : 'take', viewportPx: wrap ? wrap.clientWidth : 800, zoom: state.zoom });
+    if (state.viewAll && state.duration > 0) {
+      // the range only grows (until Fit all is pressed again) so nudging/dragging never makes the lanes jump around
+      const r = state.viewAllRange;
+      if (r) { v.t0 = Math.min(v.t0, r.t0); v.t1 = Math.max(v.t1, r.t1); }
+      state.viewAllRange = { t0: v.t0, t1: v.t1 };
+      v.span = Math.max(0.001, v.t1 - v.t0); v.pxPerSec = v.width / v.span; v.extended = v.t0 < -1e-9 || v.t1 > state.duration + 1e-9;
+    }
+    return v;
   }
-
-  function srcTimeToX(sec, width) { return state.duration <= 0 ? 0 : (L.clamp(sec, 0, state.duration) / state.duration) * width; }
-  function xToSrcTime(x, width) { return (width <= 0 || state.duration <= 0) ? 0 : L.clamp((x / width) * state.duration, 0, state.duration); }
+  function getTimelinePixelWidth() { return getTimelineView().width; }
+  function viewSpan() { return getTimelineView().span; }
+  function viewPct(t) { const v = getTimelineView(); return ((t - v.t0) / v.span) * 100; }
+  function srcTimeToX(sec, width) {
+    if (state.duration <= 0) return 0;
+    const v = getTimelineView();
+    return L.viewTimeToX(v, sec, true) * (width / v.width);
+  }
+  function xToSrcTime(x, width) {
+    if (width <= 0 || state.duration <= 0) return 0;
+    const v = getTimelineView();
+    return L.clamp(v.t0 + (x / width) * v.span, 0, state.duration);
+  }
+  function applyTimelineZoom(z) {
+    const wrap = $('rulerScroll');
+    const v0 = getTimelineView();
+    const centerT = v0.t0 + ((wrap ? wrap.scrollLeft + wrap.clientWidth / 2 : 0) / Math.max(1, v0.width)) * v0.span;
+    state.zoom = L.clamp(z, 1, Math.max(1, v0.maxZoom));
+    if ($('zoomSlider')) $('zoomSlider').value = String(state.zoom);
+    renderTimeline();
+    const v1 = getTimelineView();
+    const x = ((state.zoom <= 1 ? v1.t0 + v1.span / 2 : centerT) - v1.t0) / v1.span * v1.width;
+    syncHorizontalScroll(state.zoom <= 1 ? 0 : Math.max(0, x - (wrap ? wrap.clientWidth : 0) / 2));
+  }
+  function setTimelineViewMode(all) {
+    state.viewAll = !!all;
+    state.viewAllRange = null;
+    state.zoom = 1;
+    if ($('zoomSlider')) $('zoomSlider').value = '1';
+    renderTimeline();
+    syncHorizontalScroll(0);
+    updateFitButtons();
+  }
+  function updateFitButtons() {
+    const v = state.duration > 0 ? getTimelineView() : null;
+    if ($('fitTakeBtn')) $('fitTakeBtn').classList.toggle('on', !state.viewAll);
+    if ($('fitAllBtn')) { $('fitAllBtn').classList.toggle('on', !!state.viewAll); $('fitAllBtn').disabled = state.cameras.length === 0; }
+    if ($('zoomSlider') && v) $('zoomSlider').max = String(Math.max(2, Math.min(20, v.maxZoom)));
+    if ($('viewSpanInfo')) $('viewSpanInfo').textContent = v ? (state.viewAll && v.extended ? 'Showing ' + L.fmtRulerTime(v.span, 1) + ' · ' + v.pxPerSec.toFixed(v.pxPerSec < 1 ? 2 : 1) + ' px/s' : '') : '';
+  }
 
   function syncHorizontalScroll(scrollLeft) {
     if ($('rulerScroll').scrollLeft !== scrollLeft) $('rulerScroll').scrollLeft = scrollLeft;
@@ -2278,8 +2521,8 @@
         for (const clip of clips) {
           const box = document.createElement('div');
           box.className = 'aclip-box' + (state.selectedClip && state.selectedClip.id === clip.id ? ' selected' : '');
-          box.style.left = ((clip.start / state.duration) * 100) + '%';
-          box.style.width = ((clip.duration / state.duration) * 100) + '%';
+          box.style.left = viewPct(clip.start) + '%';
+          box.style.width = ((clip.duration / viewSpan()) * 100) + '%';
           box.title = trk.name + ' clip (' + L.fmtTime(clip.start, true) + ' · ' + clip.duration.toFixed(1) + 's) — edges to trim, orange dots to fade, B to split';
 
           if ((clip.fadeIn || 0) > 0.01) {
@@ -2303,12 +2546,12 @@
               if (!Array.isArray(trk.clips) || trk.clips.length === 0) trk.clips = L.ensureTrackClips(trk, state.duration);
               state.selectedClip = { kind: 'audio', id: clip.id, trackId: trk.id };
               const startX = e.clientX;
-              const laneW = Math.max(100, waveWrap.getBoundingClientRect().width);
+              const laneW = Math.max(100, waveWrap.getBoundingClientRect().width), dragSpan = viewSpan();
               const origClips = JSON.parse(JSON.stringify(trk.clips));
               const origClip = origClips.find(c => c.id === clip.id);
               pushUndo();
               const onMove = ev => {
-                const dt = ((ev.clientX - startX) / laneW) * state.duration;
+                const dt = ((ev.clientX - startX) / laneW) * dragSpan;
                 if (mode === 'trimL') trk.clips = L.trimClip(origClips, clip.id, 'left', dt, state.duration);
                 else if (mode === 'trimR') trk.clips = L.trimClip(origClips, clip.id, 'right', dt, state.duration);
                 else if (mode === 'fadeIn') trk.clips = L.setClipFade(origClips, clip.id, 'in', (origClip.fadeIn || 0) + dt);
@@ -2338,12 +2581,12 @@
             if ((trk.clips && trk.clips.length > 1) || e.altKey) {
               e.stopPropagation();
               if (!Array.isArray(trk.clips) || trk.clips.length === 0) trk.clips = L.ensureTrackClips(trk, state.duration);
-              const startX = e.clientX, laneW = Math.max(100, waveWrap.getBoundingClientRect().width);
+              const startX = e.clientX, laneW = Math.max(100, waveWrap.getBoundingClientRect().width), dragSpan = viewSpan();
               const origClips = JSON.parse(JSON.stringify(trk.clips));
               const origStart = clip.start;
               pushUndo();
               const onMove = ev => {
-                const dt = ((ev.clientX - startX) / laneW) * state.duration;
+                const dt = ((ev.clientX - startX) / laneW) * dragSpan;
                 trk.clips = L.moveClip(origClips, clip.id, origStart + dt);
                 renderTimeline();
               };
@@ -2368,6 +2611,7 @@
 
     updateSelectionButtons();
     syncHorizontalScroll($('rulerScroll').scrollLeft);
+    updateFitButtons();
   }
 
   function updateTrackSelectionClasses() {
@@ -2387,27 +2631,29 @@
     ctx.fillStyle = '#12151c'; ctx.fillRect(0, 0, w, h);
     if (state.duration <= 0) return;
 
-    const pxPerSec = w / state.duration;
-    const candidates = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
-    let step = 600;
-    for (const c of candidates) { if (c * pxPerSec >= 75) { step = c; break; } }
-
+    const view = getTimelineView();
+    const pxPerSec = w / view.span;
+    const step = L.chooseRulerStep(pxPerSec, 75);
+    const ticks = L.rulerTicks(Object.assign({}, view, { pxPerSec }), step, 6);
+    // v4.5: outside the open take (only visible in "Fit all cams") is shaded so the take stays easy to find
+    if (view.extended) {
+      ctx.fillStyle = 'rgba(0,0,0,0.38)';
+      const xa = srcTimeToX(0, w), xb = srcTimeToX(state.duration, w);
+      ctx.fillRect(0, 0, xa, h); ctx.fillRect(xb, 0, w - xb, h);
+      ctx.strokeStyle = 'rgba(255,184,77,0.8)'; ctx.beginPath(); ctx.moveTo(xa + 0.5, 0); ctx.lineTo(xa + 0.5, h); ctx.moveTo(xb - 0.5, 0); ctx.lineTo(xb - 0.5, h); ctx.stroke();
+    }
     ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.fillStyle = '#8b92a3';
     ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
-    for (let t = 0; t <= state.duration; t += step) {
-      const x = srcTimeToX(t, w);
+    for (const t of ticks.major) {
+      const x = Math.round(srcTimeToX(t, w)) + 0.5;
       ctx.beginPath(); ctx.moveTo(x, h - 10); ctx.lineTo(x, h); ctx.stroke();
-      ctx.fillText(L.fmtTime(t, step < 1), x + 4, 14);
+      ctx.fillText(L.fmtRulerTime(t, step), x + 4, 14);
     }
-    // v4.3: minor tick marks between major ruler ticks
     ctx.save();
     ctx.strokeStyle = 'rgba(255,255,255,0.10)';
-    const minor = step / 5;
-    if (minor * pxPerSec >= 6) {
-      for (let t = 0; t <= state.duration + 1e-6; t += minor) {
-        const x = Math.round(srcTimeToX(t, w)) + 0.5;
-        ctx.beginPath(); ctx.moveTo(x, h - 5); ctx.lineTo(x, h); ctx.stroke();
-      }
+    for (const t of ticks.minor) {
+      const x = Math.round(srcTimeToX(t, w)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x, h - 5); ctx.lineTo(x, h); ctx.stroke();
     }
     ctx.restore();
 
@@ -2470,9 +2716,13 @@
     if (peaks && peaks.length > 0) {
       ctx.fillStyle = trk.color; ctx.globalAlpha = 0.85;
       const mid = h / 2, maxAmp = h * 0.43;
+      const wv = getTimelineView();
+      const dur = Math.max(0.001, state.duration);
       for (let x = 0; x < w; x++) {
-        const b0 = Math.floor((x / w) * peaks.length);
-        const b1 = Math.max(b0 + 1, Math.floor(((x + 1) / w) * peaks.length));
+        const tA = wv.t0 + (x / w) * wv.span, tB = wv.t0 + ((x + 1) / w) * wv.span;
+        if (tB < 0 || tA > dur) continue;   // outside the take ("Fit all cams")
+        const b0 = Math.max(0, Math.floor((tA / dur) * peaks.length));
+        const b1 = Math.max(b0 + 1, Math.floor((Math.min(dur, tB) / dur) * peaks.length));
         let mx = 0;
         for (let b = b0; b < b1 && b < peaks.length; b++) if (peaks[b] > mx) mx = peaks[b];
         const barH = Math.max(1, mx * maxAmp);
@@ -2481,6 +2731,11 @@
       ctx.globalAlpha = 1;
     }
 
+    if (getTimelineView().extended) {   // shade everything outside the open take
+      ctx.fillStyle = 'rgba(0,0,0,0.38)';
+      const xa = srcTimeToX(0, w), xb = srcTimeToX(state.duration, w);
+      ctx.fillRect(0, 0, xa, h); ctx.fillRect(xb, 0, w - xb, h);
+    }
     regChips.innerHTML = '';
     for (const r of (trk.regions || [])) {
       const x0 = srcTimeToX(r.start, w), x1 = srcTimeToX(r.end, w);
@@ -3994,7 +4249,11 @@
       descs.push(d);
     }
     for (const f of (cls.mxfVideos || [])) {
-      descs.push({ file: f, path: fileRel(f), name: f.name, size: f.size, lastModified: f.lastModified, kind: 'video', playable: false });
+      const d = { file: f, path: fileRel(f), name: f.name, size: f.size, lastModified: f.lastModified, kind: 'video', playable: false };
+      if (MX) {
+        try { setImportBusy(true, 'Reading camera original… ' + f.name); const p = await MX.probeMxf(fileSource(f)); d.mxfProbe = p; d.durationSec = p.durationSec; } catch (e) { console.warn('MXF header not readable for ' + f.name, e); }
+      }
+      descs.push(d);
     }
     return descs;
   }
@@ -4075,7 +4334,8 @@
       const d = clipFileOf(w.clip);
       setImportBusy(true, 'Loading ' + d.name + '…');
       const label = 'Cam ' + w.slot + ' — ' + d.name.replace(/\.[^.]+$/, '').slice(0, 18);
-      const cam = await addCameraFromBlob(d.file, d.name, { id: 'cam_' + w.slot, slot: w.slot, name: label, takeKey: keyOf(w), shared: w.shared, probe: d.probe || null });
+      const sc = d.audioSidecar || null;
+      const cam = await addCameraFromBlob(d.file, d.name, { id: 'cam_' + w.slot, slot: w.slot, name: label, takeKey: keyOf(w), shared: w.shared, probe: d.probe || null, sidecar: sc ? sc.file : null, sidecarProbe: sc ? sc.mxfProbe || null : null });
       if (cam && w.clip.segments && w.clip.segments.length > 1) cam.chainNote = 'Part 1 of ' + w.clip.segments.length + ' (4 GB camera split)';
     }
   }
@@ -4113,6 +4373,7 @@
     if (!take) return;
     if (state.activeTakeId === id && !opts.force) return;
     if (takeSwitching) return;
+    if (camSyncBusy) { toast('Camera sync is still running — switch takes when it has finished.'); return; }
     takeSwitching = true;
     document.body.classList.add('takes-loading');
     stopPlayback();
@@ -4153,6 +4414,7 @@
   }
 
   function refreshAfterTakeSwitch() {
+    state.viewAllRange = null;
     updateMulticamVisibility();
     renderCameraImportCards();
     refreshAutoSwitchMicMap();
@@ -4306,32 +4568,73 @@
     }
     cam.audioTrackIndex = best;
   }
-  async function readCamWindow(cam, t0, t1) {
+  async function ensureCamMxf(cam) {
+    if (cam.mxf !== undefined) return cam.mxf;
+    cam.mxf = null;
+    if (!cam.sidecar || !MX) return null;
+    try {
+      const src = fileSource(cam.sidecar);
+      cam.mxf = { src, probe: cam.sidecarProbe || await MX.probeMxf(src) };
+    } catch (err) { console.warn('MXF sidecar probe failed', err); }
+    return cam.mxf;
+  }
+  async function mxfHasSound(mx) {
+    const dur = mx.probe.durationSec;
+    for (const frac of [0.3, 0.55, 0.8]) {
+      try {
+        const t0 = Math.max(0, Math.min(dur - 6, dur * frac));
+        const w = await MX.readMxfAudioWindow(mx.src, mx.probe, t0, t0 + 6);
+        if (w.samples.length && L.computeRmsAndPeakDb(w.samples).rmsDb > -62) return true;
+      } catch (err) { console.warn('MXF audio probe failed', err); return false; }
+    }
+    return false;
+  }
+  /**
+   * Where this camera's sync audio comes from: its own MP4/MOV track when it carries sound,
+   * otherwise the same-stem .MXF camera original sitting next to it (v4.5 sidecar).
+   * Returns { kind, duration, read(t0, t1) -> { samples, sampleRate, startSec } } or null.
+   */
+  async function getCamAudio(cam) {
+    if (cam._audio !== undefined) return cam._audio;
+    cam._audio = null;
     const m = await ensureCamMp4(cam);
-    if (!m || m.probe.audio.length === 0) return null;
-    if (cam.audioTrackIndex == null) await pickCamAudioTrack(cam, m);
-    if (cam.audioTrackIndex < 0) return null;
-    return await T.readMp4AudioWindow(m.src, m.probe, cam.audioTrackIndex, t0, t1, { decodeAac: decodeAacToMono });
+    if (m && m.probe.audio.length > 0) {
+      if (cam.audioTrackIndex == null) await pickCamAudioTrack(cam, m);
+      if (cam.audioTrackIndex >= 0) cam._audio = { kind: 'mp4', duration: m.probe.durationSec, read: (a, b) => T.readMp4AudioWindow(m.src, m.probe, cam.audioTrackIndex, a, b, { decodeAac: decodeAacToMono }) };
+    }
+    if (!cam._audio && cam.sidecar) {
+      const mx = await ensureCamMxf(cam);
+      if (mx && mx.probe.durationSec > 1 && await mxfHasSound(mx)) {
+        cam._audio = { kind: 'mxf', duration: Math.min(mx.probe.durationSec, cam.duration || 1e9), read: (a, b) => MX.readMxfAudioWindow(mx.src, mx.probe, a, b) };
+        cam.audioFrom = 'MXF original';
+        cam.hasAudio = true;
+      }
+    }
+    return cam._audio;
+  }
+  async function readCamWindow(cam, t0, t1) {
+    const a = await getCamAudio(cam);
+    return a ? await a.read(t0, t1) : null;
   }
   function needsWindowedAudio(cam) {
-    return !!(cam && cam.blob && (cam.shared || cam.blob.size > 1.2e9) && /\.(mp4|mov|m4v)$/i.test(cam.filename || ''));
+    return !!(cam && cam.blob && (cam.shared || cam.sidecar || cam.blob.size > 1.2e9) && /\.(mp4|mov|m4v)$/i.test(cam.filename || ''));
   }
   async function fineWindowSync(cam, master, priorOffset, marginSec) {
     const c = -priorOffset;
     const refLen = Math.min(90, master.samples.length / master.sr);
     const w0 = Math.max(0, c - marginSec);
-    const w1 = Math.min(cam.duration || 1e9, w0 + refLen + 0.5);
+    const w1 = Math.min(cam.duration || 1e9, c + refLen + marginSec + 0.5);
     if (w1 - w0 < 6) return null;
     const win = await readCamWindow(cam, w0, w1);
     if (!win || win.samples.length < win.sampleRate * 4) return null;
     const sil = L.isAudioSilent(win.samples, -65);
     if (sil.silent) return { silent: true, label: 'No Audio', offsetSec: 0, confidence: 0 };
-    const r = L.syncAudioOffset(master.samples, master.sr, win.samples, win.sampleRate, { maxLagSec: 2 * marginSec + 10 });
+    const r = L.syncAudioOffset(master.samples, master.sr, win.samples, win.sampleRate, { maxLagSec: 2 * marginSec + 10, maxCamSec: refLen + 2 * marginSec + 1 });
     if (r.silent) return r;
     return Object.assign({}, r, { offsetSec: Math.round((r.offsetSec - win.startSec) * 1000) / 1000 });
   }
-  async function coarseCamSearch(cam, master, m, quiet) {
-    const rate = 20, winSec = 120, dur = m.probe.durationSec;
+  async function coarseCamSearch(cam, master, a, quiet) {
+    const rate = 20, winSec = 120, dur = a.duration;
     if (!cam.coarseEnv) {
       const env = new Float32Array(Math.ceil(dur * rate) + rate);
       let done = 0;
@@ -4352,21 +4655,24 @@
     return L.computeEnvelopeOffset(mEnv, cam.coarseEnv, rate, { maxLagSec: dur + 5, minOverlapSec: Math.min(30, refLen * 0.5) });
   }
   function priorOffsetForCam(cam) {
-    if (cam.syncMethod && cam.syncMethod !== 'none' && (cam.syncMethod === 'audio' || cam.syncMethod === 'manual' || cam.syncMethod === 'inherited' || cam.syncMethod === 'estimate')) return cam.offsetSec;
+    if (cam.syncMethod && cam.syncMethod !== 'none' && (cam.syncMethod === 'audio' || cam.syncMethod === 'manual' || cam.syncMethod === 'inherited' || cam.syncMethod === 'estimate')) return { offsetSec: cam.offsetSec, margin: 20 };
+    // v4.5: another camera of the same shoot is already synced -> start the search around it (cameras are started within a minute of each other)
+    const others = state.cameras.filter(c => c !== cam && c.shared === cam.shared && (c.syncMethod === 'audio' || c.syncMethod === 'manual' || c.syncMethod === 'inherited') && (c.syncConfidence === 'High' || c.syncConfidence === 'Medium' || c.syncMethod !== 'audio'));
+    if (others.length) { const offs = others.map(c => c.offsetSec).sort((x, y) => x - y); return { offsetSec: offs[offs.length >> 1], margin: 45 }; }
     return null;
   }
-  /** Syncs one camera against the OPEN take by reading only small windows of the camera file. */
+  /** Syncs one camera against the OPEN take by reading only small windows of the camera's audio (its own track or the MXF sidecar). */
   async function syncCameraWindowed(cam, opts) {
     opts = opts || {};
-    const m = await ensureCamMp4(cam);
-    if (!m || m.probe.audio.length === 0 || state.tracks.length === 0) return null;
+    const a = await getCamAudio(cam);
+    if (!a || state.tracks.length === 0) return null;
     const master = getMasterMonoForSync();
     let res = null;
     const prior = priorOffsetForCam(cam);
-    if (prior != null) res = await fineWindowSync(cam, master, prior, 20);
+    if (prior != null) res = await fineWindowSync(cam, master, prior.offsetSec, prior.margin);
     if (res && res.silent) return res;
     if (!res || res.label === 'Low') {
-      const coarse = await coarseCamSearch(cam, master, m, opts.quiet);
+      const coarse = await coarseCamSearch(cam, master, a, opts.quiet);
       if (coarse) {
         const fine = await fineWindowSync(cam, master, coarse.offsetSec, 6);
         res = fine && !fine.silent && fine.label !== 'Low' ? fine : (fine && !fine.silent ? Object.assign({}, fine, { label: coarse.label === 'High' ? 'Medium' : 'Low' }) : Object.assign({}, coarse, { label: 'Low' }));
@@ -4377,7 +4683,7 @@
     cam.syncConfidence = res.label;
     cam.syncMethod = 'audio';
     cam.inheritedFrom = null;
-    return Object.assign({ method: 'audio' }, res);
+    return Object.assign({ method: 'audio', source: a.kind }, res);
   }
 
   /** After a camera is synced in one take, carry the same continuous-camera offset into every other take via the recorder clock. */
@@ -4415,6 +4721,7 @@
     }
 
     const cls = L.classifyEpisodeFiles(files);
+    sidecarPool = (cls.mxfVideos || []).slice();
     // v4.4: unsorted multi-take shoots (several recordings / folders) -> Takes workflow
     if (cls.audio.length >= 2 && state.shootMode !== 'single' && !(cls.audio.length <= 2 && cls.skippedStereoAudio.length > 0)) {
       try { if (await tryMultiTakeImport(files, cls)) return cls; } catch (err) { console.error(err); setImportBusy(false); toast('Take detection failed (' + err.message + ') — using classic import'); }
@@ -4631,8 +4938,8 @@
 
       const bar = document.createElement('div');
       bar.className = 'vclip-bar' + (state.selectedClip && state.selectedClip.id === cam.id ? ' selected' : '');
-      bar.style.left = ((visStart / state.duration) * 100) + '%';
-      bar.style.width = ((visDur / state.duration) * 100) + '%';
+      bar.style.left = viewPct(visStart) + '%';
+      bar.style.width = ((visDur / viewSpan()) * 100) + '%';
       bar.style.borderColor = cam.color;
       bar.style.background = cam.color + '33';
       bar.title = cam.name + ' (offset ' + (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's) — drag horizontally to slide into sync, edges to trim, orange dots to fade';
@@ -4683,22 +4990,26 @@
         if (e.target !== bar) return;
         e.stopPropagation();
         state.selectedClip = { kind: 'video', id: cam.id };
-        const startX = e.clientX, laneW = Math.max(100, lane.getBoundingClientRect().width);
+        const startX = e.clientX, laneW = Math.max(100, lane.getBoundingClientRect().width), dragSpan = viewSpan();
         const origOff = cam.offsetSec;
+        viewFreeze = getTimelineView();
         pushUndo();
         const onMove = ev => {
-          const dt = ((ev.clientX - startX) / laneW) * state.duration;
+          const dt = ((ev.clientX - startX) / laneW) * dragSpan;
           cam.offsetSec = Math.round((origOff + dt) * 1000) / 1000;
           cam.syncConfidence = 'Manual';
-          bar.style.left = (((cam.offsetSec + tIn) / state.duration) * 100) + '%';
+          bar.style.left = viewPct(cam.offsetSec + tIn) + '%';
           updateVLabel();
           updateMulticamMonitors(true);
         };
         const onUp = () => {
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
+          viewFreeze = null;
+          if (cam.syncMethod !== 'manual' && Math.abs(cam.offsetSec - origOff) > 0.0005) { cam.syncMethod = 'manual'; propagateCamSyncToTakes(); }
           renderCameraImportCards();
           renderMultiviewTiles();
+          if (state.viewAll) renderTimeline();
         };
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
@@ -4709,11 +5020,11 @@
         h.className = cls;
         h.onpointerdown = e => {
           e.stopPropagation();
-          const startX = e.clientX, laneW = Math.max(100, lane.getBoundingClientRect().width);
+          const startX = e.clientX, laneW = Math.max(100, lane.getBoundingClientRect().width), dragSpan = viewSpan();
           const oIn = cam.trimIn || 0, oOut = cam.trimOut || 0, oFi = cam.fadeIn || 0, oFo = cam.fadeOut || 0;
           pushUndo();
           const onMove = ev => {
-            const dt = ((ev.clientX - startX) / laneW) * state.duration;
+            const dt = ((ev.clientX - startX) / laneW) * dragSpan;
             if (mode === 'trimL') cam.trimIn = Math.round(L.clamp(oIn + dt, 0, Math.max(0, cam.duration - oOut - 0.3)) * 100) / 100;
             else if (mode === 'trimR') cam.trimOut = Math.round(L.clamp(oOut - dt, 0, Math.max(0, cam.duration - oIn - 0.3)) * 100) / 100;
             else if (mode === 'fadeIn') cam.fadeIn = Math.round(L.clamp(oFi + dt, 0, visDur * 0.5) * 100) / 100;
@@ -4812,6 +5123,8 @@
     track.innerHTML = '';
 
     const outDur = masterCache && masterCache.duration > 0 ? masterCache.duration : state.duration;
+    const capScale = state.duration / viewSpan();   // 1 unless "Fit all cams" shows more than the take
+    const capLeft = viewPct(0);
     const overlaps = L.findCaptionOverlaps(cues);
     const overlapSet = new Set();
     for (const ov of overlaps) { overlapSet.add(ov.indexA); overlapSet.add(ov.indexB); }
@@ -4826,8 +5139,8 @@
       const pill = document.createElement('div');
       pill.className = 'c1-pill' + (idx === state.selectedCueIdx ? ' selected' : '') + (overlapSet.has(idx) ? ' overlap' : '');
       pill.dataset.cueIdx = String(idx);
-      pill.style.left = ((cue.start / outDur) * 100) + '%';
-      pill.style.width = Math.max(1.5, ((cue.end - cue.start) / outDur) * 100) + '%';
+      pill.style.left = (capLeft + (cue.start / outDur) * 100 * capScale) + '%';
+      pill.style.width = Math.max(1.5, ((cue.end - cue.start) / outDur) * 100 * capScale) + '%';
       pill.textContent = (overlapSet.has(idx) ? '⚠ ' : '') + cue.text;
       pill.title = L.fmtTime(cue.start, true) + ' → ' + L.fmtTime(cue.end, true) + ' — ' + cue.text + (overlapSet.has(idx) ? ' [OVERLAP]' : '') + ' · Double-click to edit';
 
@@ -4852,11 +5165,11 @@
             selCue = editable[idx];
             oStart = selCue.start; oEnd = selCue.end; dur = oEnd - oStart;
           }
-          const dt = ((ev.clientX - startX) / laneW) * outDur;
+          const dt = ((ev.clientX - startX) / laneW) * outDur / capScale;
           selCue.start = Math.round(L.clamp(oStart + dt, 0, Math.max(0, outDur - dur)) * 100) / 100;
           selCue.end = Math.round((selCue.start + dur) * 100) / 100;
           state.captionCuesCache = editable;
-          pill.style.left = ((selCue.start / outDur) * 100) + '%';
+          pill.style.left = (capLeft + (selCue.start / outDur) * 100 * capScale) + '%';
           updateMulticamMonitors(false);
         };
         const onUp = () => {
@@ -4886,7 +5199,7 @@
           const oStart = selCue.start, oEnd = selCue.end;
           const onMove = ev => {
             if (!undoPushed && Math.abs(ev.clientX - startX) >= 2) { pushUndo(); undoPushed = true; }
-            const dt = ((ev.clientX - startX) / laneW) * outDur;
+            const dt = ((ev.clientX - startX) / laneW) * outDur / capScale;
             if (edge === 'l') selCue.start = Math.round(L.clamp(oStart + dt, 0, oEnd - 0.25) * 100) / 100;
             else selCue.end = Math.round(L.clamp(oEnd + dt, oStart + 0.25, outDur) * 100) / 100;
             state.captionCuesCache = editable;
@@ -5060,15 +5373,18 @@
     $('mixModeMulti').onclick = () => { state.mixMode = 'multi'; $('mixModeMulti').classList.add('on'); $('mixModeMain').classList.remove('on'); rebuildMasterCache(true); };
     $('mixModeMain').onclick = () => { state.mixMode = 'main'; $('mixModeMain').classList.add('on'); $('mixModeMulti').classList.remove('on'); rebuildMasterCache(true); };
     $('showUnusedChk').onchange = e => { state.showUnused = e.target.checked; renderTimeline(); };
-    $('zoomSlider').oninput = e => { state.zoom = Number(e.target.value) || 1; renderTimeline(); };
+    $('zoomSlider').oninput = e => applyTimelineZoom(Number(e.target.value) || 1);
     $('timelineWrap').addEventListener('wheel', e => {
       if (e.metaKey || e.ctrlKey) {
         e.preventDefault();
-        state.zoom = L.clamp(state.zoom + (e.deltaY < 0 ? 1 : -1), 1, 20);
-        $('zoomSlider').value = String(state.zoom);
-        renderTimeline();
+        const out = e.deltaY > 0;
+        // smart zoom floor: zooming out past "whole take" continues to "whole camera clips" when they are longer than the take
+        if (out && state.zoom <= 1 && !state.viewAll && state.cameras.some(c => (c.offsetSec + (c.duration || 0)) > state.duration + 0.5 || c.offsetSec < -0.5)) { setTimelineViewMode(true); toast('Zoomed out to the full length of the camera clips · Fit take returns to the take'); return; }
+        applyTimelineZoom(state.zoom + (out ? -1 : 1));
       }
     }, { passive: false });
+    if ($('fitTakeBtn')) $('fitTakeBtn').onclick = () => setTimelineViewMode(false);
+    if ($('fitAllBtn')) $('fitAllBtn').onclick = () => setTimelineViewMode(true);
 
     $('rulerScroll').onscroll = () => syncHorizontalScroll($('rulerScroll').scrollLeft);
     $('camLaneScroll').onscroll = () => syncHorizontalScroll($('camLaneScroll').scrollLeft);
@@ -5385,7 +5701,7 @@
         workspaceMode: state.workspaceMode,
         cameras: state.cameras.map(c => ({
           id: c.id, name: c.name, width: c.width, height: c.height, duration: c.duration,
-          offsetSec: c.offsetSec, syncConfidence: c.syncConfidence, syncMethod: c.syncMethod || null, hasAudio: c.hasAudio !== false, trueDemoOffsetSec: c.trueDemoOffsetSec,
+          offsetSec: c.offsetSec, syncConfidence: c.syncConfidence, syncMethod: c.syncMethod || null, syncVia: c.syncVia || null, audioFrom: c.audioFrom || null, hasAudio: c.hasAudio !== false, trueDemoOffsetSec: c.trueDemoOffsetSec,
           trimIn: c.trimIn || 0, trimOut: c.trimOut || 0, fadeIn: c.fadeIn || 0, fadeOut: c.fadeOut || 0, hidden: !!c.hidden
         })),
         cameraCuts: state.cameraCuts,
@@ -5414,6 +5730,9 @@
       syncAllCameras,
       visualSyncCamera: (camId) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return visualSyncCamera(c); },
       nudgeCameraOffset: (camId, delta) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return nudgeCameraOffset(c, delta); },
+      liveAudio: () => liveEngine ? Object.assign(liveEngine.snapshot(), { levelDb: liveEngine.levelDb(), mode: 'live' }) : (state.playing ? { mode: 'legacy' } : null),
+      liveStemCount: () => liveStems ? liveStems.items.length : 0,
+      view: () => { const v = getTimelineView(); return { t0: v.t0, t1: v.t1, span: v.span, width: v.width, pxPerSec: v.pxPerSec, extended: v.extended, viewAll: state.viewAll, zoom: state.zoom, maxZoom: v.maxZoom, viewport: $('rulerScroll').clientWidth }; },
       matchPlayheadSync: (camId, mT, cT) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return matchPlayheadSync(c, mT, cT); },
       openMatchPlayheadModal: (camId) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return openMatchPlayheadModal(c); },
       runAutoSwitch,

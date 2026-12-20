@@ -711,7 +711,12 @@
     const takeDirs = new Set(takes.length > 1 ? takes.map(t => t.dir) : []);
     let videos = videoRaw.filter(v => {
       const twin = videoExt(v.name) === 'mxf' && videoRaw.find(o => o !== v && stemOf(o.name).toLowerCase() === stemOf(v.name).toLowerCase() && videoExt(o.name) !== 'mxf');
-      if (twin) notes.push('Using ' + baseOf(twin.path) + ' instead of the camera original ' + baseOf(v.path) + ' (browsers cannot play MXF)');
+      if (twin) {
+        // v4.5: keep the MXF original as an AUDIO sidecar — browsers cannot play it, but Podcast Studio can read its sound for sync
+        const sameLen = !(twin.durationSec && v.durationSec) || Math.abs(twin.durationSec - v.durationSec) < 2;
+        if (sameLen && !twin.audioSidecar) twin.audioSidecar = v;
+        notes.push('Using ' + baseOf(twin.path) + ' instead of the camera original ' + baseOf(v.path) + ' (browsers cannot play MXF)' + (sameLen ? ' — its audio is read from the original when the mp4 has none' : ''));
+      }
       return !twin;
     });
     videos = dedupeVideos(videos, notes, takeDirs);

@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio"><svg class="ico brand-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v4.4</span>
+    <span class="pill ver" id="verPill">v4.5</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -166,6 +166,9 @@
             <span>Zoom</span>
             <input id="zoomSlider" type="range" min="1" max="20" step="0.5" value="1">
           </label>
+          <button id="fitTakeBtn" class="fit-btn on" title="Fit the whole open take in the window (zoom out all the way)">Fit take</button>
+          <button id="fitAllBtn" class="fit-btn" title="Zoom out far enough to see the FULL length of every camera clip next to the take — handy for sliding a long continuous camera into sync (also: Ctrl/⌘ + scroll out past the take)">Fit all cams</button>
+          <span id="viewSpanInfo" class="muted view-span-info"></span>
           <button id="goToExportBtn" class="primary">Next: Export →</button>
           <input id="addVideoTrackInput" type="file" accept="video/*,.mp4,.mov,.webm,.m4v" multiple hidden>
           <input id="addAudioTrackInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" multiple hidden>
@@ -692,7 +695,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v4.4 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v4.5 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -715,6 +718,12 @@
               <strong>Clean Limiter, Presets &amp; Export</strong> — Transparent <strong>Clean Limiter (-1.0 dBTP)</strong> keeps voices authentic with zero distortion. Apply a <strong>⭐ Show Preset</strong> and export Multicam MP4 (with optional burned Dutch captions), Audio Card MP4, WAV, or <code>.srt</code>/<code>.vtt</code>.
             </div>
           </div>
+          <div class="help-step">
+            <span class="step-badge">4</span>
+            <div>
+              <strong>Camera without sound?</strong> A same-name <code>.MXF</code> camera original next to the <code>.mp4</code> is used automatically as the sync audio. Otherwise try <strong>Sync</strong> (picture vs. the other cameras) and fine-tune with <strong>⌖ Match Playhead</strong> (side-by-side, ▶ Play 3 s). Gain, mute, solo and master changes are heard instantly while playing.
+            </div>
+          </div>
         </div>
         <h3>Keyboard Shortcuts</h3>
         <div class="shortcut-grid">
@@ -726,7 +735,8 @@
           <div><kbd>M</kbd> Silence/duck selection on active track</div>
           <div><kbd>B</kbd> Split selected audio clip at playhead</div>
           <div><kbd>⌘Z</kbd> / <kbd>⌘⇧Z</kbd> Undo / Redo</div>
-          <div><kbd>⌘</kbd> + Wheel Zoom timeline</div>
+          <div><kbd>⌘</kbd> + Wheel Zoom timeline (zoom out past the take to see whole camera clips)</div>
+          <div><strong>Fit take</strong> / <strong>Fit all cams</strong> buttons next to Zoom</div>
           <div><kbd>Esc</kbd> Clear selection</div>
         </div>
       </div>
@@ -735,22 +745,39 @@
 
 
   <div id="matchSyncModal" class="modal" hidden>
-    <div class="modal-card match-sync-card">
+    <div class="modal-card match-sync-card match-sync-wide">
       <div class="modal-head">
         <h2 id="matchSyncTitle">🎯 Match Playhead Sync</h2>
         <button id="matchSyncCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <p class="muted" style="margin-top:0;font-size:12.5px">Scrub the camera clip to a clear visual cue (clap, flash, or first word), align the audio playhead to that exact sound, then click <strong>Lock Sync</strong>.</p>
-        <div class="match-sync-preview">
-          <canvas id="matchSyncCanvas" width="480" height="270"></canvas>
+        <p class="muted" style="margin-top:0;font-size:12.5px">Find the same moment in both angles — a clap, a laugh, a gesture, the first word. The left picture is an already-synced camera at the audio playhead; scrub this camera (right) until it shows the same instant, then click <strong>Lock Sync</strong>. <strong>▶ Play 3 s</strong> plays both with the master audio so you can check it.</p>
+        <div class="match-sync-sbs">
+          <div class="match-pane" id="matchRefPane">
+            <div class="match-pane-title" id="matchRefTitle">Reference</div>
+            <div class="match-sync-preview"><canvas id="matchRefCanvas" width="480" height="270"></canvas></div>
+            <div class="muted match-pane-sub" id="matchRefTime"></div>
+          </div>
+          <div class="match-pane">
+            <div class="match-pane-title" id="matchCamTitle">This camera</div>
+            <div class="match-sync-preview"><canvas id="matchSyncCanvas" width="480" height="270"></canvas></div>
+            <div class="muted match-pane-sub" id="matchCamTimeLabel"></div>
+          </div>
         </div>
         <div class="match-sync-row">
-          <label for="matchCamSlider">Camera frame:</label>
-          <input id="matchCamSlider" type="range" min="0" max="60" step="0.04" value="0" style="flex:1">
+          <label for="matchCamSlider">Whole clip:</label>
+          <input id="matchCamSlider" type="range" min="0" max="60" step="0.04" value="0" style="flex:1" title="Scrub the camera's full length">
+        </div>
+        <div class="match-sync-row match-nudges">
+          <button class="trk-btn" data-match-nudge="-10" title="-10 seconds">-10s</button>
+          <button class="trk-btn" data-match-nudge="-1" title="-1 second">-1s</button>
           <button id="matchCamPrevF" class="trk-btn" title="-1 frame (-40ms)">-1f</button>
+          <input id="matchCamTimeInput" type="number" step="0.01" value="0.00" style="width:80px">s
           <button id="matchCamNextF" class="trk-btn" title="+1 frame (+40ms)">+1f</button>
-          <input id="matchCamTimeInput" type="number" step="0.01" value="0.00" style="width:76px">s
+          <button class="trk-btn" data-match-nudge="1" title="+1 second">+1s</button>
+          <button class="trk-btn" data-match-nudge="10" title="+10 seconds">+10s</button>
+          <button id="matchPlay3Btn" class="trk-btn on" title="Play both angles + master audio for 3 seconds">▶ Play 3 s</button>
+          <button id="matchSuggestBtn" class="trk-btn" title="Compare this camera's picture with the synced camera around the playhead and jump to the best match">✨ Suggest</button>
         </div>
         <div class="match-sync-row">
           <label for="matchMasterTimeInput">Audio playhead:</label>
@@ -792,6 +819,8 @@
   <script src="vendor/mp4-muxer.min.js"></script>
   <script src="lib.js"></script>
   <script src="takes.js"></script>
+  <script src="mxf.js"></script>
+  <script src="livemix.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

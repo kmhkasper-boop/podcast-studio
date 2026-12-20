@@ -748,3 +748,17 @@ body.fs-preview-on{overflow:hidden}
 body.takes-loading, body.takes-loading * { cursor: progress !important; }
 body.takes-loading .take-pill { opacity: .6; pointer-events: none; }
 @media (max-height: 820px) { .take-bar { padding: 4px 12px; min-height: 34px; } }
+
+/* ===== v4.5: Fit buttons, live view info, side-by-side Match Playhead ===== */
+.fit-btn{padding:4px 9px;font-size:12px;border-radius:6px}
+.fit-btn.on{background:rgba(96,165,250,.22);border-color:#60a5fa;color:#fff}
+.fit-btn:disabled{opacity:.4;cursor:not-allowed}
+.view-span-info{font-size:11px;white-space:nowrap;margin-left:2px}
+.match-sync-card.match-sync-wide{max-width:980px}
+#matchSyncModal.modal{max-width:min(980px,96vw)}
+.match-sync-sbs{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:8px}
+.match-pane-title{font-size:12px;font-weight:600;margin-bottom:4px;color:var(--text)}
+.match-pane-sub{font-size:11px;margin-top:3px;min-height:14px}
+.match-nudges{gap:5px}
+.match-nudges .trk-btn.on{background:rgba(96,165,250,.25);border-color:#60a5fa}
+@media (max-width:760px){.match-sync-sbs{grid-template-columns:1fr}}

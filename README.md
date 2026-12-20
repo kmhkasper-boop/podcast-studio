@@ -1,8 +1,13 @@
-# Podcast Studio (v4.4)
+# Podcast Studio (v4.5)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
+
+## What's New in v4.5 — Zoom, live mix, better Cam sync
+- **Zoom out always fits.** Zoom 1 now shows the whole take at any length (1–2 h podcasts included; no fixed 500 px floor). New **Fit take / Fit all cams** buttons: *Fit all* stretches the timeline over the full length of long continuous camera clips (e.g. 60 min around an 8 min take) so you can position a camera. Ruler (hh:mm:ss, labels thin out down to ~0.05 px/s), waveforms, video bars and drags are all mapped through one view model; the canvas is capped at 30 000 px.
+- **Live audio adjustments while playing.** Every track plays through its own Web Audio GainNode into a master chain (80 Hz high-pass → make-up gain → safety limiter at the ceiling). Gain, mute, solo, Multitrack ↔ Main Mix and mastering controls apply instantly (8 ms ramp, no pause, no restart). Structural edits (cuts, clips, Auto-Level) re-seat the graph at the current position. The offline master used for export/loudness stays the exact lookahead Clean Limiter (-1.0 dBTP by default); the live safety limiter is an approximation of it. Camera scratch audio is never exported. Very large shoots (stems > ~1.6 GB) fall back to the pre-mixed master.
+- **Cam sync for silent cameras.** (a) A same-name `.MXF` next to a silent `.mp4` is kept as an *audio sidecar*: `mxf.js` is a pure-JS OP1a reader that reads only the sound bytes of the window being synced (no whole-file read) and Auto-Sync correlates that against the mics. (b) Cameras with no sound at all are matched by picture change-energy against the mics **and** against an already-synced camera. (c) **⌖ Match Playhead** is now side-by-side with a synced reference camera, a full-length scrubber, ±1f/±1s/±10s nudges and a **Play 3 s** preview.
 
 ## What's New in v4.4 — Multi-take shoots
 Drop an unsorted shoot folder with several takes, several cameras and multitrack mics, and Podcast Studio now works it out instead of piling every file onto one timeline:
@@ -35,6 +40,7 @@ Drop an unsorted shoot folder with several takes, several cameras and multitrack
 - **Mac Local Helper Installer:** `dist/Podcast-Studio-Helper-Mac.zip` (see `helper/README.md`)
 
 ## Verification
+- v4.5: `node test-unit.js && node test-takes.js && node test-mxf.js && node test-v45.js`, then `python3 test-e2e-v45.py` (zoom/Fit, live mix, MXF sidecar, Match Playhead), `python3 test-e2e-multitake.py`, `python3 test-e2e.py`.
 ```bash
 node test-unit.js          # 14/14 pure-JS DSP, transcript, diarization, preset & schema tests
 python3 test-e2e.py        # Full Playwright + ffprobe/ffmpeg E2E verification

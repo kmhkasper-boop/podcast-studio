@@ -1,4 +1,4 @@
-/* Podcast Studio v4.4 — Core Audio, PolyWAV, Clean Limiter, Multicam Sync & Auto-Switch Engine
+/* Podcast Studio v4.5 — Core Audio, PolyWAV, Clean Limiter, Multicam Sync & Auto-Switch Engine
  * Pure JS, zero dependencies. Works in browser (window.PodcastLib) and Node (module.exports).
  */
 (function (root, factory) {
@@ -1135,6 +1135,154 @@
     };
   }
 
+// =========================================================================
+  // v4.5: Timeline view (zoom-out floor that always fits) + ruler plan
+  // =========================================================================
+  const RULER_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200];
+  const MAX_TIMELINE_CANVAS_PX = 30000;
+
+  /**
+   * The visible time range of the timeline and its pixel width.
+   *   mode 'take' -> exactly the open take (zoom 1 = whole take fits the viewport, also for 1-2 h takes)
+   *   mode 'all'  -> the take plus the FULL length of every camera clip (a 1 h continuous camera rolling
+   *                  before/after an 8 min take), so a clip can be dragged into sync while seeing all of it.
+   * o: { duration, cameras:[{offsetSec,duration,trimIn,trimOut,hidden}], mode, viewportPx, zoom, minPx, maxCanvasPx }
+   */
+  function computeTimelineView(o) {
+    o = o || {};
+    const duration = Math.max(0, Number(o.duration) || 0);
+    let t0 = 0, t1 = duration;
+    if (o.mode === 'all') {
+      for (const c of (o.cameras || [])) {
+        if (!c || c.hidden) continue;
+        const s = (Number(c.offsetSec) || 0) + (Number(c.trimIn) || 0);
+        const e = (Number(c.offsetSec) || 0) + (Number(c.duration) || 0) - (Number(c.trimOut) || 0);
+        if (isFinite(s) && s < t0) t0 = s;
+        if (isFinite(e) && e > t1) t1 = e;
+      }
+    }
+    const span = Math.max(0.001, t1 - t0);
+    const base = Math.max(Number(o.minPx) || 500, Number(o.viewportPx) || 0);
+    const zoom = Math.max(1, Number(o.zoom) || 1);
+    const maxPx = Number(o.maxCanvasPx) || MAX_TIMELINE_CANVAS_PX;
+    const width = Math.max(1, Math.min(maxPx, Math.round(base * zoom)));
+    const maxZoom = Math.max(1, Math.floor((maxPx / base) * 2) / 2);
+    return { t0, t1, span, width, base, zoom, pxPerSec: width / span, maxZoom, extended: t0 < -1e-9 || t1 > duration + 1e-9, fitsViewport: width <= Math.max(base, 1) + 1 };
+  }
+  function viewTimeToX(view, t, clampToView) {
+    let v = Number(t) || 0;
+    if (clampToView) v = Math.min(view.t1, Math.max(view.t0, v));
+    return ((v - view.t0) / view.span) * view.width;
+  }
+  function viewXToTime(view, x) { return view.t0 + (x / Math.max(1, view.width)) * view.span; }
+  /** Ruler tick spacing: the smallest step that leaves >= minPx between labelled ticks (works down to ~0.05 px/s). */
+  function chooseRulerStep(pxPerSec, minPx) {
+    const need = minPx || 75;
+    for (const c of RULER_STEPS) if (c * pxPerSec >= need) return c;
+    return RULER_STEPS[RULER_STEPS.length - 1];
+  }
+  function fmtRulerTime(t, step) {
+    const neg = t < -1e-9;
+    const a = Math.abs(t);
+    const h = Math.floor(a / 3600), m = Math.floor((a % 3600) / 60);
+    const sRaw = a - h * 3600 - m * 60;
+    let s;
+    if (step < 1) s = (Math.round(sRaw * 10) / 10).toFixed(1).padStart(4, '0');
+    else s = String(Math.floor(sRaw + 1e-6)).padStart(2, '0');
+    const core = h > 0 ? h + ':' + String(m).padStart(2, '0') + ':' + s : String(m).padStart(2, '0') + ':' + s;
+    return (neg ? '-' : '') + core;
+  }
+  /** Tick times (major + minor) inside [t0,t1] for a ruler step. */
+  function rulerTicks(view, step, minorMinPx) {
+    const major = [], minor = [];
+    const first = Math.ceil(view.t0 / step - 1e-9) * step;
+    for (let t = first, n = 0; t <= view.t1 + 1e-9 && n < 5000; t += step, n++) major.push(Math.round(t * 1000) / 1000);
+    const ms = step / 5;
+    if (ms * view.pxPerSec >= (minorMinPx || 6)) {
+      const f2 = Math.ceil(view.t0 / ms - 1e-9) * ms;
+      for (let t = f2, n = 0; t <= view.t1 + 1e-9 && n < 20000; t += ms, n++) minor.push(Math.round(t * 1000) / 1000);
+    }
+    return { major, minor };
+  }
+
+  // =========================================================================
+  // v4.5: Camera-to-camera visual sync + Match Playhead side-by-side math
+  // =========================================================================
+  function smoothEnv3(a) {
+    const out = new Float32Array(a.length);
+    for (let i = 0; i < a.length; i++) out[i] = 0.25 * a[Math.max(0, i - 1)] + 0.5 * a[i] + 0.25 * a[Math.min(a.length - 1, i + 1)];
+    return out;
+  }
+  /** Removes slow drift (lighting, auto-exposure) so only motion EVENTS correlate: x - moving average(win). */
+  function highPassEnv(a, win) {
+    const n = a.length, out = new Float32Array(n);
+    const half = Math.max(1, Math.round(win / 2));
+    const pre = new Float64Array(n + 1);
+    for (let i = 0; i < n; i++) pre[i + 1] = pre[i] + a[i];
+    for (let i = 0; i < n; i++) {
+      const lo = Math.max(0, i - half), hi = Math.min(n, i + half + 1);
+      out[i] = a[i] - (pre[hi] - pre[lo]) / (hi - lo);
+    }
+    return out;
+  }
+  function combineMotionFlash(motion, flash) {
+    const n = Math.min(motion.length, flash && flash.length ? flash.length : motion.length);
+    const out = new Float32Array(n);
+    let mm = 0, fm = 0;
+    for (let i = 0; i < n; i++) { mm += motion[i]; fm += flash ? flash[i] : 0; }
+    mm = mm / Math.max(1, n) || 1; fm = (fm / Math.max(1, n)) || 1;
+    for (let i = 0; i < n; i++) out[i] = motion[i] / mm + (flash ? 0.5 * flash[i] / fm : 0);
+    return out;
+  }
+  /**
+   * Offset of an UNSYNCED camera from an ALREADY SYNCED camera by correlating their picture-change energy curves.
+   *   refEnv/camEnv : change-energy per frame sample (same fps), starting at refStartSec / camStartSec in each camera's own time
+   *   refOffsetSec  : the synced camera's offset (master time when ref camera time == 0)
+   * Returns { offsetSec (of the unsynced camera, same convention), confidence, label, method:'visual-cross' }.
+   */
+  function computeCrossCamVisualOffset(refEnv, camEnv, fps, opts) {
+    opts = opts || {};
+    const win = Math.round((opts.highPassSec != null ? opts.highPassSec : 3) * fps);
+    const r = highPassEnv(smoothEnv3(refEnv), win);
+    const c = highPassEnv(smoothEnv3(camEnv), win);
+    const res = computeEnvelopeOffset(r, c, fps, {
+      maxLagSec: opts.maxLagSec != null ? opts.maxLagSec : 60,
+      minOverlapSec: opts.minOverlapSec != null ? opts.minOverlapSec : 8,
+      guardSec: 0.5, highThreshold: 0.4, mediumThreshold: 0.2
+    });
+    const off = (Number(opts.refOffsetSec) || 0) + (Number(opts.refStartSec) || 0) + res.offsetSec - (Number(opts.camStartSec) || 0);
+    return { offsetSec: Math.round(off * 1000) / 1000, confidence: res.confidence, rawScore: res.rawScore, label: res.label, method: 'visual-cross' };
+  }
+  const LABEL_RANK = { Low: 0, Medium: 1, High: 2 };
+  const RANK_LABEL = ['Low', 'Medium', 'High'];
+  /**
+   * Merges several visual estimates (vs mic audio, vs other cameras). Agreement within tolSec lifts confidence one step,
+   * disagreement keeps the most confident estimate but marks it Low.
+   */
+  function combineVisualEstimates(list, tolSec) {
+    const tol = tolSec != null ? tolSec : 0.75;
+    const items = (list || []).filter(x => x && isFinite(x.offsetSec));
+    if (!items.length) return null;
+    items.sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
+    const best = items[0];
+    if (items.length === 1) return Object.assign({}, best);
+    const agree = items.filter(x => Math.abs(x.offsetSec - best.offsetSec) <= tol);
+    if (agree.length >= 2) {
+      let wsum = 0, osum = 0;
+      for (const a of agree) { const w = Math.max(0.05, a.confidence || 0); wsum += w; osum += w * a.offsetSec; }
+      const rank = Math.min(2, Math.max(...agree.map(a => LABEL_RANK[a.label] || 0)) + 1);
+      return { offsetSec: Math.round((osum / wsum) * 1000) / 1000, confidence: Math.min(1, Math.max(...agree.map(a => a.confidence || 0)) + 0.1), label: RANK_LABEL[rank], method: best.method, agreed: agree.length };
+    }
+    return Object.assign({}, best, { label: 'Low', conflicting: true });
+  }
+  /** Side-by-side Match Playhead: what each preview shows at a master playhead time. */
+  function matchPreviewTimes(masterSec, refOffsetSec, camTimeSec) {
+    return { refTime: Math.round((masterSec - (Number(refOffsetSec) || 0)) * 1000) / 1000, camTime: Math.round(camTimeSec * 1000) / 1000, offsetSec: computeMatchPlayheadOffset(masterSec, camTimeSec) };
+  }
+  function nudgeCamTime(camTimeSec, deltaSec, durationSec) {
+    return Math.round(clamp(camTimeSec + deltaSec, 0, Math.max(0, (durationSec || 0) - 0.04)) * 1000) / 1000;
+  }
+
   function computeMatchPlayheadOffset(masterMarkSec, camMarkSec) {
     return Math.round(((Number(masterMarkSec) || 0) - (Number(camMarkSec) || 0)) * 1000) / 1000;
   }
@@ -1157,7 +1305,8 @@
 
     // Limit analysis window to first 90s for speed on long podcasts
     const maxMasterSamples = Math.min(masterSamples.length, Math.round(masterSr * 90));
-    const maxCamSamples = Math.min(camSamples.length, Math.round(camSr * 90));
+    // v4.5: a camera window read around a prior estimate is longer than 90 s (refLen + 2 x search margin), so allow it
+    const maxCamSamples = Math.min(camSamples.length, Math.round(camSr * (opts.maxCamSec != null ? Math.max(90, opts.maxCamSec) : 90)));
     const mSlice = masterSamples.subarray(0, maxMasterSamples);
     const cSlice = camSamples.subarray(0, maxCamSamples);
 
@@ -3185,6 +3334,8 @@
     computeEnvelopeOffset,
     computeVisualSyncOffset,
     computeMatchPlayheadOffset,
+    computeTimelineView, viewTimeToX, viewXToTime, chooseRulerStep, fmtRulerTime, rulerTicks, MAX_TIMELINE_CANVAS_PX,
+    computeCrossCamVisualOffset, combineVisualEstimates, matchPreviewTimes, nudgeCamTime, highPassEnv, combineMotionFlash,
     syncAudioOffset,
     normalizeCameraCuts,
     getCameraAtTime,

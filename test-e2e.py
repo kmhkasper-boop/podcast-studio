@@ -152,7 +152,7 @@ def check_fullscreen(pg, label, shot=None):
 
 
 def run_suite(url):
-    print(f"=== Podcast Studio v4.4 REAL Koffie & Kabels E2E ({url}) ===")
+    print(f"=== Podcast Studio v4.5 REAL Koffie & Kabels E2E ({url}) ===")
     raw_html = urllib.request.urlopen(url).read().decode("utf-8", errors="replace")
     assert raw_html.startswith("<!doctype html>"), f"Line 1 is not <!doctype html>: {raw_html[:60]!r}"
     print("  [PASS] Served index.html starts strictly with <!doctype html> on line 1")
@@ -174,10 +174,10 @@ def run_suite(url):
 
             page.goto(url, wait_until="networkidle", timeout=30000)
             page.wait_for_selector("#folderDropZone", timeout=10000)
-            assert page.locator("#verPill").inner_text().strip() == "v4.4", f"Expected v4.4, got {page.locator('#verPill').inner_text()}"
+            assert page.locator("#verPill").inner_text().strip() == "v4.5", f"Expected v4.5, got {page.locator('#verPill').inner_text()}"
             assert not page.locator("#resolveExportCard").is_visible()
             assert not page.locator("#showTextChk").is_checked(), "showText should default OFF"
-            print("  [PASS] v4.4 shell loaded; Resolve card hidden on Step 1; Title overlay defaults OFF")
+            print("  [PASS] v4.5 shell loaded; Resolve card hidden on Step 1; Title overlay defaults OFF")
 
             # 1. Real folder import + Auto-Sync
             page.set_input_files("#folderFileInput", SHOWCASE_DIR)
@@ -343,7 +343,7 @@ def run_suite(url):
 
     assert len(console_errors) == 0, f"Console errors: {console_errors}"
     assert len(page_errors) == 0, f"Page errors: {page_errors}"
-    print("=== ALL v4.4 REAL-FOOTAGE E2E CHECKS PASSED (1440x900 & 1280x800 · 0 console/page errors) ===")
+    print("=== ALL v4.5 REAL-FOOTAGE E2E CHECKS PASSED (1440x900 & 1280x800 · 0 console/page errors) ===")
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
