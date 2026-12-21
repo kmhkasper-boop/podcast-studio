@@ -1,10 +1,15 @@
-# Podcast Studio (v5.0)
+# Podcast Studio (v5.1)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
 
-## What's New in v5.0 — Audio edit like Resolve, Grading tab, graphics, hovering transport
+## What's New in v5.1 — Dialogue Transcript PDF
+- **📄 Transcript PDF** (Transcript panel and Export panel): one click downloads `<episode>-transcript.pdf` — a readable dialogue (speaker name + flowing paragraphs, no timecodes), cut / deleted words left out, long monologues split into paragraphs at sentence ends, header (title, subtitle / take, speakers, date) and footer (title, Page X of Y). Speakers come from the speaker mic stems (loudest mic per word, labelled by track name), else stereo diarization names, else the transcript is one flowing block.
+- 100% offline pure JS (`transcript-pdf.js`): real A4 PDF-1.4 with built-in Helvetica fonts and WinAnsi encoding (é ë ï ó ö ü ç € – — “ ” render correctly). No popup, no CDN.
+- Tests: `node test-v51.js` (13 tests incl. pdfinfo/pdftotext when poppler is installed), `python3 test-e2e-v51.py`.
+
+## Earlier: v5.0 — Audio edit like Resolve, Grading tab, graphics, hovering transport
 - **Audio edit**: sticky timeline bar with horizontal zoom (Fit take / Fit all cams; Ctrl/Cmd + wheel) and a track-height slider 48-180 px (Alt/Option + wheel). Per-track ✂ split (`B` splits only the selected track, Split All splits everything), delete / trim / move clips, per-clip fade handles + numeric fades + quick buttons (baked into live playback and every export). Undo/Redo and Save/Load keep clips and fades.
 - **Grading tab** (`grade.js`): auto-detects each camera's profile (container colour tag + frame statistics: Rec.709, Flat / Log, Phone HDR HLG/PQ), **Auto-Match All Cameras** to Cam 1 or a Natural Podcast Target, per-camera input profile + exposure / contrast / highlights / shadows / temperature / tint / saturation / vibrance / lift-gamma-gain, Before/After, Copy/Paste, Reset, `.cube` LUT export (17³ / 33³). Live in the Program Monitor, Floating Monitor, Fullscreen preview and the 4K/1080p export (WebGL with a Canvas2D fallback).
 - **Whisper**: the in-browser model stays warm across takes (no more stuck "Loading Whisper" on take 2), a 25 s load-stall watchdog retries once and then offers Retry, clearer statuses. Native Apple-silicon transcription via the Mac Helper stays optional: one `pip3 install mlx-whisper`.

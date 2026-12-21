@@ -1,4 +1,4 @@
-/* Podcast Studio v5.0 — Multi-take shoots, Clean Limiter, Multicam Sync, Live 1-5 Switching & Multicam MP4 Export */
+/* Podcast Studio v5.1 — Multi-take shoots, Clean Limiter, Multicam Sync, Live 1-5 Switching & Multicam MP4 Export */
 (function () {
   'use strict';
 
@@ -8,6 +8,7 @@
   const MX = window.PodcastMxf;
   const G = window.PodcastGrade;
   const PG = window.PodcastGraphics;
+  const TP = window.TranscriptPdf;
   const $ = id => document.getElementById(id);
 
   // =========================================================================
@@ -4298,6 +4299,81 @@
     return vtt;
   }
 
+
+  // ---------------------------------------------------------------------------
+  // v5.1: Dialogue Transcript PDF (no timecodes, cuts removed, speaker turns) — pure JS, offline
+  // ---------------------------------------------------------------------------
+  const GENERIC_CAM_NAME = /^(cam(era)?|v|angle|video)\s*\d*$/i;
+  function micSpeakerLabel(name) {
+    const raw = String(name || '').trim();
+    const t = raw.replace(/\b(mic(rophone)?|track|input|ch(annel)?)\b\s*\d*/ig, '').replace(/[\s_\-–—:]+$/g, '').replace(/^[\s_\-–—:]+/g, '').replace(/\s+/g, ' ').trim();
+    return t || raw;
+  }
+  /** Resolve a speaker name per transcript word: loudest speaker mic (>= 2 mic stems) -> stereo diarization -> ''. (A word's own .speaker wins in transcriptPdfOptions.) */
+  function buildTranscriptSpeakerOf(words) {
+    const out = new Array(words.length).fill('');
+    const mics = state.tracks.filter(t => !t.hidden && !t.isMainMix && !t.isSilent && state.buffers[t.id] && state.buffers[t.id][0]);
+    const sr = state.sampleRate || 48000;
+    if (mics.length >= 2) {
+      const labels = mics.map(t => micSpeakerLabel(t.name));
+      let carry = '';
+      words.forEach((w, i) => {
+        const a = Math.max(0, Math.floor(w.start * sr)), b = Math.max(a + 1, Math.floor(w.end * sr));
+        const e = mics.map(t => {
+          const buf = state.buffers[t.id][0], hi = Math.min(buf.length, b); let sum = 0, n = 0;
+          const stride = Math.max(1, Math.floor((hi - a) / 400));
+          for (let k = a; k < hi; k += stride) { sum += buf[k] * buf[k]; n++; }
+          return n ? 10 * Math.log10(sum / n + 1e-12) : -120;
+        });
+        let bi = 0; for (let k = 1; k < e.length; k++) if (e[k] > e[bi]) bi = k;
+        let second = -120; for (let k = 0; k < e.length; k++) if (k !== bi && e[k] > second) second = e[k];
+        if (e[bi] > -60 && e[bi] - second >= 3) carry = labels[bi];
+        out[i] = carry;
+      });
+      if (out.some(Boolean)) { const first = out.find(Boolean); for (let i = 0; i < out.length && !out[i]; i++) out[i] = first; return out; }
+    }
+    const turns = (state.diarization && state.diarization.turns) || [], spks = (state.diarization && state.diarization.speakers) || [];
+    if (turns.length) {
+      const nameOf = id => {
+        const sp = spks.find(x => x.id === id); let nm = sp ? sp.name : '';
+        const camId = state.speakerToCam && state.speakerToCam[id], cam = camId && state.cameras.find(c => c.id === camId);
+        if (cam && cam.name && !GENERIC_CAM_NAME.test(String(cam.name).trim()) && !/wide/i.test(cam.name)) nm = cam.name;
+        return nm || '';
+      };
+      let last = '';
+      words.forEach((w, i) => {
+        const mid = (w.start + w.end) / 2;
+        const t = turns.find(x => mid >= x.start && mid <= x.end);
+        if (t && t.speakerId && t.speakerId !== 'overlap') last = nameOf(t.speakerId);
+        out[i] = last;
+      });
+    }
+    return out;
+  }
+  function transcriptPdfOptions() {
+    const words = (state.transcript && state.transcript.words) || [];
+    const tk = activeTake();
+    const hasCues = Array.isArray(state.customCues) && state.customCues.length > 0;
+    const items = words.length ? words : (hasCues ? state.customCues : []);
+    const names = items.length ? buildTranscriptSpeakerOf(items) : [];
+    const byItem = new Map(items.map((w, i) => [w, names[i]]));
+    return { words, cuts: state.cuts, customCues: hasCues ? state.customCues : [], isWordCut: L.isWordCut,
+      speakerOf: w => w.speaker || byItem.get(w) || '',
+      title: state.title || 'Untitled Episode', subtitle: state.subtitle || '', take: isMultiTake() && tk ? tk.label : '', date: new Date() };
+  }
+  function exportTranscriptPdf() {
+    const has = ((state.transcript && state.transcript.words) || []).length > 0 || (Array.isArray(state.customCues) && state.customCues.length > 0);
+    if (!has) { toast('No transcript yet — click Transcribe (or Import an .srt/.vtt/.json) first, then download the PDF'); return null; }
+    let res;
+    try { res = TP.makeTranscriptPdf(transcriptPdfOptions()); }
+    catch (err) { toast('Transcript PDF failed: ' + err.message); return null; }
+    if (!res.wordCount) { toast('Every word is cut — nothing left to put in the PDF'); return null; }
+    const safeName = exportBaseName();
+    triggerDownload(new Blob([res.bytes], { type: 'application/pdf' }), safeName + '-transcript.pdf');
+    toast('Downloaded ' + safeName + '-transcript.pdf (' + res.pages + (res.pages === 1 ? ' page' : ' pages') + (res.speakers.length ? ', ' + res.speakers.length + ' speaker' + (res.speakers.length === 1 ? '' : 's') : '') + ')');
+    return res;
+  }
+
   // =========================================================================
   // Phase 4: Smart Stereo-Only Auto-Camera Switching (Diarization + Motion Assist)
   // =========================================================================
@@ -6846,6 +6922,8 @@
     $('exportBurnChk').onchange = e => { state.captions.burnIn = e.target.checked; syncCaptionControls(); renderExportPreview(); };
     $('exportSrtBtn').onclick = exportSrtFile;
     $('exportVttBtn').onclick = exportVttFile;
+    $('exportPdfBtn').onclick = exportTranscriptPdf;
+    $('trPdfBtn').onclick = exportTranscriptPdf;
     $('exportOtioBtn').onclick = exportResolveOtioFile;
     $('exportFcpxmlBtn').onclick = exportResolveFcpxmlFile;
     if ($('exportAssBtn')) $('exportAssBtn').onclick = exportAssFile;
@@ -7075,6 +7153,10 @@
       splitSelectedAudioClipAtPlayhead, splitTrackAtPlayhead, splitAllTracksAtPlayhead, deleteSelectedClip, setSelectedClipFade, setTrackHeight, selectClip,
       trackHeight: () => state.trackHeight,
       exportAss: () => exportAssFile(),
+      exportTranscriptPdf,
+      setDiarization: (d, map) => { state.diarization = d; if (map) state.speakerToCam = map; },
+      transcriptPdfOptions,
+      setTranscript: t => { state.transcript = t; state.customCues = null; refreshCaptionCues(); renderTranscriptPanel(); },
       undo,
       redo,
       serializeProject: () => L.serializeProject(state),

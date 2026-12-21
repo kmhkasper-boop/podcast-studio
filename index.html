@@ -13,7 +13,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio"><svg class="ico brand-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v5.0</span>
+    <span class="pill ver" id="verPill">v5.1</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <nav class="stepper" role="tablist" aria-label="Workflow steps">
@@ -357,6 +357,7 @@
           <button id="trTranscribeBtn" class="accent2" title="Auto-Transcribe: runs Whisper locally in your browser (no install) and fills the transcript + C1 captions"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>Transcribe</button>
           <button id="trImportBtn" title="Import .srt, .vtt, or Whisper .json transcript"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 8.7v9.3a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18z"/></svg>Import</button>
           <input id="trImportInput" type="file" accept=".srt,.vtt,.json" hidden>
+          <button id="trPdfBtn" title="Download the transcript as a readable dialogue PDF (speaker turns, no timecodes, cut parts left out)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>📄 Transcript PDF</button>
           <button id="trCutBtn" class="danger" title="Ripple-cut selected words across all audio tracks &amp; cameras" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="6" cy="6.5" r="2.5"/><circle cx="6" cy="17.5" r="2.5"/><path d="M8.1 8.1 20 19M8.1 15.9 20 5"/></svg>Cut Selected Text</button>
           <div class="spacer"></div>
           <label class="inline-ctrl"><span class="muted">Style</span>
@@ -714,6 +715,7 @@
               <button id="exportSrtBtn" title="Download Dutch .srt subtitle file (re-timed to your cuts)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .srt</button>
               <button id="exportVttBtn" title="Download WebVTT .vtt subtitle file"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .vtt</button>
               <button id="exportAssBtn" title="Download styled Advanced SubStation Alpha (.ass) subtitles"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .ass</button>
+              <button id="exportPdfBtn" title="Download the transcript as a readable dialogue PDF (speaker turns, no timecodes, cut parts left out)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>📄 Transcript PDF</button>
             </div>
 
           <div class="card resolve-card" id="resolveExportCard">
@@ -809,7 +811,7 @@
   <div id="helpModal" class="modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <div class="modal-head">
-        <h2 id="helpTitle">🎙 Podcast Studio v5.0 — Volunteer Quick-Start</h2>
+        <h2 id="helpTitle">🎙 Podcast Studio v5.1 — Volunteer Quick-Start</h2>
         <button id="helpCloseBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
@@ -958,6 +960,7 @@
   <script src="livemix.js"></script>
   <script src="grade.js"></script>
   <script src="graphics.js"></script>
+  <script src="transcript-pdf.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

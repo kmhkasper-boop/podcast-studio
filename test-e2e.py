@@ -174,7 +174,7 @@ def run_suite(url):
 
             page.goto(url, wait_until="networkidle", timeout=30000)
             page.wait_for_selector("#folderDropZone", timeout=10000)
-            assert page.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0"), f"Expected v4.6, got {page.locator('#verPill').inner_text()}"
+            assert page.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1"), f"Expected v4.6, got {page.locator('#verPill').inner_text()}"
             assert not page.locator("#resolveExportCard").is_visible()
             assert not page.locator("#showTextChk").is_checked(), "showText should default OFF"
             print("  [PASS] v4.6 shell loaded; Resolve card hidden on Step 1; Title overlay defaults OFF")
