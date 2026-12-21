@@ -9,7 +9,10 @@
   const G = window.PodcastGrade;
   const PG = window.PodcastGraphics;
   const TP = window.TranscriptPdf;
+  const TV = window.PodcastTimelineV6;
   const $ = id => document.getElementById(id);
+  const STUDIO_STEPS = new Set(['sync', 'cut', 'grade', 'words']);
+  function isStudioStep(s) { return STUDIO_STEPS.has(s == null ? state.step : s); }
 
   // =========================================================================
   // Application State
@@ -31,6 +34,18 @@
     showUnused: false,
     mixMode: 'multi',
     zoom: 1,
+    pps: null,
+    scroll: 0,
+    followMode: 'page',
+    followPaused: false,
+    tcFormat: 'mm:ss',
+    prevView: null,
+    viewHistory: [],
+    selectedCamId: null,
+    gradeFocusCamId: null,
+    focusMode: false,
+    peakPyramids: {},
+    layouts: {},
     viewAll: false,
     viewAllRange: null,
     playheadSrc: 0,
@@ -281,17 +296,321 @@
   }
 
   // =========================================================================
-  // Navigation (3-Step Workflow)
+  // Navigation (v6.0 Six-Step Workflow Rail + Swappable Studio Shell)
   // =========================================================================
+  const STEP_ORDER = ['import', 'sync', 'cut', 'grade', 'words', 'export'];
+  const STEP_META = {
+    import: { guide: '1 · Import — drop shoot folders, audio tracks, and cameras', next: 'sync', nextLabel: 'Next: Sync & Audio →' },
+    sync:   { guide: '2 · Sync & Audio — align cameras, balance mics, and verify Clean Limiter', next: 'cut', nextLabel: 'Next: Cut →' },
+    cut:    { guide: '3 · Cut — switch camera angles (1–5) and trim the timeline', next: 'grade', nextLabel: 'Next: Grade →' },
+    grade:  { guide: '4 · Grade — auto-detect profiles and match colours across cameras', next: 'words', nextLabel: 'Next: Words & Graphics →' },
+    words:  { guide: '5 · Words & Graphics — transcribe with Whisper, edit captions & G1 overlays', next: 'export', nextLabel: 'Next: Export →' },
+    export: { guide: '6 · Export — render 4K/1080p MP4, Resolve XML/OTIO, WAV master & Transcript PDF', next: null, nextLabel: '' },
+  };
+
+  function getStepLayout(stepId) {
+    if (!state.layouts[stepId]) state.layouts[stepId] = TV.loadStepLayout(stepId);
+    return state.layouts[stepId];
+  }
+
+  function applyStudioLayout(stepId) {
+    if (!isStudioStep(stepId)) return;
+    const lay = getStepLayout(stepId);
+    const grid = $('studioGrid');
+    const slotA = $('slotA'), slotB = $('slotB'), slotC = $('slotC'), slotD = $('slotD');
+    const splitV = $('splitV'), splitH = $('splitH');
+    const pool = $('panelPool');
+    const tabB = $('tabSlotB'), tabD = $('tabSlotD');
+    const gradeMm = $('gradeMinimapDock');
+    if (!grid || !slotA || !pool) return;
+
+    // Return all studio panels to pool before mounting into active slots
+    for (const p of document.querySelectorAll('.studio-panel')) {
+      if (p.parentElement !== pool) pool.appendChild(p);
+    }
+
+    const panelByName = {
+      monitor: $('panelMonitor'),
+      multiview: $('panelMultiview'),
+      mixer: $('panelMixer'),
+      grade: $('panelGrade'),
+      words: $('panelWords'),
+      inspector: $('panelInspector'),
+      timeline: $('panelTimeline'),
+    };
+
+    const mount = (slotEl, panelId) => {
+      if (!slotEl) return;
+      const p = panelId ? panelByName[panelId] : null;
+      if (p) slotEl.appendChild(p);
+    };
+
+    mount(slotA, lay.slots.A);
+    mount(slotB, lay.slots.B);
+    mount(slotC, lay.slots.C);
+    mount(slotD, lay.slots.D);
+
+    const hasA = !!lay.slots.A && !(lay.collapsed && lay.collapsed.A);
+    const hasB = !!lay.slots.B && !(lay.collapsed && lay.collapsed.B);
+    const hasC = !!lay.slots.C;
+    const hasD = !!lay.slots.D && !(lay.collapsed && lay.collapsed.D);
+
+    slotA.hidden = !hasA;
+    slotB.hidden = !hasB;
+    splitV.hidden = !(hasA && hasB);
+    slotD.hidden = !hasD;
+    slotC.hidden = !hasC;
+    splitH.hidden = !hasC;
+
+    if (tabB) {
+      const bCollapsed = !!lay.slots.B && !hasB;
+      tabB.hidden = !bCollapsed;
+      if (bCollapsed && TV.PANEL_META[lay.slots.B]) tabB.textContent = TV.PANEL_META[lay.slots.B].label;
+    }
+    if (tabD) {
+      const dCollapsed = !!lay.slots.D && !hasD;
+      tabD.hidden = !dCollapsed;
+      if (dCollapsed && TV.PANEL_META[lay.slots.D]) tabD.textContent = TV.PANEL_META[lay.slots.D].label;
+    }
+
+    grid.classList.toggle('no-timeline', !hasC);
+    grid.classList.toggle('focus-mode', !!state.focusMode && hasC);
+    if (gradeMm) gradeMm.hidden = stepId !== 'grade' || hasC;
+
+    // Apply splitter ratios
+    const topRow = $('studioTopRow');
+    if (topRow) {
+      topRow.style.flex = hasC ? ('0 0 ' + Math.round((lay.splitTop || 0.46) * 100) + '%') : '1 1 auto';
+    }
+    if (hasA && hasB) {
+      slotA.style.flex = '0 0 ' + Math.round((lay.splitLeft || 0.54) * 100) + '%';
+      slotB.style.flex = '1 1 0';
+    } else if (hasA) {
+      slotA.style.flex = '1 1 auto';
+    } else if (hasB) {
+      slotB.style.flex = '1 1 auto';
+    }
+
+    if ($('layoutPresetSel')) $('layoutPresetSel').value = lay.preset || 'guided';
+    if ($('focusModeBtn')) {
+      $('focusModeBtn').classList.toggle('on', !!state.focusMode);
+      $('focusModeBtn').setAttribute('aria-pressed', state.focusMode ? 'true' : 'false');
+    }
+
+    // Audio-only monitor hint
+    if ($('multicamPanel')) $('multicamPanel').hidden = state.cameras.length === 0;
+    if ($('audioOnlyMonitorHint')) $('audioOnlyMonitorHint').hidden = state.cameras.length > 0;
+
+    // Ensure inner panels are unhidden when their slot is mounted
+    if (lay.slots.A === 'grade' || lay.slots.B === 'grade') {
+      if ($('gradePanel')) $('gradePanel').hidden = false;
+      renderGradePanel();
+      ensureDetections();
+    }
+    if (lay.slots.A === 'words' || lay.slots.B === 'words') {
+      if ($('transcriptPanel')) $('transcriptPanel').hidden = false;
+      renderTranscriptPanel();
+    }
+    if (lay.slots.A === 'mixer' || lay.slots.B === 'mixer') {
+      renderMixerStrips();
+    }
+    renderInspector();
+  }
+
+  function updateWorkflowDotsAndStepBar() {
+    const hasAudio = state.tracks.length > 0;
+    const camCount = state.cameras.length;
+    const syncedCams = state.cameras.filter(c => c.syncConfidence && c.syncConfidence !== 'Unsynced').length;
+    const hasWords = state.transcript && state.transcript.words && state.transcript.words.length > 0;
+    const hasCuts = state.cuts.length > 0 || state.cameraCuts.length > 1;
+    const hasGraded = state.cameras.some(c => c.grade && Object.entries(c.grade).some(([k, v]) => k !== 'profile' && typeof v === 'number' && Math.abs(v) > 1e-4));
+
+    const dotState = {
+      import: hasAudio ? 'green' : 'amber',
+      sync: !hasAudio ? '' : (camCount === 0 || syncedCams === camCount ? 'green' : 'amber'),
+      cut: !hasAudio ? '' : (hasCuts ? 'green' : ''),
+      grade: !hasAudio ? '' : (hasGraded ? 'green' : ''),
+      words: !hasAudio ? '' : (hasWords || state.graphics.length > 0 ? 'green' : ''),
+      export: '',
+    };
+    for (const dot of document.querySelectorAll('.step-dot[data-dot]')) {
+      const st = dotState[dot.dataset.dot] || '';
+      dot.classList.remove('amber', 'green');
+      if (st) dot.classList.add(st);
+    }
+
+    const bar = $('stepBar');
+    if (!bar) return;
+    const showBar = state.step !== 'import' && hasAudio;
+    bar.hidden = !showBar;
+    if (!showBar) return;
+
+    const meta = STEP_META[state.step] || STEP_META.cut;
+    if ($('stepGuideText')) $('stepGuideText').textContent = meta.guide;
+
+    // Checklist chips
+    const chk = $('stepChecklist');
+    if (chk) {
+      chk.innerHTML = '';
+      const addChip = (txt, cls) => {
+        const s = document.createElement('span');
+        s.className = 'chk-chip' + (cls ? ' ' + cls : '');
+        s.textContent = txt;
+        chk.appendChild(s);
+      };
+      if (state.step === 'sync') {
+        if (camCount > 0) addChip('Cams synced ' + syncedCams + '/' + camCount + (syncedCams === camCount ? ' ✓' : ''), syncedCams === camCount ? 'ok' : 'warn');
+        addChip('Limiter ' + (state.mastering.truePeakCeilingDb || -1.0).toFixed(1) + ' dBTP ✓', 'ok');
+      } else if (state.step === 'cut') {
+        if (camCount > 0) addChip(camCount + ' angles · ' + Math.max(1, state.cameraCuts.length) + ' switches', 'ok');
+        addChip(state.cuts.length + ' ripple cuts', state.cuts.length ? 'ok' : '');
+      } else if (state.step === 'grade') {
+        addChip(camCount > 0 ? (camCount + ' cameras ready') : 'Add cameras to grade', camCount > 0 ? 'ok' : 'warn');
+      } else if (state.step === 'words') {
+        addChip(hasWords ? (state.transcript.words.length + ' words ✓') : 'Not transcribed yet', hasWords ? 'ok' : 'warn');
+        addChip(state.graphics.length + ' graphics', state.graphics.length ? 'ok' : '');
+      }
+    }
+
+    // Live camera quick switcher in Step 3: Cut
+    const camBtns = $('stepCamQuickBtns');
+    if (camBtns) {
+      const showCamBtns = state.step === 'cut' && camCount > 0;
+      camBtns.hidden = !showCamBtns;
+      if (showCamBtns) {
+        camBtns.innerHTML = '';
+        const activeCamId = L.getCameraAtTime(state.cameraCuts, state.playheadSrc, state.cameras[0].id);
+        state.cameras.forEach((c, idx) => {
+          const b = document.createElement('button');
+          b.textContent = String(idx + 1) + ' ' + c.name;
+          if (c.id === activeCamId) b.classList.add('live');
+          b.title = 'Switch to ' + c.name + ' (key ' + (idx + 1) + ')';
+          b.onclick = () => recordCameraSwitch(c.id);
+          camBtns.appendChild(b);
+        });
+      }
+    }
+
+    // One Primary amber CTA per step (spec §3.2 & §5.1)
+    const pBtn = $('stepPrimaryBtn');
+    if (pBtn) {
+      pBtn.hidden = false;
+      pBtn.disabled = false;
+      if (state.step === 'sync') {
+        if (camCount > 0 && syncedCams < camCount) {
+          pBtn.textContent = 'Auto-Sync All';
+          pBtn.onclick = syncAllCameras;
+        } else {
+          pBtn.textContent = 'Auto-Level Mics';
+          pBtn.onclick = autoLevelMics;
+        }
+      } else if (state.step === 'cut') {
+        pBtn.textContent = camCount > 0 ? 'Auto-Switch' : 'Play Preview';
+        pBtn.onclick = () => {
+          if (camCount > 0) { const p = $('autoSwitchPanel'); if (p) p.hidden = !p.hidden; }
+          else togglePlay();
+        };
+      } else if (state.step === 'grade') {
+        pBtn.textContent = 'Auto-Match All Cameras';
+        pBtn.disabled = camCount < 1;
+        pBtn.onclick = () => { if ($('gradeAutoAllBtn')) $('gradeAutoAllBtn').click(); };
+      } else if (state.step === 'words') {
+        pBtn.textContent = hasWords ? 'Transcript PDF' : 'Transcribe (Whisper)';
+        pBtn.onclick = () => { if (hasWords) exportTranscriptPdf(); else transcribeAuto(); };
+      } else if (state.step === 'export') {
+        pBtn.textContent = 'Export MP4';
+        pBtn.onclick = () => { if ($('exportMp4Btn')) $('exportMp4Btn').click(); };
+      }
+    }
+
+    const nBtn = $('stepNextBtn');
+    if (nBtn) {
+      if (meta.next) {
+        nBtn.hidden = false;
+        nBtn.textContent = meta.nextLabel;
+        nBtn.onclick = () => setStep(meta.next);
+      } else {
+        nBtn.hidden = true;
+      }
+    }
+  }
+
+  function renderMixerStrips() {
+    const host = $('mixerStripsGrid');
+    if (!host) return;
+    host.innerHTML = '';
+    const vis = state.tracks.filter(t => state.showUnused || !t.hidden);
+    for (const trk of vis) {
+      const row = document.createElement('div');
+      row.className = 'mixer-strip-row';
+      const nm = document.createElement('div');
+      nm.className = 'mixer-strip-name';
+      nm.style.borderLeft = '3px solid ' + trk.color;
+      nm.style.paddingLeft = '6px';
+      nm.textContent = trk.name;
+
+      const btns = document.createElement('div');
+      btns.className = 'inline-row';
+      btns.style.gap = '4px';
+      const m = document.createElement('button');
+      m.className = 'trk-btn' + (trk.muted ? ' m-on' : '');
+      m.textContent = 'M'; m.title = 'Mute ' + trk.name;
+      m.onclick = () => { pushUndo(); trk.muted = !trk.muted; rebuildMasterCache(true); renderMixerStrips(); renderTimeline(); };
+      const s = document.createElement('button');
+      s.className = 'trk-btn' + (trk.solo ? ' s-on' : '');
+      s.textContent = 'S'; s.title = 'Solo ' + trk.name;
+      s.onclick = () => { pushUndo(); trk.solo = !trk.solo; rebuildMasterCache(true); renderMixerStrips(); renderTimeline(); };
+      btns.append(m, s);
+
+      const sl = document.createElement('input');
+      sl.type = 'range'; sl.min = '-24'; sl.max = '24'; sl.step = '0.5'; sl.value = String(trk.gainDb || 0);
+      const val = document.createElement('span');
+      val.className = 'mono';
+      val.textContent = (trk.gainDb >= 0 ? '+' : '') + Number(trk.gainDb || 0).toFixed(1) + ' dB';
+      sl.oninput = () => {
+        trk.gainDb = Number(sl.value);
+        val.textContent = (trk.gainDb >= 0 ? '+' : '') + trk.gainDb.toFixed(1) + ' dB';
+        rebuildMasterCache(false);
+      };
+      sl.onchange = () => { pushUndo(); renderTimeline(); };
+      row.append(nm, btns, sl, val);
+      host.appendChild(row);
+    }
+  }
+
+  function renderExportChecklist() {
+    const host = $('exportChecklistItems');
+    if (!host) return;
+    host.innerHTML = '';
+    const camCount = state.cameras.length;
+    const synced = state.cameras.filter(c => c.syncConfidence && c.syncConfidence !== 'Unsynced').length;
+    const hasWords = state.transcript && state.transcript.words && state.transcript.words.length > 0;
+    const items = [
+      { label: 'Audio tracks', val: state.tracks.filter(t => !t.hidden).length + ' active · Clean Limiter ' + (state.mastering.truePeakCeilingDb || -1).toFixed(1) + ' dBTP', ok: state.tracks.length > 0 },
+      { label: 'Cameras', val: camCount ? (synced + '/' + camCount + ' synced') : 'Audio-only card', ok: camCount === 0 || synced === camCount },
+      { label: 'Captions & Transcript', val: hasWords ? (state.transcript.words.length + ' words · ' + (state.captions.burnIn ? 'Burn-in ON' : 'Burn-in OFF')) : 'No transcript (optional)', ok: true },
+      { label: 'Graphics (G1)', val: state.graphics.length + ' overlay' + (state.graphics.length === 1 ? '' : 's'), ok: true },
+    ];
+    for (const it of items) {
+      const d = document.createElement('div');
+      d.className = 'exp-chk-item ' + (it.ok ? 'ok' : 'warn');
+      d.innerHTML = '<span>' + it.label + '</span><span class="mono muted">' + it.val + '</span>';
+      host.appendChild(d);
+    }
+  }
+
   function setStep(step) {
-    if ((step === 'edit' || step === 'export') && state.tracks.length === 0) return;
-    if (step !== 'edit') stopPlayback();
+    if (step === 'edit') step = 'cut';
+    if (step !== 'import' && state.tracks.length === 0) return;
+    if (!isStudioStep(step)) stopPlayback();
     state.step = step;
+    if (isStudioStep(step)) state.focusMode = false;
+    closeCamNudgePopover();
     updatePgmFloatVisibility();
-    if (typeof updateTransportUi === 'function') updateTransportUi();
     $('viewImport').hidden = step !== 'import';
-    $('viewEdit').hidden = step !== 'edit';
+    $('viewEdit').hidden = !isStudioStep(step);
     $('viewExport').hidden = step !== 'export';
+    if ($('layoutControls')) $('layoutControls').hidden = !isStudioStep(step);
 
     for (const btn of document.querySelectorAll('.step-btn')) {
       const on = btn.dataset.step === step;
@@ -299,9 +618,13 @@
       btn.setAttribute('aria-selected', on ? 'true' : 'false');
     }
 
-    if (step === 'edit') {
+    if (isStudioStep(step)) {
+      applyStudioLayout(step);
+      updateWorkflowDotsAndStepBar();
+      if (typeof updateTransportUi === 'function') updateTransportUi();
       requestAnimationFrame(() => {
-        renderTimeline();
+        if (step !== 'grade') renderTimeline();
+        else drawMinimap();
         updateTimeDisplay();
         if (state.cameras.length > 0) {
           renderMultiviewTiles();
@@ -309,10 +632,16 @@
         }
       });
     } else if (step === 'export') {
+      updateWorkflowDotsAndStepBar();
+      if (typeof updateTransportUi === 'function') updateTransportUi();
       rebuildMasterCache(true);
       syncExportModeUI();
       updateExportSummary();
+      renderExportChecklist();
       renderExportPreview();
+    } else {
+      updateWorkflowDotsAndStepBar();
+      if (typeof updateTransportUi === 'function') updateTransportUi();
     }
   }
 
@@ -450,7 +779,7 @@
       $('transcriptPanel').hidden = false;
       renderTranscriptPanel();
       toast('Loaded audio demo + Dutch transcript — try cutting the blooper text or muting the cough!');
-      setStep('edit');
+      setStep('cut');
     }, 20);
   }
 
@@ -486,9 +815,12 @@
     redoStack.length = 0;
     updateUndoButtons();
 
-    $('stepBtn2').disabled = false;
-    $('stepBtn3').disabled = false;
+    for (const btn of document.querySelectorAll('.step-btn')) {
+      btn.disabled = false;
+      if (btn.dataset.step !== 'import') btn.title = btn.textContent.trim();
+    }
     $('saveProjBtn').disabled = false;
+    $('saveProjBtn').title = 'Save edits & settings (.podcast.json)';
 
     $('importSummary').hidden = false;
     $('summaryTitle').textContent = layoutName;
@@ -517,14 +849,14 @@
     $('mixModeMain').classList.remove('on');
     $('unusedToggleWrap').hidden = analyzed.hiddenCount === 0;
     $('showUnusedChk').checked = false;
-    $('unusedToggleLabel').textContent = 'Unused (' + analyzed.hiddenCount + ')';
+    $('unusedToggleLabel').textContent = 'Show ' + analyzed.hiddenCount + ' hidden track' + (analyzed.hiddenCount === 1 ? '' : 's');
 
     $('exportTitleInput').value = state.title;
     $('exportSubtitleInput').value = state.subtitle;
 
     refreshAutoSwitchMicMap();
     rebuildMasterCache(true);
-    if (state.step === 'edit') renderTimeline();
+    if (isStudioStep()) renderTimeline();
   }
 
   // =========================================================================
@@ -575,7 +907,7 @@
         const t = videoEl._pendingSeek; videoEl._pendingSeek = null;
         if (Math.abs(videoEl.currentTime - t) > 0.015) { try { videoEl.currentTime = t; return; } catch {} }
       }
-      if (!state.playing && state.step === 'edit') updateMulticamMonitors(false);
+      if (!state.playing && isStudioStep()) updateMulticamMonitors(false);
     });
     videoEl.playsInline = true;
     videoEl.preload = 'auto';
@@ -654,7 +986,7 @@
       }
       setImportBusy(false);
       toast('Added ' + Math.min(files.length, 5) + ' camera angle(s)');
-      if (state.step === 'edit') {
+      if (isStudioStep()) {
         renderMultiviewTiles();
         renderCamLane();
         renderVideoTracks();
@@ -721,7 +1053,7 @@
     updateMulticamVisibility();
     renderCameraImportCards();
     refreshAutoSwitchMicMap();
-    if (state.step === 'edit') { renderMultiviewTiles(); renderCamLane(); renderVideoTracks(); updateMulticamMonitors(true); }
+    if (isStudioStep()) { renderMultiviewTiles(); renderCamLane(); renderVideoTracks(); updateMulticamMonitors(true); }
   }
 
   function updateMulticamVisibility() {
@@ -960,7 +1292,7 @@
       $('transcriptPanel').hidden = false;
       renderTranscriptPanel();
       toast('Loaded 3-Cam Demo + Dutch transcript! Try Auto-Sync, text-cutting the blooper, or Auto-Switch.');
-      setStep('edit');
+      setStep('cut');
     } catch (err) {
       setImportBusy(false);
       console.error(err);
@@ -1196,7 +1528,7 @@
     cam.syncVia = res.agreed ? 'mic + camera picture agree' : (estimates.length > 1 ? 'best of mic / camera picture' : 'mic motion');
     if (!opts.skipRender) {
       renderCameraImportCards();
-      if (state.step === 'edit') {
+      if (isStudioStep()) {
         renderMultiviewTiles();
         renderVideoTracks();
         updateMulticamMonitors(true);
@@ -1217,7 +1549,7 @@
     cam.syncMethod = 'manual';
     propagateCamSyncToTakes();
     renderCameraImportCards();
-    if (state.step === 'edit') {
+    if (isStudioStep()) {
       renderMultiviewTiles();
       renderVideoTracks();
       updateMulticamMonitors(true);
@@ -1232,7 +1564,7 @@
     cam.syncMethod = 'manual';
     propagateCamSyncToTakes();
     renderCameraImportCards();
-    if (state.step === 'edit') {
+    if (isStudioStep()) {
       renderMultiviewTiles();
       renderVideoTracks();
       updateMulticamMonitors(true);
@@ -1248,7 +1580,7 @@
         if (wres && !wres.silent) {
           pushUndo();
           renderCameraImportCards();
-          if (state.step === 'edit') { renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); }
+          if (isStudioStep()) { renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); }
           propagateCamSyncToTakes();
           toast('Audio-synced ' + cam.name + ': ' + (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's (' + wres.label + ')');
           return wres;
@@ -1265,7 +1597,7 @@
         cam.syncConfidence = res.label;
         cam.syncMethod = 'audio';
         renderCameraImportCards();
-        if (state.step === 'edit') { renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); }
+        if (isStudioStep()) { renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); }
         toast('Audio-synced ' + cam.name + ': ' + (res.offsetSec >= 0 ? '+' : '') + res.offsetSec.toFixed(2) + 's (' + res.label + ')');
         return Object.assign({ method: 'audio' }, res);
       }
@@ -1326,7 +1658,7 @@
     if (silentShared.length) toast(silentShared.map(c => c.name).join(', ') + ': no usable audio in this file — synced by picture; confirm with Match Playhead (⌖) if it looks off');
     const carried = propagateCamSyncToTakes();
     renderCameraImportCards();
-    if (state.step === 'edit') {
+    if (isStudioStep()) {
       renderMultiviewTiles();
       renderVideoTracks();
       updateMulticamMonitors(true);
@@ -1740,18 +2072,18 @@
       matchBtn.title = 'Match Playhead: lock a visual frame to the current audio playhead';
       matchBtn.onclick = e => { e.stopPropagation(); openMatchPlayheadModal(cam); };
 
-      nudge.append(
-        mkBtn('-100', -0.1, 'Nudge -100 ms'),
-        mkBtn('-1f', -0.04, 'Nudge -1 frame (-40 ms)'),
-        offLbl,
-        mkBtn('+1f', 0.04, 'Nudge +1 frame (+40 ms)'),
-        mkBtn('+100', 0.1, 'Nudge +100 ms'),
-        visBtn,
-        matchBtn,
-        rstBtn,
-        chkBtn
-      );
-
+      const chip = document.createElement('button');
+      const isSynced = !!(cam.syncConfidence && cam.syncConfidence !== 'Unsynced');
+      chip.className = 'mv-offset-chip' + (isSynced ? ' synced' : '');
+      chip.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + ' s' + (isSynced ? ' ✓' : '');
+      chip.title = 'Click to nudge sync offset, Match Playhead, or Visual Sync (Alt+←/→ nudges selected camera)';
+      chip.onclick = e => {
+        e.stopPropagation();
+        state.selectedCamId = cam.id;
+        renderInspector();
+        openCamNudgePopover(cam, chip);
+      };
+      nudge.append(chip);
       tile.append(vw, nudge);
       grid.appendChild(tile);
     });
@@ -2082,7 +2414,7 @@
       refreshCaptionCues();
       updateLoudnessBadge();
       updateTimeDisplay();
-      if (state.step === 'edit') renderTranscriptPanel();
+      if (isStudioStep()) renderTranscriptPanel();
       if (state.step === 'export') { updateExportSummary(); renderExportPreview(); }
     };
     if (immediate) run();
@@ -2136,7 +2468,9 @@
     const pkStr = masterCache.outputPeakDb <= -110 ? '-∞' : masterCache.outputPeakDb.toFixed(1);
     const grStr = (masterCache.maxGainReductionDb || 0).toFixed(1);
     const lufsStr = masterCache.outputLufs <= -110 ? '-∞' : masterCache.outputLufs.toFixed(1);
-    $('lufsText').textContent = 'Peak: ' + pkStr + ' dBTP · GR: ' + grStr + ' dB · ' + lufsStr + ' LUFS';
+    const lufsFull = 'Peak: ' + pkStr + ' dBTP · GR: ' + grStr + ' dB · ' + lufsStr + ' LUFS';
+    if ($('lufsText')) $('lufsText').textContent = lufsFull;
+    if ($('dockLufsText')) $('dockLufsText').textContent = 'Peak: ' + pkStr + ' dBTP · ' + lufsStr + ' LUFS';
   }
 
   // =========================================================================
@@ -2206,6 +2540,11 @@
       const elapsed = (ctx.currentTime - playStartCtxTime) * state.playbackRate;
       const curOut = L.clamp(playStartOutTime + elapsed, 0, masterCache.duration);
       state.playheadSrc = L.mapOutputToSource(curOut, masterCache.segments);
+      if (!state.followPaused && state.followMode !== 'off') {
+        const fv = getTimelineView();
+        const nextScr = TV.computeFollowScroll(fv, state.playheadSrc, state.followMode);
+        if (nextScr !== null) setTimelineScroll(nextScr, false);
+      }
       drawAllPlayheads();
       updateTimeDisplay();
       if (state.cameras.length > 0) updateMulticamMonitors(false);
@@ -2243,7 +2582,7 @@
   }
   function updatePgmFloatVisibility() {
     const col = $('pgmCol'); if (!col || !pgmFloat.on) return;
-    col.style.display = (state.step === 'edit' && state.cameras.length > 0) ? '' : 'none';
+    col.style.display = (isStudioStep() && state.cameras.length > 0) ? '' : 'none';
   }
   function setPgmFloating(on) {
     const col = $('pgmCol'); if (!col) return false;
@@ -2424,7 +2763,7 @@
 
   function openFsPreview() {
     if (fsState.open || state.tracks.length === 0) return;
-    if (state.step !== 'edit') setStep('edit');
+    if (!isStudioStep()) setStep('cut');
     const ov = $('fsPreviewOverlay');
     fsState.open = true;
     ov.hidden = false;
@@ -2519,7 +2858,7 @@
       const tag = (e.target && e.target.tagName) || '';
       const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable);
       if (!fsState.open) {
-        if ((e.key === 'f' || e.key === 'F') && !typing && !e.metaKey && !e.ctrlKey && !e.altKey && state.step === 'edit' && state.tracks.length > 0) {
+        if ((e.key === 'f' || e.key === 'F') && !typing && !e.metaKey && !e.ctrlKey && !e.altKey && isStudioStep() && state.tracks.length > 0) {
           e.preventDefault(); openFsPreview();
         }
         return;
@@ -2585,39 +2924,50 @@
     return false;
   }
   function updateTransportUi() {
-    const bar = $('hoverTransport'); if (!bar) return;
-    const show = state.step === 'edit' && state.tracks.length > 0;
+    const bar = $('transportDock'); if (!bar) return;
+    const show = state.tracks.length > 0 && state.step !== 'import';
     bar.hidden = !show;
-    document.body.classList.toggle('has-ht', show);
     if (!show) return;
-    const want = state.playing ? 'pause' : 'play', pb = $('htPlay');
-    if (pb.dataset.state !== want) { pb.innerHTML = state.playing ? PGM_ICON_PAUSE : PGM_ICON_PLAY; pb.dataset.state = want; pb.setAttribute('aria-label', state.playing ? 'Pause' : 'Play'); }
+    const want = state.playing ? 'pause' : 'play', pb = $('playBtn');
+    if (pb && pb.dataset.state !== want) {
+      pb.innerHTML = state.playing ? PGM_ICON_PAUSE : PGM_ICON_PLAY;
+      pb.dataset.state = want;
+      pb.setAttribute('aria-label', state.playing ? 'Pause' : 'Play');
+    }
     const sp = state.playing ? state.playbackRate : state.speed;
     for (const b of bar.querySelectorAll('[data-speed]')) b.classList.toggle('on', Math.abs(Number(b.dataset.speed) - sp) < 1e-6);
-    const tk = state.takes.find(t => t.id === state.activeTakeId);
-    const lbl = tk ? (tk.label || 'Take') : 'Single take';
-    if ($('htTake').textContent !== lbl) $('htTake').textContent = lbl;
-    if (masterCache) {
+    const fb = $('followModeBtn');
+    if (fb) {
+      const on = state.followMode !== 'off';
+      fb.classList.toggle('on', on);
+      fb.setAttribute('aria-pressed', on ? 'true' : 'false');
+      if ($('followModeLbl')) {
+        $('followModeLbl').textContent = state.followMode === 'page' ? 'Follow: Page' : (state.followMode === 'smooth' ? 'Follow: Smooth' : 'Follow: Off');
+      }
+    }
+    if (masterCache && $('timeDisplay')) {
       const curOut = L.mapSourceToOutput(state.playheadSrc, masterCache.segments);
-      $('htTime').textContent = L.fmtTime(curOut, true) + ' / ' + L.fmtTime(masterCache.duration, true);
+      $('timeDisplay').textContent = L.fmtTime(curOut, true) + ' / ' + L.fmtTime(masterCache.duration, true);
     }
   }
+  function cycleFollowMode() {
+    const order = ['page', 'smooth', 'off'];
+    state.followMode = order[(order.indexOf(state.followMode) + 1) % order.length];
+    state.followPaused = false;
+    if ($('tlFollowPausedChip')) $('tlFollowPausedChip').hidden = true;
+    updateTransportUi();
+    toast('Follow playhead: ' + state.followMode);
+  }
   function initTransportBar() {
-    const bar = $('hoverTransport'); if (!bar) return;
-    try { if (localStorage.getItem('ps_ht_collapsed') === '1') bar.classList.add('collapsed'); } catch {}
-    $('htHome').onclick = seekToStart;
-    $('htBack5').onclick = () => { seekByOutputDelta(-5); updateTransportUi(); };
-    $('htFwd5').onclick = () => { seekByOutputDelta(5); updateTransportUi(); };
-    $('htBack1f').onclick = () => stepFrames(-1);
-    $('htFwd1f').onclick = () => stepFrames(1);
-    $('htPlay').onclick = togglePlay;
+    const bar = $('transportDock'); if (!bar) return;
+    if ($('htHome')) $('htHome').onclick = () => { seekToStart(); revealPlayhead(); };
+    if ($('skipBackBtn')) $('skipBackBtn').onclick = () => { seekByOutputDelta(-5); revealPlayhead(); updateTransportUi(); };
+    if ($('skipFwdBtn')) $('skipFwdBtn').onclick = () => { seekByOutputDelta(5); revealPlayhead(); updateTransportUi(); };
+    if ($('htBack1f')) $('htBack1f').onclick = () => { stepFrames(-1); revealPlayhead(); };
+    if ($('htFwd1f')) $('htFwd1f').onclick = () => { stepFrames(1); revealPlayhead(); };
+    if ($('playBtn')) $('playBtn').onclick = togglePlay;
+    if ($('followModeBtn')) $('followModeBtn').onclick = cycleFollowMode;
     for (const b of bar.querySelectorAll('[data-speed]')) b.onclick = () => setSpeed(Number(b.dataset.speed));
-    $('htCollapse').onclick = () => {
-      const c = bar.classList.toggle('collapsed');
-      $('htCollapse').setAttribute('aria-expanded', c ? 'false' : 'true');
-      try { localStorage.setItem('ps_ht_collapsed', c ? '1' : '0'); } catch {}
-    };
-    $('htCollapse').setAttribute('aria-expanded', bar.classList.contains('collapsed') ? 'false' : 'true');
     // Buttons never keep keyboard focus after a click, so Space can never "re-click" them (the old page-scroll / double-toggle bug)
     document.addEventListener('click', e => {
       const b = e.target && e.target.closest ? e.target.closest('button') : null;
@@ -2627,7 +2977,7 @@
     window.addEventListener('keydown', e => {
       if (e.code !== 'Space' && e.key !== ' ') return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (state.step !== 'edit' || (typeof fsState !== 'undefined' && fsState.open)) return;   // full-screen preview has its own (identical) handler
+      if (!isStudioStep() || (typeof fsState !== 'undefined' && fsState.open)) return;   // full-screen preview has its own (identical) handler
       if (isTypingTarget(e.target)) return;
       e.preventDefault(); e.stopPropagation();       // never scrolls the page, never clicks the focused button
       if (e.repeat) return;
@@ -2637,7 +2987,7 @@
     }, true);
     window.addEventListener('keyup', e => {
       if (e.code !== 'Space' && e.key !== ' ') return;
-      if (state.step !== 'edit' || isTypingTarget(e.target)) return;
+      if (!isStudioStep() || isTypingTarget(e.target)) return;
       e.preventDefault();                            // some browsers click a focused <button> on Space keyup
     }, true);
     updateTransportUi();
@@ -2657,85 +3007,242 @@
     if (!masterCache) { $('timeDisplay').textContent = '00:00.0 / 00:00.0'; return; }
     const curOut = L.mapSourceToOutput(state.playheadSrc, masterCache.segments);
     $('timeDisplay').textContent = L.fmtTime(curOut, true) + ' / ' + L.fmtTime(masterCache.duration, true);
-    if ($('htTime') && !$('hoverTransport').hidden) $('htTime').textContent = $('timeDisplay').textContent;
+    /* single docked transport uses #timeDisplay directly */
     const po = $('pgmTimeOverlay'); if (po) po.textContent = L.fmtTime(curOut, true);
     if (fsState.open) { fsUpdateHud(); if (!state.playing) fsShowHud(); }
   }
 
   // =========================================================================
-  // Timeline & Waveform Rendering
+  // v6.0 Virtualised Single-Scroller Timeline & Waveform Engine (fixes T1–T14)
   // =========================================================================
-  // v4.5: the timeline shows either the open take ("Fit take") or the take plus the FULL length of every camera clip ("Fit all cams").
-  // The pixel width never exceeds the canvas limit and zoom 1 always fits the whole view in the viewport.
-  let viewFreeze = null; // keeps the mapping stable while a clip is being dragged
+  let viewFreeze = null;
+  let _programmaticScroll = false;
+  let _wheelRaf = 0;
+  let _wheelAccumFactor = 1;
+  let _wheelCursorX = 0;
+  let _scrollRaf = 0;
+
+  function getTimelineViewportPx() {
+    const sc = $('tlScroller');
+    if (!sc) return 800;
+    return Math.max(200, sc.clientWidth - 184);
+  }
+
   function getTimelineView() {
     if (viewFreeze) return viewFreeze;
-    const wrap = $('rulerScroll');
-    const v = L.computeTimelineView({ duration: state.duration, cameras: state.cameras, mode: state.viewAll ? 'all' : 'take', viewportPx: wrap ? wrap.clientWidth : 800, zoom: state.zoom });
-    if (state.viewAll && state.duration > 0) {
-      // the range only grows (until Fit all is pressed again) so nudging/dragging never makes the lanes jump around
-      const r = state.viewAllRange;
-      if (r) { v.t0 = Math.min(v.t0, r.t0); v.t1 = Math.max(v.t1, r.t1); }
-      state.viewAllRange = { t0: v.t0, t1: v.t1 };
-      v.span = Math.max(0.001, v.t1 - v.t0); v.pxPerSec = v.width / v.span; v.extended = v.t0 < -1e-9 || v.t1 > state.duration + 1e-9;
-    }
+    const vp = getTimelineViewportPx();
+    const fps = (state.visual && state.visual.multicamFps) || 25;
+    const v = TV.createView({
+      duration: state.duration,
+      cameras: state.cameras,
+      mode: state.viewAll ? 'all' : 'take',
+      viewportPx: vp,
+      fps,
+      pps: state.pps,
+      scroll: state.scroll,
+    });
+    // Back-compat aliases for cam/video/caption/graphics lanes
+    v.width = Math.round(v.contentWidth);
+    v.pxPerSec = v.pps;
+    v.base = vp;
+    v.zoom = v.pps / Math.max(1e-9, v.fitPps);
+    v.maxZoom = v.maxPps / Math.max(1e-9, v.fitPps);
     return v;
   }
+
   function getTimelinePixelWidth() { return getTimelineView().width; }
   function viewSpan() { return getTimelineView().span; }
   function viewPct(t) { const v = getTimelineView(); return ((t - v.t0) / v.span) * 100; }
   function srcTimeToX(sec, width) {
     if (state.duration <= 0) return 0;
     const v = getTimelineView();
-    return L.viewTimeToX(v, sec, true) * (width / v.width);
+    const w = width || v.width;
+    return ((sec - v.t0) / v.span) * w;
   }
   function xToSrcTime(x, width) {
     if (width <= 0 || state.duration <= 0) return 0;
     const v = getTimelineView();
     return L.clamp(v.t0 + (x / width) * v.span, 0, state.duration);
   }
-  function applyTimelineZoom(z) {
-    const wrap = $('rulerScroll');
-    const v0 = getTimelineView();
-    const centerT = v0.t0 + ((wrap ? wrap.scrollLeft + wrap.clientWidth / 2 : 0) / Math.max(1, v0.width)) * v0.span;
-    state.zoom = L.clamp(z, 1, Math.max(1, v0.maxZoom));
-    if ($('zoomSlider')) $('zoomSlider').value = String(state.zoom);
-    renderTimeline();
-    const v1 = getTimelineView();
-    const x = ((state.zoom <= 1 ? v1.t0 + v1.span / 2 : centerT) - v1.t0) / v1.span * v1.width;
-    syncHorizontalScroll(state.zoom <= 1 ? 0 : Math.max(0, x - (wrap ? wrap.clientWidth : 0) / 2));
+
+  function pushViewHistory(v) {
+    state.viewHistory.push({ pps: v.pps, scroll: v.scroll, viewAll: state.viewAll });
+    if (state.viewHistory.length > 5) state.viewHistory.shift();
   }
+
+  function setTimelineScroll(nextScroll, fromUser) {
+    const v = getTimelineView();
+    const clamped = TV.clampScroll(nextScroll, v);
+    state.scroll = clamped;
+    const sc = $('tlScroller');
+    if (sc && Math.abs(sc.scrollLeft - clamped) > 0.5) {
+      _programmaticScroll = !fromUser;
+      sc.scrollLeft = clamped;
+      requestAnimationFrame(() => { _programmaticScroll = false; });
+    }
+    updateOffscreenChip();
+    drawMinimap();
+  }
+
+  function revealPlayhead() {
+    if (state.duration <= 0) return;
+    const v = getTimelineView();
+    const target = TV.computeRevealScroll(v, state.playheadSrc);
+    if (target !== null) {
+      setTimelineScroll(target, false);
+      drawAllPlayheads();
+    }
+    updateOffscreenChip();
+  }
+
+  function updateOffscreenChip() {
+    const chip = $('tlOffscreenChip');
+    if (!chip || state.duration <= 0) { if (chip) chip.hidden = true; return; }
+    const v = getTimelineView();
+    const side = TV.playheadOffscreenSide(v, state.playheadSrc);
+    if (!side) { chip.hidden = true; return; }
+    const tc = TV.formatTimecode(state.playheadSrc, state.tcFormat, v.fps, 1);
+    chip.hidden = false;
+    chip.classList.toggle('right', side === 'right');
+    chip.textContent = side === 'left' ? ('◀ ' + tc) : (tc + ' ▶');
+  }
+
+  function applyZoomFactor(factor, anchorViewportX) {
+    if (state.duration <= 0) return;
+    const v0 = getTimelineView();
+    const ax = anchorViewportX != null ? anchorViewportX : (v0.viewportPx / 2);
+    const res = TV.zoomAtAnchor(v0, factor, ax);
+    state.pps = res.view.fitsViewport ? null : res.view.pps;
+    state.scroll = res.view.scroll;
+    // Show non-blocking Fit-all hint if zooming out past fit when cameras extend beyond take (fixes T8)
+    const hint = $('tlExtendHint');
+    if (hint) {
+      const hasExt = !state.viewAll && state.cameras.some(c => (c.offsetSec + (c.duration || 0)) > state.duration + 0.5 || c.offsetSec < -0.5);
+      hint.hidden = !(res.clampedMin && hasExt);
+    }
+    renderTimeline();
+    setTimelineScroll(res.view.scroll, false);
+  }
+
+  function zoomByStep(mult) {
+    const v = getTimelineView();
+    const px = TV.timeToX(v, state.playheadSrc);
+    const anchor = (px >= 0 && px <= v.viewportPx) ? px : v.viewportPx / 2;
+    applyZoomFactor(mult, anchor);
+  }
+
+  function applyTimelineZoom(sliderOrLegacy) {
+    // Support logarithmic slider [0..1]
+    if (state.duration <= 0) return;
+    const v0 = getTimelineView();
+    const s = Number(sliderOrLegacy) || 0;
+    const nextPps = s <= 0.001 ? v0.fitPps : TV.sliderToPps(s, v0.minPps, v0.maxPps);
+    const px = TV.timeToX(v0, state.playheadSrc);
+    const anchor = (px >= 0 && px <= v0.viewportPx) ? px : v0.viewportPx / 2;
+    applyZoomFactor(nextPps / Math.max(1e-9, v0.pps), anchor);
+  }
+
+  function toggleFitTake() {
+    if (state.duration <= 0) return;
+    const v = getTimelineView();
+    if (v.fitsViewport && !state.viewAll && state.prevView) {
+      const prev = state.prevView;
+      state.prevView = null;
+      state.viewAll = !!prev.viewAll;
+      state.pps = prev.pps;
+      state.scroll = prev.scroll;
+      renderTimeline();
+      setTimelineScroll(state.scroll, false);
+      updateFitButtons();
+      return;
+    }
+    state.prevView = { pps: v.pps, scroll: v.scroll, viewAll: state.viewAll };
+    pushViewHistory(v);
+    setTimelineViewMode(false);
+  }
+
+  function zoomToSelectionOrPlayhead() {
+    if (state.duration <= 0) return;
+    const v0 = getTimelineView();
+    pushViewHistory(v0);
+    let s, e;
+    if (state.selection && state.selection.end - state.selection.start >= 0.05) {
+      s = state.selection.start; e = state.selection.end;
+    } else {
+      s = Math.max(v0.t0, state.playheadSrc - 10);
+      e = Math.min(v0.t1, state.playheadSrc + 10);
+    }
+    const next = TV.zoomToRange(v0, s, e, 0.08);
+    state.pps = next.fitsViewport ? null : next.pps;
+    state.scroll = next.scroll;
+    renderTimeline();
+    setTimelineScroll(next.scroll, false);
+  }
+
   function setTimelineViewMode(all) {
+    const v0 = getTimelineView();
+    const nextMode = all ? 'all' : 'take';
+    const next = TV.switchViewMode(v0, nextMode, state.duration, state.cameras);
     state.viewAll = !!all;
     state.viewAllRange = null;
-    state.zoom = 1;
-    if ($('zoomSlider')) $('zoomSlider').value = '1';
+    state.pps = next.fitsViewport ? null : next.pps;
+    state.scroll = next.scroll;
+    if ($('tlExtendHint')) $('tlExtendHint').hidden = true;
     renderTimeline();
-    syncHorizontalScroll(0);
+    setTimelineScroll(state.scroll, false);
     updateFitButtons();
   }
+
   function updateFitButtons() {
     const v = state.duration > 0 ? getTimelineView() : null;
-    if ($('fitTakeBtn')) $('fitTakeBtn').classList.toggle('on', !state.viewAll);
-    if ($('fitAllBtn')) { $('fitAllBtn').classList.toggle('on', !!state.viewAll); $('fitAllBtn').disabled = state.cameras.length === 0; }
-    if ($('zoomSlider') && v) $('zoomSlider').max = String(Math.max(2, Math.min(20, v.maxZoom)));
-    if ($('viewSpanInfo')) $('viewSpanInfo').textContent = v ? (state.viewAll && v.extended ? 'Showing ' + L.fmtRulerTime(v.span, 1) + ' · ' + v.pxPerSec.toFixed(v.pxPerSec < 1 ? 2 : 1) + ' px/s' : '') : '';
+    if ($('fitTakeBtn')) {
+      const on = !state.viewAll && (!v || v.fitsViewport);
+      $('fitTakeBtn').classList.toggle('on', on);
+      $('fitTakeBtn').setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    if ($('fitAllBtn')) {
+      $('fitAllBtn').classList.toggle('on', !!state.viewAll);
+      $('fitAllBtn').setAttribute('aria-pressed', state.viewAll ? 'true' : 'false');
+      $('fitAllBtn').disabled = state.cameras.length === 0;
+    }
+    if ($('zoomSlider') && v) {
+      $('zoomSlider').value = String(TV.ppsToSlider(v.pps, v.minPps, v.maxPps).toFixed(3));
+    }
+    if ($('viewSpanInfo')) {
+      if (!v) $('viewSpanInfo').textContent = '';
+      else {
+        const winSec = v.viewportPx / Math.max(1e-9, v.pps);
+        $('viewSpanInfo').textContent = (v.pps < 1 ? v.pps.toFixed(2) : Math.round(v.pps)) + ' px/s · ' + L.fmtRulerTime(winSec, winSec < 10 ? 0.5 : 1);
+      }
+    }
   }
 
   function syncHorizontalScroll(scrollLeft) {
-    if ($('rulerScroll').scrollLeft !== scrollLeft) $('rulerScroll').scrollLeft = scrollLeft;
-    if ($('camLaneScroll') && $('camLaneScroll').scrollLeft !== scrollLeft) $('camLaneScroll').scrollLeft = scrollLeft;
-    for (const el of document.querySelectorAll('.track-wave-wrap')) {
-      if (el.scrollLeft !== scrollLeft) el.scrollLeft = scrollLeft;
-    }
+    setTimelineScroll(scrollLeft, false);
+  }
+
+  function ensureTrackPyramid(trk) {
+    const peaks = state.peaksCache[trk.id];
+    if (!peaks || !peaks.length) return null;
+    const cached = state.peakPyramids[trk.id];
+    if (cached && cached._src === peaks && cached.duration === state.duration) return cached;
+    const pyr = TV.buildPeakPyramid(peaks, state.duration, false);
+    pyr._src = peaks;
+    state.peakPyramids[trk.id] = pyr;
+    return pyr;
   }
 
   function renderTimeline() {
     const container = $('tracksContainer');
+    if (!container) return;
     container.innerHTML = '';
     container.classList.toggle('trk-compact', state.trackHeight < 72);
     container.classList.toggle('trk-tight', state.trackHeight < 60);
-    const w = getTimelinePixelWidth();
+    const v = getTimelineView();
+    const w = v.width;
+    if ($('tlCanvasStage')) $('tlCanvasStage').style.minWidth = (184 + w) + 'px';
+    if ($('rulerScroll')) $('rulerScroll').style.width = w + 'px';
+
     drawRuler(w);
     if (state.cameras.length > 0) renderCamLane();
     renderVideoTracks();
@@ -2764,7 +3271,7 @@
       top.className = 'track-top';
       const nameInp = document.createElement('input');
       nameInp.type = 'text'; nameInp.className = 'track-name'; nameInp.value = trk.name;
-      nameInp.onchange = () => { pushUndo(); trk.name = nameInp.value.trim() || trk.name; refreshAutoSwitchMicMap(); };
+      nameInp.onchange = () => { pushUndo(); trk.name = nameInp.value.trim() || trk.name; refreshAutoSwitchMicMap(); renderMixerStrips(); };
       const tag = document.createElement('span');
       tag.className = 'track-tag';
       tag.textContent = trk.isMainMix ? 'REF' : (trk.isSilent ? 'SILENT' : (trk.channelCount === 2 ? 'ST' : 'MONO'));
@@ -2775,20 +3282,21 @@
       const mBtn = document.createElement('button');
       mBtn.className = 'trk-btn' + (trk.muted ? ' m-on' : '');
       mBtn.textContent = 'M'; mBtn.title = 'Mute track';
-      mBtn.onclick = () => { pushUndo(); trk.muted = !trk.muted; rebuildMasterCache(true); renderTimeline(); };
+      mBtn.onclick = () => { pushUndo(); trk.muted = !trk.muted; rebuildMasterCache(true); renderTimeline(); renderMixerStrips(); };
 
       const sBtn = document.createElement('button');
       sBtn.className = 'trk-btn' + (trk.solo ? ' s-on' : '');
       sBtn.textContent = 'S'; sBtn.title = 'Solo track';
-      sBtn.onclick = () => { pushUndo(); trk.solo = !trk.solo; rebuildMasterCache(true); renderTimeline(); };
+      sBtn.onclick = () => { pushUndo(); trk.solo = !trk.solo; rebuildMasterCache(true); renderTimeline(); renderMixerStrips(); };
 
       const aBtn = document.createElement('button');
       aBtn.className = 'trk-btn' + (trk.autoLevel ? ' a-on' : '');
       aBtn.textContent = 'Auto'; aBtn.title = 'Gentle peak-safe Auto-Level for this track';
       aBtn.onclick = () => { pushUndo(); trk.autoLevel = !trk.autoLevel; rebuildMasterCache(true); renderTimeline(); };
+
       const spBtn = document.createElement('button');
       spBtn.className = 'trk-btn trk-split'; spBtn.dataset.trackId = trk.id;
-      spBtn.textContent = '✂'; spBtn.title = 'Split THIS track at the playhead (B) — only "' + trk.name + '" is cut into two independent clips';
+      spBtn.textContent = '✂'; spBtn.title = 'Split THIS track at the playhead (B)';
       spBtn.onclick = e => { e.stopPropagation(); splitTrackAtPlayhead(trk.id); spBtn.blur(); };
       ctrls.append(mBtn, sBtn, aBtn, spBtn);
 
@@ -2801,16 +3309,16 @@
       gainLbl.textContent = (trk.gainDb >= 0 ? '+' : '') + Number(trk.gainDb).toFixed(1) + ' dB';
       gainInp.oninput = () => {
         trk.gainDb = Number(gainInp.value);
-        gainLbl.textContent = (trk.gainDb >= 0 ? '+' : '') + trk.gainDb.toFixed(1) + ' dB';
+        gainLbl.textContent = (trk.gainDb >= 0 ? '+' : '') + Number(trk.gainDb).toFixed(1) + ' dB';
         rebuildMasterCache(false);
       };
-      gainInp.onchange = () => { pushUndo(); };
+      gainInp.onchange = () => { pushUndo(); renderMixerStrips(); };
       gainRow.append(gainInp, gainLbl);
       head.append(stripe, top, ctrls, gainRow);
 
       const waveWrap = document.createElement('div');
       waveWrap.className = 'track-wave-wrap';
-      waveWrap.onscroll = () => syncHorizontalScroll(waveWrap.scrollLeft);
+      waveWrap.style.width = w + 'px';
       const cv = document.createElement('canvas');
       cv.height = state.trackHeight; cv.dataset.trackId = trk.id;
       waveWrap.appendChild(cv);
@@ -2819,7 +3327,6 @@
       waveWrap.appendChild(regChips);
       attachWaveInteractions(cv, trk.id);
 
-      // v4.0: Pro Audio Clip + Draggable Fade In / Fade Out Overlay + Remove Track
       const rmBtn = document.createElement('button');
       rmBtn.className = 'trk-btn danger';
       rmBtn.textContent = '×';
@@ -2832,136 +3339,193 @@
         if (state.peaksCache[trk.id]) deletedPeaksCache[trk.id] = state.peaksCache[trk.id];
         state.tracks = state.tracks.filter(x => x.id !== trk.id);
         delete state.buffers[trk.id];
+        delete state.peaksCache[trk.id];
+        delete state.peakPyramids[trk.id];
+        if (state.activeTrackId === trk.id) state.activeTrackId = state.tracks[0].id;
         rebuildMasterCache(true);
         renderTimeline();
-        toast('Removed audio track "' + trk.name + '"');
+        renderMixerStrips();
+        toast('Removed track "' + trk.name + '" — press ⌘Z to undo');
       };
       ctrls.appendChild(rmBtn);
-
       buildClipLayer(trk, waveWrap);
 
       row.append(head, waveWrap);
       container.appendChild(row);
       drawTrackCanvas(cv, regChips, trk, w);
     }
-    updateClipToolbar(); updateStickyOffsets();
 
     updateSelectionButtons();
-    syncHorizontalScroll($('rulerScroll').scrollLeft);
     updateFitButtons();
+    updateClipToolbar();
+    updateOffscreenChip();
+    drawMinimap();
   }
 
   function updateTrackSelectionClasses() {
     for (const row of document.querySelectorAll('.track-row')) {
       row.classList.toggle('selected', row.dataset.trackId === state.activeTrackId);
     }
-    updateSelectionButtons();
   }
 
+  // Virtualised Ruler Canvas (width <= viewport + 2*margin, never hits 30k px cap!)
   function drawRuler(w) {
     const cv = $('rulerCanvas');
+    if (!cv) return;
+    const view = getTimelineView();
+    const slice = TV.computeVirtualSlice(view, 500);
     const dpr = window.devicePixelRatio || 1, h = 32;
-    cv.style.width = w + 'px'; cv.style.height = h + 'px';
-    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    cv.style.width = slice.canvasWidth + 'px';
+    cv.style.height = h + 'px';
+    cv.style.transform = 'translateX(' + slice.startX + 'px)';
+    cv.width = Math.round(slice.canvasWidth * dpr);
+    cv.height = Math.round(h * dpr);
     const ctx = cv.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#12151c'; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#151520';
+    ctx.fillRect(0, 0, slice.canvasWidth, h);
     if (state.duration <= 0) return;
 
-    const view = getTimelineView();
-    const pxPerSec = w / view.span;
-    const step = L.chooseRulerStep(pxPerSec, 75);
-    const ticks = L.rulerTicks(Object.assign({}, view, { pxPerSec }), step, 6);
-    // v4.5: outside the open take (only visible in "Fit all cams") is shaded so the take stays easy to find
+    const toLocalX = t => (t - view.t0) * view.pps - slice.startX;
+
     if (view.extended) {
-      ctx.fillStyle = 'rgba(0,0,0,0.38)';
-      const xa = srcTimeToX(0, w), xb = srcTimeToX(state.duration, w);
-      ctx.fillRect(0, 0, xa, h); ctx.fillRect(xb, 0, w - xb, h);
-      ctx.strokeStyle = 'rgba(255,184,77,0.8)'; ctx.beginPath(); ctx.moveTo(xa + 0.5, 0); ctx.lineTo(xa + 0.5, h); ctx.moveTo(xb - 0.5, 0); ctx.lineTo(xb - 0.5, h); ctx.stroke();
+      ctx.fillStyle = 'rgba(0,0,0,0.42)';
+      const xa = toLocalX(0), xb = toLocalX(state.duration);
+      if (xa > 0) ctx.fillRect(0, 0, xa, h);
+      if (xb < slice.canvasWidth) ctx.fillRect(xb, 0, slice.canvasWidth - xb, h);
+      ctx.strokeStyle = 'rgba(255,184,77,0.8)';
+      ctx.beginPath();
+      if (xa >= 0 && xa <= slice.canvasWidth) { ctx.moveTo(xa + 0.5, 0); ctx.lineTo(xa + 0.5, h); }
+      if (xb >= 0 && xb <= slice.canvasWidth) { ctx.moveTo(xb + 0.5, 0); ctx.lineTo(xb + 0.5, h); }
+      ctx.stroke();
     }
-    ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.fillStyle = '#8b92a3';
+
+    const plan = TV.computeRulerPlan(view, slice.tStart, slice.tEnd);
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+    ctx.fillStyle = '#a8a8c0';
     ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
-    for (const t of ticks.major) {
-      const x = Math.round(srcTimeToX(t, w)) + 0.5;
-      ctx.beginPath(); ctx.moveTo(x, h - 10); ctx.lineTo(x, h); ctx.stroke();
-      ctx.fillText(L.fmtRulerTime(t, step), x + 4, 14);
+    for (const t of plan.major) {
+      const x = Math.round(toLocalX(t)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x, h - 11); ctx.lineTo(x, h); ctx.stroke();
+      ctx.fillText(TV.formatTimecode(t, state.tcFormat, view.fps, plan.step), x + 4, 14);
     }
     ctx.save();
-    ctx.strokeStyle = 'rgba(255,255,255,0.10)';
-    for (const t of ticks.minor) {
-      const x = Math.round(srcTimeToX(t, w)) + 0.5;
-      ctx.beginPath(); ctx.moveTo(x, h - 5); ctx.lineTo(x, h); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    for (const t of plan.minor) {
+      const x = Math.round(toLocalX(t)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x, h - 6); ctx.lineTo(x, h); ctx.stroke();
+    }
+    if (plan.showFrames) {
+      ctx.strokeStyle = 'rgba(106,168,255,0.28)';
+      for (const t of plan.frames) {
+        const x = Math.round(toLocalX(t)) + 0.5;
+        ctx.beginPath(); ctx.moveTo(x, h - 4); ctx.lineTo(x, h); ctx.stroke();
+      }
     }
     ctx.restore();
 
-    if (state.selection) {
-      const x0 = srcTimeToX(state.selection.start, w), x1 = srcTimeToX(state.selection.end, w);
-      ctx.fillStyle = 'rgba(106,168,255,0.28)';
+    // Time selection = translucent AMBER band + duration badge (spec §6.7)
+    const selBadge = $('tlSelBadge');
+    if (state.selection && state.selection.end - state.selection.start >= 0.03) {
+      const x0 = toLocalX(state.selection.start), x1 = toLocalX(state.selection.end);
+      ctx.fillStyle = 'rgba(255, 184, 77, 0.28)';
       ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+      ctx.strokeStyle = '#ffb84d';
+      ctx.beginPath(); ctx.moveTo(x0 + 0.5, 0); ctx.lineTo(x0 + 0.5, h); ctx.moveTo(x1 + 0.5, 0); ctx.lineTo(x1 + 0.5, h); ctx.stroke();
+      if (selBadge) {
+        selBadge.hidden = false;
+        selBadge.textContent = (state.selection.end - state.selection.start).toFixed(1) + 's';
+        selBadge.style.left = (((state.selection.start + state.selection.end) / 2 - view.t0) * view.pps) + 'px';
+      }
+    } else if (selBadge) {
+      selBadge.hidden = true;
     }
 
     ctx.strokeStyle = '#ffb84d'; ctx.setLineDash([3, 3]);
     for (const sp of state.splitPoints) {
-      const x = srcTimeToX(sp, w);
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+      const x = toLocalX(sp);
+      if (x >= -2 && x <= slice.canvasWidth + 2) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
     }
     ctx.setLineDash([]);
 
     const chips = $('cutChips');
-    chips.innerHTML = '';
-    const cutPill = $('cutCountPill');
-    cutPill.hidden = state.cuts.length === 0;
-    cutPill.textContent = state.cuts.length + (state.cuts.length === 1 ? ' cut' : ' cuts');
-
-    for (const c of state.cuts) {
-      const x0 = srcTimeToX(c.start, w), x1 = srcTimeToX(c.end, w);
-      const chip = document.createElement('div');
-      chip.className = 'cut-chip';
-      chip.style.left = x0 + 'px';
-      chip.style.width = Math.max(28, x1 - x0) + 'px';
-      chip.title = 'Removed ' + (c.end - c.start).toFixed(1) + 's — click to restore';
-      chip.textContent = '✂ ' + (c.end - c.start).toFixed(1) + 's ×';
-      chip.onclick = e => {
-        e.stopPropagation();
-        pushUndo();
-        state.cuts = state.cuts.filter(k => k.id !== c.id);
-        rebuildMasterCache(true);
-        renderTimeline();
-        toast('Restored cut region');
-      };
-      chips.appendChild(chip);
+    if (chips) {
+      chips.innerHTML = '';
+      const cutPill = $('cutCountPill');
+      if (cutPill) {
+        cutPill.hidden = state.cuts.length === 0;
+        cutPill.textContent = state.cuts.length + (state.cuts.length === 1 ? ' cut' : ' cuts');
+      }
+      for (const c of state.cuts) {
+        const x0 = TV.timeToContentX(view, c.start), x1 = TV.timeToContentX(view, c.end);
+        const chip = document.createElement('div');
+        chip.className = 'cut-chip';
+        chip.style.left = x0 + 'px';
+        chip.style.width = Math.max(28, x1 - x0) + 'px';
+        chip.title = 'Removed ' + (c.end - c.start).toFixed(1) + 's — click to restore';
+        chip.textContent = '✂ ' + (c.end - c.start).toFixed(1) + 's ×';
+        chip.onclick = e => {
+          e.stopPropagation();
+          pushUndo();
+          state.cuts = state.cuts.filter(k => k.id !== c.id);
+          rebuildMasterCache(true);
+          renderTimeline();
+          toast('Restored cut region');
+        };
+        chips.appendChild(chip);
+      }
     }
 
-    const px = srcTimeToX(state.playheadSrc, w);
-    ctx.fillStyle = '#60a5fa';
-    ctx.beginPath(); ctx.moveTo(px - 6, 0); ctx.lineTo(px + 6, 0); ctx.lineTo(px, 10); ctx.closePath(); ctx.fill();
-    ctx.save(); ctx.strokeStyle = 'rgba(96,165,250,0.95)'; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(px + 0.5, 8); ctx.lineTo(px + 0.5, h); ctx.stroke(); ctx.restore();
+    // Playhead = 2 px WHITE line + white triangle handle (spec §6.7)
+    const px = toLocalX(state.playheadSrc);
+    if (px >= -10 && px <= slice.canvasWidth + 10) {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.moveTo(px - 6, 0); ctx.lineTo(px + 6, 0); ctx.lineTo(px, 10); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(px, 9); ctx.lineTo(px, h); ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+    if ($('tlTcFmtBadge')) $('tlTcFmtBadge').textContent = state.tcFormat;
   }
 
+  // Virtualised Audio Track Canvas (uses Peak Pyramid, never hits 30k px cap!)
   function drawTrackCanvas(cv, regChips, trk, w) {
-    const dpr = window.devicePixelRatio || 1, h = state.workspaceMode === 'multicam' ? 84 : state.trackHeight;
-    cv.style.width = w + 'px'; cv.style.height = h + 'px';
-    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    const view = getTimelineView();
+    const slice = TV.computeVirtualSlice(view, 500);
+    const dpr = window.devicePixelRatio || 1, h = state.trackHeight;
+    cv.style.width = slice.canvasWidth + 'px';
+    cv.style.height = h + 'px';
+    cv.style.transform = 'translateX(' + slice.startX + 'px)';
+    cv.width = Math.round(slice.canvasWidth * dpr);
+    cv.height = Math.round(h * dpr);
     const ctx = cv.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    ctx.fillStyle = '#0c0e13'; ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)'; ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+    ctx.fillStyle = '#0c0e14';
+    ctx.fillRect(0, 0, slice.canvasWidth, h);
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(slice.canvasWidth, h / 2); ctx.stroke();
 
-    const peaks = state.peaksCache[trk.id];
-    if (peaks && peaks.length > 0) {
-      ctx.fillStyle = trk.color; ctx.globalAlpha = 0.85;
+    const toLocalX = t => (t - view.t0) * view.pps - slice.startX;
+    const pyr = ensureTrackPyramid(trk);
+    const lvl = pyr ? TV.pickPyramidLevel(pyr, view.pps) : null;
+    const peaks = lvl ? lvl.peaks : state.peaksCache[trk.id];
+
+    if (peaks && peaks.length > 0 && state.duration > 0) {
+      ctx.fillStyle = trk.color;
+      ctx.globalAlpha = 0.88;
       const mid = h / 2, maxAmp = h * 0.43;
-      const wv = getTimelineView();
       const dur = Math.max(0.001, state.duration);
       const clipsArr = Array.isArray(trk.clips) && trk.clips.length ? trk.clips : null;
-      for (let x = 0; x < w; x++) {
-        const tA = wv.t0 + (x / w) * wv.span, tB = wv.t0 + ((x + 1) / w) * wv.span;
-        if (tB < 0 || tA > dur) continue;   // outside the take ("Fit all cams")
+      const invPps = 1 / Math.max(1e-9, view.pps);
+      for (let lx = 0; lx < slice.canvasWidth; lx++) {
+        const cx = slice.startX + lx;
+        const tA = view.t0 + cx * invPps;
+        const tB = tA + invPps;
+        if (tB < 0 || tA > dur) continue;
         let sA = tA, sB = tB, g = 1;
-        if (clipsArr) {      // v5.0: draw the waveform of each clip (moved / trimmed / faded), silence in gaps
-          const tm = (tA + tB) / 2, c = L.clipAtTime(clipsArr, tm);
+        if (clipsArr) {
+          const tm = (tA + tB) * 0.5, c = L.clipAtTime(clipsArr, tm);
           if (!c) continue;
           sA = tA - c.start + c.srcStart; sB = tB - c.start + c.srcStart;
           if (sB < 0 || sA > dur) continue;
@@ -2973,35 +3537,42 @@
         let mx = 0;
         for (let b = b0; b < b1 && b < peaks.length; b++) if (peaks[b] > mx) mx = peaks[b];
         const barH = Math.max(1, mx * maxAmp * g);
-        ctx.fillRect(x, mid - barH, 1, barH * 2);
+        ctx.fillRect(lx, mid - barH, 1, barH * 2);
       }
       ctx.globalAlpha = 1;
     }
 
-    if (Array.isArray(trk.clips) && trk.clips.length && state.duration > 0) {   // v5.0: gaps between / after clips are silent — hatch them
+    if (Array.isArray(trk.clips) && trk.clips.length && state.duration > 0) {
       const sorted = trk.clips.slice().sort((a, b) => a.start - b.start);
       let cur = 0; const gaps = [];
       for (const c of sorted) { if (c.start > cur + 0.01) gaps.push([cur, c.start]); cur = Math.max(cur, c.start + c.duration); }
       if (cur < state.duration - 0.01) gaps.push([cur, state.duration]);
-      ctx.fillStyle = 'rgba(0,0,0,0.5)';
-      for (const [g0, g1] of gaps) { const xa = srcTimeToX(g0, w), xb = srcTimeToX(g1, w); ctx.fillRect(xa, 0, Math.max(1, xb - xa), h); }
+      ctx.fillStyle = 'rgba(0,0,0,0.52)';
+      for (const [g0, g1] of gaps) {
+        const xa = toLocalX(g0), xb = toLocalX(g1);
+        if (xb >= 0 && xa <= slice.canvasWidth) ctx.fillRect(xa, 0, Math.max(1, xb - xa), h);
+      }
     }
 
-    if (getTimelineView().extended) {   // shade everything outside the open take
-      ctx.fillStyle = 'rgba(0,0,0,0.38)';
-      const xa = srcTimeToX(0, w), xb = srcTimeToX(state.duration, w);
-      ctx.fillRect(0, 0, xa, h); ctx.fillRect(xb, 0, w - xb, h);
+    if (view.extended) {
+      ctx.fillStyle = 'rgba(0,0,0,0.42)';
+      const xa = toLocalX(0), xb = toLocalX(state.duration);
+      if (xa > 0) ctx.fillRect(0, 0, xa, h);
+      if (xb < slice.canvasWidth) ctx.fillRect(xb, 0, slice.canvasWidth - xb, h);
     }
+
     regChips.innerHTML = '';
     for (const r of (trk.regions || [])) {
-      const x0 = srcTimeToX(r.start, w), x1 = srcTimeToX(r.end, w);
-      ctx.fillStyle = r.depthDb <= -30 ? 'rgba(255, 184, 77, 0.28)' : 'rgba(182, 124, 255, 0.28)';
-      ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
-      ctx.strokeStyle = r.depthDb <= -30 ? '#ffb84d' : '#b67cff';
-      ctx.strokeRect(x0 + 0.5, 0.5, Math.max(2, x1 - x0) - 1, h - 1);
+      const lx0 = toLocalX(r.start), lx1 = toLocalX(r.end);
+      if (lx1 >= 0 && lx0 <= slice.canvasWidth) {
+        ctx.fillStyle = r.depthDb <= -30 ? 'rgba(255, 184, 77, 0.24)' : 'rgba(182, 124, 255, 0.24)';
+        ctx.fillRect(lx0, 0, Math.max(2, lx1 - lx0), h);
+        ctx.strokeStyle = r.depthDb <= -30 ? '#ffb84d' : '#b67cff';
+        ctx.strokeRect(lx0 + 0.5, 0.5, Math.max(2, lx1 - lx0) - 1, h - 1);
+      }
       const chip = document.createElement('div');
       chip.className = 'reg-chip';
-      chip.style.left = (x0 + 2) + 'px';
+      chip.style.left = (TV.timeToContentX(view, r.start) + 2) + 'px';
       chip.textContent = '🔇 ' + r.depthDb + ' dB ×';
       chip.onclick = e => {
         e.stopPropagation();
@@ -3015,87 +3586,351 @@
     }
 
     for (const c of state.cuts) {
-      const x0 = srcTimeToX(c.start, w), x1 = srcTimeToX(c.end, w);
-      ctx.fillStyle = 'rgba(255, 80, 80, 0.28)';
+      const x0 = toLocalX(c.start), x1 = toLocalX(c.end);
+      if (x1 < 0 || x0 > slice.canvasWidth) continue;
+      ctx.fillStyle = 'rgba(255, 80, 80, 0.26)';
       ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
-      ctx.strokeStyle = 'rgba(255, 107, 107, 0.8)';
+      ctx.strokeStyle = 'rgba(255, 107, 107, 0.85)';
       ctx.beginPath(); ctx.moveTo(x0, 0); ctx.lineTo(x0, h); ctx.moveTo(x1, 0); ctx.lineTo(x1, h); ctx.stroke();
     }
 
     ctx.strokeStyle = 'rgba(255, 184, 77, 0.7)'; ctx.setLineDash([4, 4]);
     for (const sp of state.splitPoints) {
-      const x = srcTimeToX(sp, w);
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+      const x = toLocalX(sp);
+      if (x >= -2 && x <= slice.canvasWidth + 2) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
     }
     ctx.setLineDash([]);
 
-    if (state.selection) {
-      const x0 = srcTimeToX(state.selection.start, w), x1 = srcTimeToX(state.selection.end, w);
-      const isThis = !state.selection.trackId || state.selection.trackId === trk.id;
-      ctx.fillStyle = isThis ? 'rgba(106, 168, 255, 0.30)' : 'rgba(106, 168, 255, 0.12)';
-      ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
-      ctx.strokeStyle = '#6aa8ff';
-      ctx.strokeRect(x0 + 0.5, 0.5, Math.max(2, x1 - x0) - 1, h - 1);
+    // Time selection = translucent AMBER (spec §6.7)
+    if (state.selection && state.selection.end - state.selection.start >= 0.03) {
+      const x0 = toLocalX(state.selection.start), x1 = toLocalX(state.selection.end);
+      if (x1 >= 0 && x0 <= slice.canvasWidth) {
+        const isThis = !state.selection.trackId || state.selection.trackId === trk.id;
+        ctx.fillStyle = isThis ? 'rgba(255, 184, 77, 0.28)' : 'rgba(255, 184, 77, 0.12)';
+        ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+        ctx.strokeStyle = '#ffb84d';
+        ctx.strokeRect(x0 + 0.5, 0.5, Math.max(2, x1 - x0) - 1, h - 1);
+      }
     }
 
-    const px = srcTimeToX(state.playheadSrc, w);
-    ctx.strokeStyle = '#60a5fa'; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
-    ctx.lineWidth = 1;
+    // Playhead = 2 px WHITE line (spec §6.7)
+    const px = toLocalX(state.playheadSrc);
+    if (px >= -2 && px <= slice.canvasWidth + 2) {
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
+      ctx.lineWidth = 1;
+    }
   }
 
   function drawAllPlayheads() {
     const w = getTimelinePixelWidth();
-    drawRuler(w);
-    const visibleTracks = state.tracks.filter(t => state.showUnused || !t.hidden);
-    for (const trk of visibleTracks) {
-      const row = document.querySelector('.track-row[data-track-id="' + trk.id + '"]');
-      if (!row) continue;
-      const cv = row.querySelector('canvas'), chips = row.querySelector('.reg-chips');
-      if (cv && chips) drawTrackCanvas(cv, chips, trk, w);
+    if (state.step !== 'grade') {
+      drawRuler(w);
+      const visibleTracks = state.tracks.filter(t => state.showUnused || !t.hidden);
+      for (const trk of visibleTracks) {
+        const row = document.querySelector('.track-row[data-track-id="' + trk.id + '"]');
+        if (!row) continue;
+        const cv = row.querySelector('canvas'), chips = row.querySelector('.reg-chips');
+        if (cv && chips) drawTrackCanvas(cv, chips, trk, w);
+      }
     }
+    updateOffscreenChip();
+    drawMinimap();
   }
 
-  function attachWaveInteractions(cv, trackId) {
-    let dragging = false, anchorSec = 0;
+  // Overview Minimap (28px, spec §6.4 — shared by Timeline and Step 4 Grade Navigator!)
+  function drawMinimapToCanvas(cv) {
+    if (!cv || state.duration <= 0) return;
+    const rect = cv.getBoundingClientRect();
+    const w = Math.max(120, Math.round(rect.width || 600));
+    const h = 28;
+    const dpr = window.devicePixelRatio || 1;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    }
+    const ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0e0f17';
+    ctx.fillRect(0, 0, w, h);
+
+    const view = getTimelineView();
+    // Summed waveform from first visible track with peaks
+    const refTrk = state.tracks.find(t => !t.hidden && state.peaksCache[t.id]) || state.tracks[0];
+    const peaks = refTrk ? state.peaksCache[refTrk.id] : null;
+    if (peaks && peaks.length > 0) {
+      ctx.fillStyle = 'rgba(130, 152, 195, 0.52)';
+      const mid = h / 2, amp = h * 0.4;
+      for (let x = 0; x < w; x++) {
+        const t = TV.minimapXToTime(view, x, w);
+        if (t < 0 || t > state.duration) continue;
+        const idx = Math.min(peaks.length - 1, Math.max(0, Math.floor((t / state.duration) * peaks.length)));
+        const bh = Math.max(1, peaks[idx] * amp);
+        ctx.fillRect(x, mid - bh, 1, bh * 2);
+      }
+    }
+    // Cut markers
+    ctx.fillStyle = 'rgba(255, 107, 107, 0.42)';
+    for (const c of state.cuts) {
+      const x0 = TV.minimapTimeToX(view, c.start, w), x1 = TV.minimapTimeToX(view, c.end, w);
+      ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+    }
+    // Camera cut ticks
+    ctx.fillStyle = 'rgba(106, 168, 255, 0.55)';
+    for (const cc of state.cameraCuts) {
+      const x = TV.minimapTimeToX(view, cc.start, w);
+      ctx.fillRect(x, 0, 1.5, 6);
+    }
+    // Selection (amber)
+    if (state.selection && state.selection.end - state.selection.start >= 0.03) {
+      const x0 = TV.minimapTimeToX(view, state.selection.start, w);
+      const x1 = TV.minimapTimeToX(view, state.selection.end, w);
+      ctx.fillStyle = 'rgba(255, 184, 77, 0.45)';
+      ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+    }
+    // Viewport rectangle (blue outline + left/right handles)
+    const vr = TV.minimapViewportRect(view, w);
+    ctx.fillStyle = 'rgba(47, 111, 224, 0.18)';
+    ctx.fillRect(vr.x, 1, vr.width, h - 2);
+    ctx.strokeStyle = '#6aa8ff';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(vr.x + 1, 1, Math.max(6, vr.width - 2), h - 2);
+    ctx.fillStyle = '#6aa8ff';
+    ctx.fillRect(vr.x, 6, 3, h - 12);
+    ctx.fillRect(vr.x + vr.width - 3, 6, 3, h - 12);
+
+    // Playhead (white)
+    const px = TV.minimapTimeToX(view, state.playheadSrc, w);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(px - 1, 0, 2, h);
+  }
+
+  function drawMinimap() {
+    if ($('tlMinimapCanvas') && !$('tlMinimapCanvas').closest('[hidden]')) drawMinimapToCanvas($('tlMinimapCanvas'));
+    if ($('gradeMinimapCanvas') && !$('gradeMinimapDock').hidden) drawMinimapToCanvas($('gradeMinimapCanvas'));
+  }
+
+  function initMinimapInteractions(cv, isGradeNav) {
+    if (!cv) return;
+    let mode = null; // 'pan' | 'left' | 'right' | 'scrub'
+    let dragStartX = 0, startT0 = 0, startT1 = 0;
+
+    cv.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || state.duration <= 0) return;
+      const rect = cv.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const view = getTimelineView();
+      if (isGradeNav) {
+        mode = 'scrub';
+        state.playheadSrc = L.clamp(TV.minimapXToTime(view, x, rect.width), 0, state.duration);
+        drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true);
+        cv.setPointerCapture(e.pointerId);
+        return;
+      }
+      const vr = TV.minimapViewportRect(view, rect.width);
+      dragStartX = x; startT0 = vr.t0; startT1 = vr.t1;
+      if (Math.abs(x - vr.x) <= 7) mode = 'left';
+      else if (Math.abs(x - (vr.x + vr.width)) <= 7) mode = 'right';
+      else if (x >= vr.x && x <= vr.x + vr.width) mode = 'pan';
+      else {
+        // Click outside viewport -> recenter there
+        const tClick = TV.minimapXToTime(view, x, rect.width);
+        const nextScr = (tClick - view.t0) * view.pps - view.viewportPx / 2;
+        setTimelineScroll(nextScr, true);
+        drawAllPlayheads();
+        mode = 'pan';
+        const vr2 = TV.minimapViewportRect(getTimelineView(), rect.width);
+        startT0 = vr2.t0; startT1 = vr2.t1; dragStartX = x;
+      }
+      cv.setPointerCapture(e.pointerId);
+    });
+
+    cv.addEventListener('pointermove', e => {
+      if (state.duration <= 0) return;
+      const rect = cv.getBoundingClientRect();
+      const x = L.clamp(e.clientX - rect.left, 0, rect.width);
+      const view = getTimelineView();
+      const tip = $('tlMinimapTip');
+      if (tip && !isGradeNav) {
+        const vr = TV.minimapViewportRect(view, rect.width);
+        tip.hidden = false;
+        tip.textContent = L.fmtRulerTime(vr.t0, 1) + ' – ' + L.fmtRulerTime(vr.t1, 1) + ' (' + L.fmtRulerTime(vr.t1 - vr.t0, 1) + ' of ' + L.fmtRulerTime(view.span, 1) + ')';
+      }
+      if (!mode) return;
+      if (mode === 'scrub') {
+        state.playheadSrc = L.clamp(TV.minimapXToTime(view, x, rect.width), 0, state.duration);
+        drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true);
+        return;
+      }
+      const dt = ((x - dragStartX) / Math.max(1, rect.width)) * view.span;
+      if (mode === 'pan') {
+        const nextScr = (startT0 + dt - view.t0) * view.pps;
+        setTimelineScroll(nextScr, true);
+        drawAllPlayheads();
+      } else if (mode === 'left') {
+        const nt0 = L.clamp(startT0 + dt, view.t0, startT1 - 0.5);
+        const next = TV.zoomToRange(view, nt0, startT1, 0);
+        state.pps = next.fitsViewport ? null : next.pps;
+        state.scroll = next.scroll;
+        renderTimeline();
+        setTimelineScroll(next.scroll, true);
+      } else if (mode === 'right') {
+        const nt1 = L.clamp(startT1 + dt, startT0 + 0.5, view.t1);
+        const next = TV.zoomToRange(view, startT0, nt1, 0);
+        state.pps = next.fitsViewport ? null : next.pps;
+        state.scroll = next.scroll;
+        renderTimeline();
+        setTimelineScroll(next.scroll, true);
+      }
+    });
+
+    cv.addEventListener('pointerup', () => { mode = null; });
+    cv.addEventListener('pointerleave', () => { if ($('tlMinimapTip') && !mode) $('tlMinimapTip').hidden = true; });
+    cv.addEventListener('dblclick', () => { if (!isGradeNav) toggleFitTake(); });
+  }
+
+  // Ruler Scrubbing (spec §6.6: pointer-down/drag on ruler ALWAYS scrubs playhead, NEVER makes a selection!)
+  function attachRulerInteractions(cv) {
+    if (!cv) return;
+    let scrubbing = false, lastClientX = 0, edgeRaf = 0, lastTs = 0;
+    const scrubAtClientX = clientX => {
+      const sc = $('tlScroller');
+      if (!sc || state.duration <= 0) return;
+      const scRect = sc.getBoundingClientRect();
+      const vpX = clientX - scRect.left - 184;
+      const view = getTimelineView();
+      const rawT = TV.xToTime(view, vpX);
+      if (rawT < 0) {
+        state.playheadSrc = 0;
+        toast('Before take start (00:00)');
+      } else {
+        state.playheadSrc = L.clamp(rawT, 0, state.duration);
+      }
+      const flag = $('tlPlayheadFlag');
+      if (flag) {
+        flag.hidden = false;
+        flag.textContent = TV.formatTimecode(state.playheadSrc, state.tcFormat, view.fps, 0.1);
+        flag.style.left = TV.timeToContentX(view, state.playheadSrc) + 'px';
+      }
+      if (state.playing) startPlayback(state.playbackRate);
+      else { drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); }
+    };
+    const edgeLoop = ts => {
+      if (!scrubbing) { edgeRaf = 0; return; }
+      const sc = $('tlScroller');
+      const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0.016;
+      lastTs = ts;
+      if (sc) {
+        const scRect = sc.getBoundingClientRect();
+        const vpX = lastClientX - scRect.left - 184;
+        const vel = TV.computeEdgeAutoScroll(vpX, getTimelineViewportPx(), 40);
+        if (Math.abs(vel) > 1) {
+          setTimelineScroll(state.scroll + vel * dt, true);
+          scrubAtClientX(lastClientX);
+        }
+      }
+      edgeRaf = requestAnimationFrame(edgeLoop);
+    };
     cv.addEventListener('pointerdown', e => {
       if (e.button !== 0) return;
-      const rect = cv.getBoundingClientRect();
-      anchorSec = xToSrcTime(e.clientX - rect.left, rect.width);
-      dragging = true;
+      scrubbing = true; lastClientX = e.clientX; lastTs = 0;
+      cv.setPointerCapture(e.pointerId);
+      scrubAtClientX(e.clientX);
+      if (!edgeRaf) edgeRaf = requestAnimationFrame(edgeLoop);
+    });
+    cv.addEventListener('pointermove', e => {
+      if (!scrubbing) return;
+      lastClientX = e.clientX;
+      scrubAtClientX(e.clientX);
+    });
+    cv.addEventListener('pointerup', () => {
+      scrubbing = false;
+      if ($('tlPlayheadFlag')) $('tlPlayheadFlag').hidden = true;
+    });
+    cv.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      const menu = $('rulerCtxMenu');
+      if (!menu) return;
+      for (const b of menu.querySelectorAll('[data-tcfmt]')) b.classList.toggle('on', b.dataset.tcfmt === state.tcFormat);
+      menu.style.left = Math.min(window.innerWidth - 190, e.clientX) + 'px';
+      menu.style.top = Math.min(window.innerHeight - 110, e.clientY) + 'px';
+      menu.hidden = false;
+    });
+  }
+
+  // Lane interactions: click = place playhead + select clip; drag = range selection WITHOUT moving playhead (fixes T5, T6, T7!)
+  function attachWaveInteractions(cv, trackId) {
+    let dragging = false, anchorSec = 0, lastClientX = 0, edgeRaf = 0, lastTs = 0, didDrag = false;
+    const clientXToRawTime = clientX => {
+      const sc = $('tlScroller');
+      if (!sc) return 0;
+      const scRect = sc.getBoundingClientRect();
+      const vpX = clientX - scRect.left - 184;
+      return TV.xToTime(getTimelineView(), vpX);
+    };
+    const updateSelFromClientX = clientX => {
+      const raw = clientXToRawTime(clientX);
+      const sec = L.clamp(raw, 0, state.duration);
+      if (Math.abs(sec - anchorSec) > 0.04) {
+        didDrag = true;
+        state.selection = { start: Math.min(anchorSec, sec), end: Math.max(anchorSec, sec), trackId: trackId || null };
+        updateSelectionButtons();
+        drawAllPlayheads();
+      }
+    };
+    const edgeLoop = ts => {
+      if (!dragging) { edgeRaf = 0; return; }
+      const sc = $('tlScroller');
+      const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0.016;
+      lastTs = ts;
+      if (sc) {
+        const scRect = sc.getBoundingClientRect();
+        const vpX = lastClientX - scRect.left - 184;
+        const vel = TV.computeEdgeAutoScroll(vpX, getTimelineViewportPx(), 40);
+        if (Math.abs(vel) > 1) {
+          setTimelineScroll(state.scroll + vel * dt, true);
+          updateSelFromClientX(lastClientX);
+        }
+      }
+      edgeRaf = requestAnimationFrame(edgeLoop);
+    };
+    cv.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      const raw = clientXToRawTime(e.clientX);
+      if (raw < 0) {
+        toast('Before take start (00:00) — only cameras exist here');
+        return;
+      }
+      anchorSec = L.clamp(raw, 0, state.duration);
+      dragging = true; didDrag = false; lastClientX = e.clientX; lastTs = 0;
       if (trackId) { state.activeTrackId = trackId; updateTrackSelectionClasses(); }
       cv.setPointerCapture(e.pointerId);
+      if (!edgeRaf) edgeRaf = requestAnimationFrame(edgeLoop);
     });
     cv.addEventListener('pointermove', e => {
       if (!dragging) return;
-      const rect = cv.getBoundingClientRect();
-      const sec = xToSrcTime(L.clamp(e.clientX - rect.left, 0, rect.width), rect.width);
-      if (Math.abs(sec - anchorSec) > 0.04) {
+      lastClientX = e.clientX;
+      updateSelFromClientX(e.clientX);
+    });
+    cv.addEventListener('pointerup', e => {
+      if (!dragging) return;
+      dragging = false;
+      const sec = L.clamp(clientXToRawTime(e.clientX), 0, state.duration);
+      if (!didDrag && Math.abs(sec - anchorSec) <= 0.04) {
+        state.playheadSrc = sec;
+        if (trackId) selectClipAtTime(trackId, sec);
+        renderInspector();
+        if (state.playing) startPlayback(state.playbackRate);
+        else { drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); }
+      } else {
+        // Range select: DO NOT move playhead (spec §6.6 / T6)!
         state.selection = { start: Math.min(anchorSec, sec), end: Math.max(anchorSec, sec), trackId: trackId || null };
         updateSelectionButtons();
         drawAllPlayheads();
       }
     });
-    cv.addEventListener('pointerup', e => {
-      if (!dragging) return;
-      dragging = false;
-      const rect = cv.getBoundingClientRect();
-      const sec = xToSrcTime(L.clamp(e.clientX - rect.left, 0, rect.width), rect.width);
-      if (Math.abs(sec - anchorSec) <= 0.04) {
-        state.playheadSrc = sec;
-        if (trackId) selectClipAtTime(trackId, sec);
-        if (state.playing) startPlayback(state.playbackRate);
-        else { drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); }
-      } else {
-        state.selection = { start: Math.min(anchorSec, sec), end: Math.max(anchorSec, sec), trackId: trackId || null };
-        state.playheadSrc = state.selection.start;
-        updateSelectionButtons(); drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true);
-      }
-    });
     cv.addEventListener('dblclick', e => {
       if (state.splitPoints.length === 0) return;
-      const rect = cv.getBoundingClientRect();
-      const sec = xToSrcTime(e.clientX - rect.left, rect.width);
+      const sec = L.clamp(clientXToRawTime(e.clientX), 0, state.duration);
       const pts = [0, ...state.splitPoints.slice().sort((a, b) => a - b), state.duration];
       for (let i = 0; i < pts.length - 1; i++) {
         if (sec >= pts[i] && sec <= pts[i + 1]) {
@@ -3104,6 +3939,99 @@
         }
       }
     });
+  }
+
+  // Camera Nudge Popover (spec §5.3)
+  let _nudgeCamId = null;
+  function openCamNudgePopover(cam, anchorEl) {
+    const pop = $('camNudgePopover');
+    if (!pop || !cam) return;
+    _nudgeCamId = cam.id;
+    $('cnpTitle').textContent = cam.name;
+    const syncVal = () => { $('cnpVal').textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + ' s'; };
+    syncVal();
+    const doNudge = delta => {
+      pushUndo();
+      cam.offsetSec = Math.round((cam.offsetSec + delta) * 1000) / 1000;
+      cam.syncConfidence = 'Manual';
+      cam.syncMethod = 'manual';
+      syncVal();
+      renderMultiviewTiles();
+      renderVideoTracks();
+      renderCameraImportCards();
+      updateMulticamMonitors(true);
+      renderInspector();
+    };
+    $('cnpM100').onclick = () => doNudge(-0.1);
+    $('cnpM1f').onclick = () => doNudge(-0.04);
+    $('cnpP1f').onclick = () => doNudge(0.04);
+    $('cnpP100').onclick = () => doNudge(0.1);
+    $('cnpMatchBtn').onclick = () => { closeCamNudgePopover(); openMatchPlayheadModal(cam); };
+    $('cnpVisualBtn').onclick = () => { closeCamNudgePopover(); visualSyncCamera(cam); };
+    $('cnpHideBtn').onclick = () => {
+      pushUndo(); cam.hidden = !cam.hidden;
+      closeCamNudgePopover();
+      renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true);
+    };
+    $('cnpClose').onclick = closeCamNudgePopover;
+
+    const r = anchorEl ? anchorEl.getBoundingClientRect() : { left: 200, bottom: 200 };
+    pop.style.left = Math.min(window.innerWidth - 310, Math.max(12, r.left)) + 'px';
+    pop.style.top = Math.min(window.innerHeight - 170, r.bottom + 6) + 'px';
+    pop.hidden = false;
+  }
+  function closeCamNudgePopover() {
+    if ($('camNudgePopover')) $('camNudgePopover').hidden = true;
+    _nudgeCamId = null;
+  }
+
+  // Contextual Inspector (spec §3.3 & §5.3)
+  function renderInspector() {
+    const empty = $('inspEmpty');
+    const camSec = $('inspCamSection');
+    const cam = state.cameras.find(c => c.id === state.selectedCamId);
+    if (camSec) {
+      camSec.hidden = !cam;
+      if (cam) {
+        if ($('inspCamLabel')) $('inspCamLabel').textContent = cam.name + ' · offset ' + (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + ' s';
+        const host = $('inspCamControls');
+        if (host) {
+          host.innerHTML = '';
+          const row = document.createElement('div');
+          row.className = 'insp-row';
+          const mk = (lbl, d) => {
+            const b = document.createElement('button');
+            b.className = 'btn-secondary btn-xs'; b.textContent = lbl;
+            b.onclick = () => {
+              pushUndo();
+              cam.offsetSec = Math.round((cam.offsetSec + d) * 1000) / 1000;
+              cam.syncConfidence = 'Manual';
+              renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); renderInspector();
+            };
+            return b;
+          };
+          row.append(mk('−100ms', -0.1), mk('−1f', -0.04), mk('+1f', 0.04), mk('+100ms', 0.1));
+          const row2 = document.createElement('div');
+          row2.className = 'insp-row';
+          const mb = document.createElement('button');
+          mb.className = 'btn-secondary btn-xs'; mb.textContent = 'Match Playhead…';
+          mb.onclick = () => openMatchPlayheadModal(cam);
+          row2.append(mb);
+          host.append(row, row2);
+        }
+      }
+    }
+    const clipInfo = $('inspClipLabel');
+    if (clipInfo) {
+      if (state.selectedClip && state.selectedClip.kind === 'audio') {
+        const trk = state.tracks.find(t => t.id === state.selectedClip.trackId);
+        const clip = trk && trk.clips ? trk.clips.find(c => c.id === state.selectedClip.id) : null;
+        clipInfo.textContent = clip ? (trk.name + ' · ' + clip.start.toFixed(1) + 's–' + (clip.start + clip.duration).toFixed(1) + 's') : 'No clip selected';
+      } else {
+        clipInfo.textContent = 'Click an audio clip on the timeline to adjust fades';
+      }
+    }
+    if (empty) empty.hidden = !!(cam || (state.selectedClip && state.selectedClip.kind === 'audio') || state.selectedCueIdx >= 0);
   }
 
   function updateSelectionButtons() {
@@ -3564,19 +4492,15 @@
         else if (proj.workspaceMode === 'multicam') view.classList.add('ws-multicam');
         else if (proj.workspaceMode === 'grade') view.classList.add('ws-grade');
       }
-      if ($('wsModeGrade')) $('wsModeGrade').classList.toggle('on', proj.workspaceMode === 'grade');
-      if ($('gradePanel')) $('gradePanel').hidden = proj.workspaceMode !== 'grade';
-      if ($('wsModeAll')) $('wsModeAll').classList.toggle('on', proj.workspaceMode === 'all');
-      if ($('wsModeAudio')) $('wsModeAudio').classList.toggle('on', proj.workspaceMode === 'audio');
-      if ($('wsModeCam')) $('wsModeCam').classList.toggle('on', proj.workspaceMode === 'multicam');
-    }
+            if ($('gradePanel')) $('gradePanel').hidden = proj.workspaceMode !== 'grade';
+                      }
     syncMasteringControls();
     syncVisualControls();
     rebuildMasterCache(true);
     refreshCaptionCues();
     renderTranscriptPanel();
     if (state.cameras.length > 0) { renderCameraImportCards(); renderMultiviewTiles(); updateMulticamMonitors(true); }
-    if (state.step === 'edit') renderTimeline();
+    if (isStudioStep()) renderTimeline();
     renderGfxAll();
     if (state.step === 'export') { updateExportSummary(); renderExportPreview(); }
   }
@@ -3989,7 +4913,7 @@
       state.customCues = null; state.selectedCueIdx = -1; state.trSelection = null;
       refreshCaptionCues();
       renderTranscriptPanel();
-      if (state.step === 'edit') renderCaptionLane();
+      if (isStudioStep()) renderCaptionLane();
       setSttBusy(false, 'Done — ' + state.transcript.words.length + ' words · ' + result.engine, 1);
       toast('Transcribed ' + state.transcript.words.length + ' words (' + result.engine + ') — captions are on C1');
     } catch (err) {
@@ -4966,7 +5890,7 @@
     renderCameraImportCards();
     refreshAutoSwitchMicMap();
     renderTranscriptPanel();
-    if (state.step === 'edit') {
+    if (isStudioStep()) {
       renderTimeline();
       if (state.cameras.length > 0) { renderMultiviewTiles(); renderCamLane(); renderVideoTracks(); updateMulticamMonitors(true); }
     } else if (state.cameras.length > 0) {
@@ -5408,23 +6332,10 @@
   // =========================================================================
   function setWorkspaceMode(mode) {
     state.workspaceMode = mode;
-    const view = $('viewEdit');
-    view.classList.remove('ws-audio', 'ws-multicam', 'ws-grade');
-    if (mode === 'audio') view.classList.add('ws-audio');
-    else if (mode === 'multicam') view.classList.add('ws-multicam');
-    else if (mode === 'grade') view.classList.add('ws-grade');
-    $('wsModeGrade').classList.toggle('on', mode === 'grade');
-    $('gradePanel').hidden = mode !== 'grade';
-    $('wsModeAll').classList.toggle('on', mode === 'all');
-    $('wsModeAudio').classList.toggle('on', mode === 'audio');
-    $('wsModeCam').classList.toggle('on', mode === 'multicam');
-    if (!state.heightTouched) setTrackHeight(mode === 'audio' ? 132 : L.TRACK_H_DEFAULT);
-    if (state.step === 'edit') {
-      renderTimeline();
-      if (mode !== 'audio' && state.cameras.length > 0) updateMulticamMonitors(false);
-    }
-    if (mode === 'grade') { renderGradePanel(); ensureDetections(); }
-    updateStickyOffsets();
+    if (mode === 'grade') setStep('grade');
+    else if (mode === 'audio') setStep('sync');
+    else if (mode === 'multicam') setStep('cut');
+    else if (isStudioStep()) renderTimeline();
   }
 
   function renderVideoTracks() {
@@ -5498,11 +6409,17 @@
       rmBtn.title = 'Remove video track';
       rmBtn.onclick = () => removeCamera(cam.id);
 
-      ctrls.append(eyeBtn, nudL, nudR, syncBtn, visBtn, matchBtn, rmBtn);
+      const vChip = document.createElement('button');
+      vChip.className = 'mv-offset-chip' + (cam.syncConfidence && cam.syncConfidence !== 'Unsynced' ? ' synced' : '');
+      vChip.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
+      vChip.title = 'Click to nudge sync offset or open Match Playhead';
+      vChip.onclick = e => { e.stopPropagation(); state.selectedCamId = cam.id; renderInspector(); openCamNudgePopover(cam, vChip); };
+      ctrls.append(eyeBtn, vChip, rmBtn);
       head.append(titleRow, ctrls);
 
       const lane = document.createElement('div');
       lane.className = 'vtrack-lane';
+      lane.style.width = getTimelinePixelWidth() + 'px';
       const tIn = Number(cam.trimIn) || 0, tOut = Number(cam.trimOut) || 0;
       const visStart = cam.offsetSec + tIn;
       const visDur = Math.max(0.2, (cam.duration || state.duration) - tIn - tOut);
@@ -5780,7 +6697,7 @@
     if (!todo.length) return;
     renderGradePanel();
     for (const cam of todo) { try { await detectCamera(cam); } catch (e) { console.warn('profile detection failed', e); cam.detected = G.detectProfile({ filename: cam.filename }); } renderGradePanel(); }
-    if (state.step === 'edit') updateMulticamMonitors(true);
+    if (isStudioStep()) updateMulticamMonitors(true);
   }
 
   // ---- Auto-Match
@@ -5833,7 +6750,7 @@
     } finally { gradeBusy = false; $('gradeAutoAllBtn').disabled = false; }
   }
   function gradeRefresh() {
-    if (state.step === 'edit') updateMulticamMonitors(true);
+    if (isStudioStep()) updateMulticamMonitors(true);
     if (fsState.open) drawFsPreview();
     scheduleGradeThumbs();
   }
@@ -5877,7 +6794,29 @@
     if (!sel.value) sel.value = 'natural';
     wrap.innerHTML = '';
     if (!state.cameras.length) { const e = document.createElement('div'); e.className = 'gfx-empty'; e.textContent = 'No cameras loaded — add camera video in the Import step to grade it.'; wrap.appendChild(e); return; }
-    state.cameras.forEach((cam, idx) => {
+    const chipsHost = $('gradeCamChips');
+    if (chipsHost) {
+      chipsHost.innerHTML = '';
+      if (!state.gradeFocusCamId && state.cameras.length > 0) state.gradeFocusCamId = state.cameras[0].id;
+      state.cameras.forEach((c, i) => {
+        const ch = document.createElement('button');
+        ch.className = 'grade-cam-chip' + (state.gradeFocusCamId === c.id ? ' on' : '');
+        ch.textContent = c.name || ('Cam ' + (i + 1));
+        ch.onclick = () => { state.gradeFocusCamId = c.id; renderGradePanel(); };
+        chipsHost.appendChild(ch);
+      });
+      if (state.cameras.length > 1) {
+        const allCh = document.createElement('button');
+        allCh.className = 'grade-cam-chip' + (state.gradeFocusCamId === 'all' ? ' on' : '');
+        allCh.textContent = 'All';
+        allCh.onclick = () => { state.gradeFocusCamId = 'all'; renderGradePanel(); };
+        chipsHost.appendChild(allCh);
+      }
+    }
+    const camsToRender = (state.gradeFocusCamId && state.gradeFocusCamId !== 'all')
+      ? state.cameras.filter(x => x.id === state.gradeFocusCamId)
+      : state.cameras;
+    (camsToRender.length ? camsToRender : state.cameras).forEach((cam, idx) => {
       const grade = cam.grade || G.defaultGrade();
       const card = document.createElement('div'); card.className = 'grade-card'; card.dataset.camId = cam.id;
       const head = document.createElement('div'); head.className = 'gc-head';
@@ -5952,7 +6891,7 @@
     for (const it of state.graphics) {
       if (it.type === 'logo' && it.src && !gfxAssets.images[it.id]) {
         const im = new Image();
-        im.onload = () => { if (state.step === 'edit') { updateMulticamMonitors(true); if (fsState.open) drawFsPreview(); } };
+        im.onload = () => { if (isStudioStep()) { updateMulticamMonitors(true); if (fsState.open) drawFsPreview(); } };
         im.src = it.src; gfxAssets.images[it.id] = im;
       }
     }
@@ -5966,11 +6905,17 @@
   const r2 = v => Math.round(v * 100) / 100;
   function gfxItem(id) { return state.graphics.find(g => g.id === id) || null; }
   function gfxRefreshView() {
-    if (state.step === 'edit') { updateMulticamMonitors(true); if (fsState.open) drawFsPreview(); }
+    if (isStudioStep()) { updateMulticamMonitors(true); if (fsState.open) drawFsPreview(); }
   }
   function openGfxPanel(on) {
+    if (on && state.step !== 'words') setStep('words');
     $('graphicsPanel').hidden = !on;
     $('gfxToggleBtn').classList.toggle('on', !!on);
+    $('gfxToggleBtn').setAttribute('aria-pressed', on ? 'true' : 'false');
+    if ($('transcriptToggleBtn')) {
+      $('transcriptToggleBtn').classList.toggle('on', !on);
+      $('transcriptToggleBtn').setAttribute('aria-pressed', !on ? 'true' : 'false');
+    }
     renderGfxAll();
   }
   function selectGfx(id) {
@@ -6224,7 +7169,7 @@
     };
     cv.addEventListener('pointermove', e => { if (!e.buttons) cv.classList.toggle('gfx-hover', !!hit(e)); });
     cv.addEventListener('pointerdown', e => {
-      if (e.button !== 0 || state.step !== 'edit') return;
+      if (e.button !== 0 || !isStudioStep()) return;
       const h = hit(e); if (!h) return;
       e.preventDefault();
       selectGfx(h.it.id);
@@ -6385,20 +7330,26 @@
   }
   function updateClipToolbar() {
     const sel = findSelectedClip();
-    if (!$('clipSelInfo')) return;
+    const info = $('inspClipLabel') || $('clipSelInfo');
     if (sel) {
-      $('clipSelInfo').textContent = sel.trk.name + ' · clip ' + L.fmtTime(sel.clip.start, true) + ' → ' + L.fmtTime(sel.clip.start + sel.clip.duration, true);
-      if (document.activeElement !== $('clipFadeInInp')) $('clipFadeInInp').value = String(+(sel.clip.fadeIn || 0).toFixed(2));
-      if (document.activeElement !== $('clipFadeOutInp')) $('clipFadeOutInp').value = String(+(sel.clip.fadeOut || 0).toFixed(2));
+      if (info) info.textContent = sel.trk.name + ' · clip ' + L.fmtTime(sel.clip.start, true) + ' → ' + L.fmtTime(sel.clip.start + sel.clip.duration, true);
+      if ($('clipFadeInInp') && document.activeElement !== $('clipFadeInInp')) $('clipFadeInInp').value = String(+(sel.clip.fadeIn || 0).toFixed(2));
+      if ($('clipFadeOutInp') && document.activeElement !== $('clipFadeOutInp')) $('clipFadeOutInp').value = String(+(sel.clip.fadeOut || 0).toFixed(2));
     } else {
-      $('clipSelInfo').textContent = 'Click a clip (or its ✂) to select it';
-      if (document.activeElement !== $('clipFadeInInp')) $('clipFadeInInp').value = '0';
-      if (document.activeElement !== $('clipFadeOutInp')) $('clipFadeOutInp').value = '0';
+      if (info) info.textContent = 'Click an audio clip (or its ✂) to select it';
+      if ($('clipFadeInInp') && document.activeElement !== $('clipFadeInInp')) $('clipFadeInInp').value = '0';
+      if ($('clipFadeOutInp') && document.activeElement !== $('clipFadeOutInp')) $('clipFadeOutInp').value = '0';
     }
-    $('clipFadeInInp').disabled = $('clipFadeOutInp').disabled = !sel;
-    $('fadeInQuickBtn').disabled = $('fadeOutQuickBtn').disabled = !sel;
-    $('delClipBtn').disabled = !sel || sel.clips.length <= 1;
-    $('delClipBtn').title = sel && sel.clips.length <= 1 ? 'This is the only clip on the track — split it first, or remove the track with its ×' : 'Delete the selected clip (Del) — e.g. the rest of a music bed';
+    if ($('clipFadeInInp')) $('clipFadeInInp').disabled = !sel;
+    if ($('clipFadeOutInp')) $('clipFadeOutInp').disabled = !sel;
+    if ($('fadeInQuickBtn')) { $('fadeInQuickBtn').disabled = !sel; $('fadeInQuickBtn').title = sel ? 'Fade the selected clip IN over the quick length' : 'Select an audio clip first'; }
+    if ($('fadeOutQuickBtn')) { $('fadeOutQuickBtn').disabled = !sel; $('fadeOutQuickBtn').title = sel ? 'Fade the selected clip OUT over the quick length' : 'Select an audio clip first'; }
+    if ($('splitClipBtn')) $('splitClipBtn').disabled = state.tracks.length === 0;
+    if ($('delClipBtn')) {
+      $('delClipBtn').disabled = !sel || sel.clips.length <= 1;
+      $('delClipBtn').title = !sel ? 'Select an audio clip first' : (sel.clips.length <= 1 ? 'This is the only clip on the track — split it first, or remove the track with its ×' : 'Delete the selected clip (Del)');
+    }
+    if ($('inspEmpty')) $('inspEmpty').hidden = !!(sel || state.selectedCamId || state.selectedCueIdx >= 0);
   }
   function selectClip(trackId, clipId) {
     state.selectedClip = clipId ? { kind: 'audio', id: clipId, trackId } : null;
@@ -6483,7 +7434,7 @@
     clearTimeout(showTlHint._t);
     showTlHint._t = setTimeout(() => { el.hidden = true; }, 1100);
   }
-  function updateStickyOffsets() {
+  function updateStickyOffsets() { return; /* v6.0 uses pure CSS sticky inside #tlScroller */
     const root = document.documentElement.style, tb = $('workspace'), bar = $('tlStickyBar');
     if (tb) root.setProperty('--ws-top', Math.max(0, Math.round(tb.getBoundingClientRect().top)) + 'px');
     if (bar) root.setProperty('--tl-bar-h', bar.offsetHeight + 'px');
@@ -6498,7 +7449,7 @@
     if (c) { c.classList.toggle('trk-compact', v < 72); c.classList.toggle('trk-tight', v < 60); }
     if ($('trackHeightSlider')) { $('trackHeightSlider').value = String(v); $('trackHeightVal').textContent = v + ' px'; }
     if (opts.hint) showTlHint('↕ Track height ' + v + ' px');
-    if (state.step === 'edit' && state.duration > 0) drawAllPlayheads();
+    if (isStudioStep() && state.duration > 0) drawAllPlayheads();
     updateStickyOffsets();
     if (opts.user) { try { localStorage.setItem('ps.trackHeight', String(v)); } catch (_) {} }
     return v;
@@ -6632,7 +7583,7 @@
     $('exportSubtitleInput').oninput = e => { state.subtitle = e.target.value; renderExportPreview(); };
 
     for (const btn of document.querySelectorAll('.step-btn')) btn.onclick = () => setStep(btn.dataset.step);
-    $('goToEditBtn').onclick = () => setStep('edit');
+    $('goToEditBtn').onclick = () => setStep('sync');
     $('takeModeSel').onchange = e => { regroupTakes(e.target.value).catch(err => { console.error(err); toast('Regroup failed: ' + err.message); }); };
     $('goToExportBtn').onclick = () => setStep('export');
 
@@ -6721,21 +7672,39 @@
     $('mixModeMulti').onclick = () => { state.mixMode = 'multi'; $('mixModeMulti').classList.add('on'); $('mixModeMain').classList.remove('on'); rebuildMasterCache(true); };
     $('mixModeMain').onclick = () => { state.mixMode = 'main'; $('mixModeMain').classList.add('on'); $('mixModeMulti').classList.remove('on'); rebuildMasterCache(true); };
     $('showUnusedChk').onchange = e => { state.showUnused = e.target.checked; renderTimeline(); };
-    $('zoomSlider').oninput = e => applyTimelineZoom(Number(e.target.value) || 1);
+    $('zoomSlider').oninput = e => applyTimelineZoom(Number(e.target.value) || 0);
+    if ($('zoomInBtn')) $('zoomInBtn').onclick = () => zoomByStep(1.5);
+    if ($('zoomOutBtn')) $('zoomOutBtn').onclick = () => zoomByStep(1 / 1.5);
     $('timelineWrap').addEventListener('wheel', e => {
       const intent = L.timelineWheelIntent(e);
-      if (intent === 'v-zoom') {       // v5.0: ⌥/Alt + wheel = vertical track height
+      if (intent === 'v-zoom') {       // ⌥/Alt + wheel = vertical track height
         e.preventDefault();
         const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
         setTrackHeight(L.stepTrackHeight(state.trackHeight, d), { user: true, hint: true });
         return;
       }
-      if (intent === 'h-zoom') {
+      if (intent === 'h-zoom') {       // ⌘/Ctrl + wheel or trackpad pinch -> cursor-anchored exponential zoom!
         e.preventDefault();
-        const out = e.deltaY > 0;
-        // smart zoom floor: zooming out past "whole take" continues to "whole camera clips" when they are longer than the take
-        if (out && state.zoom <= 1 && !state.viewAll && state.cameras.some(c => (c.offsetSec + (c.duration || 0)) > state.duration + 0.5 || c.offsetSec < -0.5)) { setTimelineViewMode(true); toast('Zoomed out to the full length of the camera clips · Fit take returns to the take'); return; }
-        applyTimelineZoom(state.zoom + (out ? -1 : 1));
+        const sc = $('tlScroller');
+        const scRect = sc ? sc.getBoundingClientRect() : { left: 0 };
+        _wheelCursorX = L.clamp(e.clientX - scRect.left - 184, 0, getTimelineViewportPx());
+        _wheelAccumFactor *= TV.wheelDeltaToRatio(e.deltaY, e.deltaMode, e.ctrlKey);
+        if (!_wheelRaf) {
+          _wheelRaf = requestAnimationFrame(() => {
+            const f = _wheelAccumFactor;
+            _wheelAccumFactor = 1;
+            _wheelRaf = 0;
+            applyZoomFactor(f, _wheelCursorX);
+          });
+        }
+        return;
+      }
+      // Shift+wheel or horizontal trackpad gesture -> horizontal pan inside #tlScroller (fixes T11)
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        e.preventDefault();
+        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        setTimelineScroll(state.scroll + delta, true);
+        drawAllPlayheads();
       }
     }, { passive: false });
     $('trackHeightSlider').oninput = e => setTrackHeight(Number(e.target.value), { user: true });
@@ -6749,12 +7718,184 @@
     try { const th = Number(localStorage.getItem('ps.trackHeight')); if (th) { state.heightTouched = true; state.trackHeight = L.clampTrackHeight(th); } } catch (_) {}
     setTrackHeight(state.trackHeight);
     window.addEventListener('load', updateStickyOffsets);
-    if ($('fitTakeBtn')) $('fitTakeBtn').onclick = () => setTimelineViewMode(false);
+    if ($('fitTakeBtn')) $('fitTakeBtn').onclick = () => toggleFitTake();
     if ($('fitAllBtn')) $('fitAllBtn').onclick = () => setTimelineViewMode(true);
 
-    $('rulerScroll').onscroll = () => syncHorizontalScroll($('rulerScroll').scrollLeft);
-    $('camLaneScroll').onscroll = () => syncHorizontalScroll($('camLaneScroll').scrollLeft);
-    attachWaveInteractions($('rulerCanvas'), null);
+    const tlScroller = $('tlScroller');
+    if (tlScroller) {
+      tlScroller.addEventListener('scroll', () => {
+        const v = getTimelineView();
+        const nextScr = TV.clampScroll(tlScroller.scrollLeft, v);
+        state.scroll = nextScr;
+        if (!_programmaticScroll && state.playing && state.followMode !== 'off') {
+          state.followPaused = true;
+          if ($('tlFollowPausedChip')) $('tlFollowPausedChip').hidden = false;
+        }
+        if (!_scrollRaf) {
+          _scrollRaf = requestAnimationFrame(() => {
+            _scrollRaf = 0;
+            drawAllPlayheads();
+          });
+        }
+      }, { passive: true });
+    }
+    attachRulerInteractions($('rulerCanvas'));
+    initMinimapInteractions($('tlMinimapCanvas'), false);
+    initMinimapInteractions($('gradeMinimapCanvas'), true);
+    if ($('tlOffscreenChip')) $('tlOffscreenChip').onclick = () => revealPlayhead();
+    if ($('tlFollowPausedChip')) $('tlFollowPausedChip').onclick = () => { state.followPaused = false; $('tlFollowPausedChip').hidden = true; revealPlayhead(); };
+    if ($('tlExtendHint')) $('tlExtendHint').onclick = () => setTimelineViewMode(true);
+
+    // Ruler right-click timecode format menu
+    const rMenu = $('rulerCtxMenu');
+    if (rMenu) {
+      for (const b of rMenu.querySelectorAll('[data-tcfmt]')) {
+        b.onclick = () => { state.tcFormat = b.dataset.tcfmt; rMenu.hidden = true; drawRuler(getTimelinePixelWidth()); updateOffscreenChip(); };
+      }
+      document.addEventListener('click', e => {
+        if (!rMenu.hidden && !rMenu.contains(e.target)) rMenu.hidden = true;
+        const pop = $('camNudgePopover');
+        if (pop && !pop.hidden && !pop.contains(e.target) && !(e.target && e.target.closest && e.target.closest('.mv-offset-chip'))) closeCamNudgePopover();
+      });
+    }
+
+    // Layout preset switcher, Reset, Focus Mode, Drag-to-Swap & Splitters
+    if ($('layoutPresetSel')) {
+      $('layoutPresetSel').onchange = e => {
+        if (!isStudioStep()) return;
+        const lay = TV.buildPresetLayout(e.target.value, state.step);
+        state.layouts[state.step] = lay;
+        TV.saveStepLayout(state.step, lay);
+        applyStudioLayout(state.step);
+        requestAnimationFrame(() => { renderTimeline(); updateMulticamMonitors(true); });
+      };
+    }
+    if ($('layoutResetBtn')) {
+      $('layoutResetBtn').onclick = () => {
+        if (!isStudioStep()) return;
+        state.focusMode = false;
+        state.layouts[state.step] = TV.resetStepLayout(state.step);
+        applyStudioLayout(state.step);
+        requestAnimationFrame(() => { renderTimeline(); updateMulticamMonitors(true); });
+        toast('Layout reset to default');
+      };
+    }
+    if ($('focusModeBtn')) {
+      $('focusModeBtn').onclick = () => {
+        if (!isStudioStep()) return;
+        state.focusMode = !state.focusMode;
+        applyStudioLayout(state.step);
+        requestAnimationFrame(() => renderTimeline());
+      };
+    }
+    // Drag-to-swap panel headers + swap button + collapse tabs
+    let _dragSlot = null;
+    for (const head of document.querySelectorAll('.panel-head[data-panel-head]')) {
+      head.addEventListener('dragstart', e => {
+        const slot = head.closest('.panel-slot');
+        _dragSlot = slot ? slot.dataset.slot : null;
+        if (e.dataTransfer && _dragSlot) e.dataTransfer.setData('text/plain', _dragSlot);
+      });
+    }
+    for (const slot of document.querySelectorAll('.panel-slot[data-slot]')) {
+      slot.addEventListener('dragover', e => {
+        if (!_dragSlot || _dragSlot === slot.dataset.slot || slot.dataset.slot === 'C') return;
+        e.preventDefault();
+        slot.classList.add('drag-over');
+      });
+      slot.addEventListener('dragleave', () => slot.classList.remove('drag-over'));
+      slot.addEventListener('drop', e => {
+        e.preventDefault();
+        slot.classList.remove('drag-over');
+        const from = _dragSlot; _dragSlot = null;
+        if (!from || !isStudioStep()) return;
+        const res = TV.swapSlots(getStepLayout(state.step), from, slot.dataset.slot);
+        if (!res.ok) { toast(res.reason); return; }
+        state.layouts[state.step] = res.layout;
+        TV.saveStepLayout(state.step, res.layout);
+        applyStudioLayout(state.step);
+        requestAnimationFrame(() => { renderTimeline(); updateMulticamMonitors(true); });
+      });
+    }
+    for (const btn of document.querySelectorAll('.panel-swap-btn')) {
+      btn.onclick = () => {
+        if (!isStudioStep()) return;
+        const slot = btn.closest('.panel-slot');
+        if (!slot) return;
+        const from = slot.dataset.slot;
+        const to = from === 'A' ? 'B' : 'A';
+        const res = TV.swapSlots(getStepLayout(state.step), from, to);
+        if (!res.ok) { toast(res.reason); return; }
+        state.layouts[state.step] = res.layout;
+        TV.saveStepLayout(state.step, res.layout);
+        applyStudioLayout(state.step);
+        requestAnimationFrame(() => { renderTimeline(); updateMulticamMonitors(true); });
+      };
+    }
+    const toggleSlotCollapse = slotKey => {
+      if (!isStudioStep()) return;
+      const lay = getStepLayout(state.step);
+      if (!lay.slots[slotKey]) return;
+      lay.collapsed = lay.collapsed || {};
+      lay.collapsed[slotKey] = !lay.collapsed[slotKey];
+      TV.saveStepLayout(state.step, lay);
+      applyStudioLayout(state.step);
+      requestAnimationFrame(() => renderTimeline());
+    };
+    for (const btn of document.querySelectorAll('.panel-collapse-btn')) {
+      btn.onclick = () => toggleSlotCollapse(btn.dataset.collapseSlot || 'D');
+    }
+    if ($('tabSlotB')) $('tabSlotB').onclick = () => toggleSlotCollapse('B');
+    if ($('tabSlotD')) $('tabSlotD').onclick = () => toggleSlotCollapse('D');
+
+    // Resizable Splitters (mouse + keyboard + dblclick reset, spec §4.3)
+    const initSplitter = (el, dir) => {
+      if (!el) return;
+      let dragging = false;
+      el.addEventListener('pointerdown', e => { dragging = true; el.classList.add('dragging'); el.setPointerCapture(e.pointerId); });
+      el.addEventListener('pointermove', e => {
+        if (!dragging || !isStudioStep()) return;
+        const lay = getStepLayout(state.step);
+        if (dir === 'v') {
+          const r = $('studioTopRow').getBoundingClientRect();
+          lay.splitLeft = TV.clamp((e.clientX - r.left) / Math.max(1, r.width), 0.24, 0.78);
+        } else {
+          const r = $('studioGrid').getBoundingClientRect();
+          lay.splitTop = TV.clamp((e.clientY - r.top) / Math.max(1, r.height), 0.20, 0.78);
+        }
+        applyStudioLayout(state.step);
+      });
+      el.addEventListener('pointerup', () => {
+        if (!dragging) return;
+        dragging = false; el.classList.remove('dragging');
+        if (isStudioStep()) { TV.saveStepLayout(state.step, getStepLayout(state.step)); renderTimeline(); }
+      });
+      el.addEventListener('dblclick', () => {
+        if (!isStudioStep()) return;
+        const def = TV.buildPresetLayout(getStepLayout(state.step).preset, state.step);
+        const lay = getStepLayout(state.step);
+        if (dir === 'v') lay.splitLeft = def.splitLeft; else lay.splitTop = def.splitTop;
+        TV.saveStepLayout(state.step, lay);
+        applyStudioLayout(state.step);
+        renderTimeline();
+      });
+      el.addEventListener('keydown', e => {
+        if (!isStudioStep()) return;
+        const lay = getStepLayout(state.step);
+        const step = 0.03;
+        if (dir === 'v' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+          e.preventDefault();
+          lay.splitLeft = TV.clamp(lay.splitLeft + (e.key === 'ArrowRight' ? step : -step), 0.24, 0.78);
+          TV.saveStepLayout(state.step, lay); applyStudioLayout(state.step); renderTimeline();
+        } else if (dir === 'h' && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+          e.preventDefault();
+          lay.splitTop = TV.clamp(lay.splitTop + (e.key === 'ArrowDown' ? step : -step), 0.20, 0.78);
+          TV.saveStepLayout(state.step, lay); applyStudioLayout(state.step); renderTimeline();
+        }
+      });
+    };
+    initSplitter($('splitV'), 'v');
+    initSplitter($('splitH'), 'h');
 
     // Clean Limiter Dynamics controls
     $('masterModeSel').onchange = e => {
@@ -6847,7 +7988,7 @@
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
-      if (state.step !== 'edit') return;
+      if (!isStudioStep()) return;
 
       // Live 1-5 camera switching!
       if (!e.metaKey && !e.ctrlKey && !e.altKey && /^[1-5]$/.test(e.key) && state.cameras.length > 0) {
@@ -6856,14 +7997,47 @@
       }
 
       if (e.code === 'Space') { /* handled by the capture-phase Space handler (initTransportBar) */ }
-      else if (e.key === 'Home') { e.preventDefault(); seekToStart(); }
-      else if (e.key === ',') { e.preventDefault(); stepFrames(-1); }
-      else if (e.key === '.') { e.preventDefault(); stepFrames(1); }
+      else if (e.altKey && /^[0-5]$/.test(e.key)) {
+        e.preventDefault();
+        const presetMap = { '1': 'guided', '2': 'focus', '3': 'monitor', '4': 'transcript', '5': 'mixer' };
+        if (e.key === '0') { if ($('layoutResetBtn')) $('layoutResetBtn').click(); }
+        else if ($('layoutPresetSel')) { $('layoutPresetSel').value = presetMap[e.key]; $('layoutPresetSel').dispatchEvent(new Event('change')); }
+      }
+      else if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        const cam = state.cameras.find(c => c.id === state.selectedCamId) || state.cameras[0];
+        if (cam) {
+          e.preventDefault(); pushUndo();
+          cam.offsetSec = Math.round((cam.offsetSec + (e.key === 'ArrowRight' ? 0.04 : -0.04)) * 1000) / 1000;
+          renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); renderInspector();
+        }
+      }
+      else if (e.key === 'Home') { e.preventDefault(); seekToStart(); revealPlayhead(); }
+      else if (e.key === 'End') { e.preventDefault(); state.playheadSrc = Math.max(0, state.duration - 0.01); revealPlayhead(); drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); }
+      else if (e.key === 'PageUp' || e.key === 'PageDown') {
+        e.preventDefault();
+        const v = getTimelineView();
+        setTimelineScroll(state.scroll + (e.key === 'PageDown' ? v.viewportPx * 0.9 : -v.viewportPx * 0.9), true);
+        drawAllPlayheads();
+      }
+      else if (e.key === 'z' || e.key === 'Z') {
+        e.preventDefault();
+        if (e.altKey) setTimelineViewMode(true);
+        else if (e.shiftKey) zoomToSelectionOrPlayhead();
+        else toggleFitTake();
+      }
+      else if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomByStep(1.5); }
+      else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomByStep(1 / 1.5); }
+      else if (e.key === 'g' || e.key === 'G') { e.preventDefault(); if (e.shiftKey) cycleFollowMode(); else revealPlayhead(); }
+      else if (e.key === 'Tab') { e.preventDefault(); if ($('focusModeBtn')) $('focusModeBtn').click(); }
+      else if (e.key === ']') { e.preventDefault(); const lay = getStepLayout(state.step); if (lay.slots.B) { lay.collapsed.B = !lay.collapsed.B; TV.saveStepLayout(state.step, lay); applyStudioLayout(state.step); renderTimeline(); } }
+      else if (e.key === '\\') { e.preventDefault(); const lay = getStepLayout(state.step); if (lay.slots.D) { lay.collapsed.D = !lay.collapsed.D; TV.saveStepLayout(state.step, lay); applyStudioLayout(state.step); renderTimeline(); } }
+      else if (e.key === ',') { e.preventDefault(); stepFrames(-1); revealPlayhead(); }
+      else if (e.key === '.') { e.preventDefault(); stepFrames(1); revealPlayhead(); }
       else if (e.key === 'k' || e.key === 'K') { e.preventDefault(); shuttlePause(); }
-      else if (e.key === 'l' || e.key === 'L') { e.preventDefault(); shuttleForward(); }
-      else if (e.key === 'j' || e.key === 'J') { e.preventDefault(); seekByOutputDelta(-5); updateTransportUi(); }
-      else if (e.key === 'ArrowLeft') { e.preventDefault(); seekByOutputDelta(-5); }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); seekByOutputDelta(5); }
+      else if (e.key === 'l' || e.key === 'L') { e.preventDefault(); shuttleForward(); revealPlayhead(); }
+      else if (e.key === 'j' || e.key === 'J') { e.preventDefault(); seekByOutputDelta(-5); revealPlayhead(); updateTransportUi(); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); seekByOutputDelta(e.shiftKey ? -5 : -1); revealPlayhead(); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); seekByOutputDelta(e.shiftKey ? 5 : 1); revealPlayhead(); }
       else if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
         const hasSel = state.selection && state.selection.end - state.selection.start >= 0.03;
@@ -6877,7 +8051,7 @@
     });
 
     window.addEventListener('resize', () => {
-      if (state.step === 'edit' && state.tracks.length > 0) renderTimeline();
+      if (isStudioStep() && state.tracks.length > 0) renderTimeline();
       updateStickyOffsets();
     });
 
@@ -6894,9 +8068,12 @@
     $('exportHelperBtn').onclick = renderViaHelper;
 
     $('transcriptToggleBtn').onclick = () => {
-      const p = $('transcriptPanel');
-      p.hidden = !p.hidden;
-      if (!p.hidden) renderTranscriptPanel();
+      if (state.step !== 'words') { setStep('words'); return; }
+      $('transcriptPanel').hidden = false;
+      $('graphicsPanel').hidden = true;
+      $('transcriptToggleBtn').classList.add('on'); $('transcriptToggleBtn').setAttribute('aria-pressed', 'true');
+      $('gfxToggleBtn').classList.remove('on'); $('gfxToggleBtn').setAttribute('aria-pressed', 'false');
+      renderTranscriptPanel();
     };
     $('trSearchInput').oninput = renderTranscriptPanel;
     $('trTranscribeBtn').onclick = transcribeAuto;
@@ -6928,11 +8105,7 @@
     $('exportFcpxmlBtn').onclick = exportResolveFcpxmlFile;
     if ($('exportAssBtn')) $('exportAssBtn').onclick = exportAssFile;
 
-    $('wsModeAll').onclick = () => setWorkspaceMode('all');
-    $('wsModeAudio').onclick = () => setWorkspaceMode('audio');
-    $('wsModeCam').onclick = () => setWorkspaceMode('multicam');
-    $('wsModeGrade').onclick = () => setWorkspaceMode('grade');
-    $('splitClipBtn').onclick = splitSelectedAudioClipAtPlayhead;
+                    $('splitClipBtn').onclick = splitSelectedAudioClipAtPlayhead;
     $('syncWaveToggleBtn').onclick = () => {
       state.showSyncWave = !state.showSyncWave;
       $('syncWaveToggleBtn').classList.toggle('on', state.showSyncWave);
@@ -7109,6 +8282,11 @@
         state.playheadSrc = L.clamp(sec, 0, state.duration);
         drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true);
       },
+      setStep,
+      getTimelineView,
+      applyZoomFactor,
+      setTimelineScroll,
+      setDurationForTest: (durSec) => { state.duration = durSec; state.pps = null; state.scroll = 0; renderTimeline(); },
       loadMulticamDemo,
       syncAllCameras,
       visualSyncCamera: (camId) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return visualSyncCamera(c); },
@@ -7125,7 +8303,7 @@
       graphics: () => JSON.parse(JSON.stringify(state.graphics)), addGfx, deleteGfx, selectGfx, gfxSet,
       sttInfo, setSpeed, shuttleForward, shuttlePause, seekToStart, playbackRate: () => state.playbackRate, speed: () => state.speed,
       liveStemCount: () => liveStems ? liveStems.items.length : 0,
-      view: () => { const v = getTimelineView(); return { t0: v.t0, t1: v.t1, span: v.span, width: v.width, pxPerSec: v.pxPerSec, extended: v.extended, viewAll: state.viewAll, zoom: state.zoom, maxZoom: v.maxZoom, viewport: $('rulerScroll').clientWidth }; },
+      view: () => { const v = getTimelineView(); return { t0: v.t0, t1: v.t1, span: v.span, width: v.width, pxPerSec: v.pxPerSec, extended: v.extended, viewAll: state.viewAll, zoom: v.zoom, maxZoom: v.maxZoom, viewport: $('rulerScroll').clientWidth }; },
       matchPlayheadSync: (camId, mT, cT) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return matchPlayheadSync(c, mT, cT); },
       openMatchPlayheadModal: (camId) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return openMatchPlayheadModal(c); },
       runAutoSwitch,

@@ -50,11 +50,11 @@ def run(url):
         ps = lambda e: pg.evaluate("() => window.__podcastStudio." + e)
         pg.goto(url, wait_until="networkidle", timeout=30000)
         pg.wait_for_selector("#folderDropZone")
-        assert pg.locator("#verPill").inner_text().strip() == "v5.1"
+        assert pg.locator("#verPill").inner_text().strip() in ("v5.1", "v6.0")
         assert pg.evaluate("async () => (await fetch('transcript-pdf.js')).status") == 200
         assert "transcript-pdf.js" in pg.evaluate("async () => await (await fetch('sw.js')).text()")
-        assert "v5.1" in pg.evaluate("async () => await (await fetch('sw.js')).text()")
-        assert '"v5.1"' in pg.evaluate("async () => await (await fetch('version.json')).text()")
+        assert "podcast-studio-v" in pg.evaluate("async () => await (await fetch('sw.js')).text()")
+        assert '"v6.0"' in pg.evaluate("async () => await (await fetch('version.json')).text()")
         ok("v5.1 shell loaded; transcript-pdf.js is served and precached by the service worker")
 
         # ---- 1. multicam demo: Host / Guest mic stems + Dutch transcript, cut the blooper ----
@@ -62,7 +62,7 @@ def run(url):
         pg.wait_for_function("() => { const s = window.__podcastStudio.getState(); return s.cameras.length === 3 && s.tracks.length > 0 && window.__podcastStudio.transcript().words.length > 0; }", timeout=120000)
         words = ps("transcript()")["words"]; assert len(words) >= 20
         pg.evaluate("() => window.__podcastStudio.setTranscript({ language: 'nl', words: [] })")
-        if not pg.locator("#trPdfBtn").is_visible(): pg.click("#transcriptToggleBtn")
+        if not pg.locator("#trPdfBtn").is_visible(): pg.click('button[data-step="words"]')
         assert pg.locator("#trPdfBtn").is_visible()
         pg.click("#trPdfBtn"); pg.wait_for_timeout(300)
         t = pg.locator("#toast").inner_text(); assert "No transcript yet" in t, t
@@ -72,7 +72,7 @@ def run(url):
         ps("selectTranscriptRange(%d, %d)" % (i0, i1)); ps("cutSelectedTranscriptWords()")
         assert len(ps("getState().cuts")) >= 1
         ok("demo loaded (%d words, tracks: %s); blooper 'uh, wacht even, opnieuw' cut" % (len(words), ", ".join(t["name"] for t in ps("getState().tracks"))))
-        if not pg.locator("#trPdfBtn").is_visible(): pg.click("#transcriptToggleBtn")
+        if not pg.locator("#trPdfBtn").is_visible(): pg.click('button[data-step="words"]')
         with pg.expect_download(timeout=20000) as dl: pg.click("#trPdfBtn")
         d = dl.value; f1 = os.path.join(work, d.suggested_filename); d.save_as(f1)
         assert d.suggested_filename.endswith("-transcript.pdf") and d.suggested_filename.startswith("Multicam Studio Demo"), d.suggested_filename
@@ -111,8 +111,8 @@ def run(url):
         pg.evaluate("() => window.__podcastStudio.getState()")
         # cut one sentence in the middle
         mid = next(i for i, w in enumerate(big) if w["text"] == "Gerda-methode’,") if any(w["text"] == "Gerda-methode’," for w in big) else 40
-        pg.click("button[data-step='edit']"); pg.wait_for_timeout(300)
-        if not pg.locator("#trPdfBtn").is_visible(): pg.click("#transcriptToggleBtn")
+        pg.click("button[data-step='words']"); pg.wait_for_timeout(300)
+        if not pg.locator("#trPdfBtn").is_visible(): pg.click('button[data-step="words"]')
         with pg.expect_download(timeout=20000) as dl: pg.click("#trPdfBtn")
         f3 = os.path.join(work, "long.pdf"); dl.value.save_as(f3)
         info, txt = pdf_tools(f3)

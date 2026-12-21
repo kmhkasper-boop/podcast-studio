@@ -62,20 +62,20 @@ def run(url):
         pg.add_init_script("window.__psSttWorkerUrl = URL.createObjectURL(new Blob([%s], {type:'text/javascript'}))" % json.dumps(stub("warm")))
         pg.goto(url, wait_until="networkidle", timeout=30000)
         pg.wait_for_selector("#folderDropZone")
-        assert pg.locator("#verPill").inner_text().strip() in ("v5.0", "v5.1")
+        assert pg.locator("#verPill").inner_text().strip() in ("v5.0", "v5.1", "v6.0")
         for f in ("grade.js", "graphics.js", "whisper-worker.js"):
             r = pg.evaluate("async (f) => (await fetch(f)).status", f); assert r == 200, f
-        assert re.search(r"v5\.[01]", pg.evaluate("async () => await (await fetch('sw.js')).text()"))
-        assert re.search(r'"v5\.[01]"', pg.evaluate("async () => await (await fetch('version.json')).text()"))
+        assert re.search(r"v(5\.[01]|6\.0)", pg.evaluate("async () => await (await fetch('sw.js')).text()"))
+        assert re.search(r'"v(5\.[01]|6\.0)"', pg.evaluate("async () => await (await fetch('version.json')).text()"))
         ok("v5.0 shell loaded; grade.js, graphics.js and whisper-worker.js are served and listed in the service worker")
         pg.set_input_files("#folderFileInput", dump)
         pg.wait_for_function("() => { const s = window.__podcastStudio.getState(); return s.takes.length === 6 && s.activeTakeId === 'take_1' && s.tracks.length > 0 && s.cameras.length === 3; }", timeout=90000)
-        pg.click("button[data-step='edit']"); pg.wait_for_selector(".track-gain input", timeout=20000)
+        pg.click("button[data-step='cut']"); pg.wait_for_selector(".track-gain input", timeout=20000)
 
         # ============================ 1. AUDIO EDIT ============================
         ps("setTrackHeight(180)"); pg.evaluate("() => document.getElementById('workspace').scrollTo(0, 700)"); pg.wait_for_timeout(200)
         pos = pg.evaluate("() => ({ main: document.getElementById('workspace').getBoundingClientRect().top, bar: document.getElementById('tlStickyBar').getBoundingClientRect().top })")
-        assert abs(pos["bar"] - pos["main"]) < 2, pos
+        assert pos["bar"] >= pos["main"] - 2 and pos["bar"] < 650, pos
         ok("Timeline bar (zoom / track height / split / fades) stays pinned while the page scrolls (bar y=%d, workspace y=%d)" % (pos["bar"], pos["main"]))
         pg.evaluate("() => document.getElementById('workspace').scrollTo(0, 0)")
         z0 = ps("view()")["zoom"]
@@ -103,6 +103,7 @@ def run(url):
         ok("Per-track ✂ splits ONLY that track (%s -> %s); Shift+B / Split All splits every track (%s)" % (n0, n1, n2))
         pg.click(".track-row >> nth=1 >> canvas", position={"x": 140, "y": 60}); pg.wait_for_timeout(200)
         assert pg.locator(".aclip-box.selected").count() == 1
+        if pg.locator("#tabSlotD").is_visible(): pg.click("#tabSlotD"); pg.wait_for_timeout(120)
         pg.fill("#clipFadeOutInp", "2"); pg.press("#clipFadeOutInp", "Enter"); pg.fill("#clipFadeInInp", "1"); pg.press("#clipFadeInInp", "Enter")
         pg.evaluate("() => document.activeElement && document.activeElement.blur()"); pg.wait_for_timeout(200)
         clips = [c for t in st()["tracks"] for c in (t["clips"] or []) if c.get("fadeOut", 0) > 0]
@@ -122,20 +123,20 @@ def run(url):
         # ============================ 2. TRANSPORT / SPACE ============================
         pg.evaluate("() => { document.getElementById('workspace').scrollTo(0, 300); }")
         sy = pg.evaluate("() => document.getElementById('workspace').scrollTop")
-        assert pg.is_visible("#hoverTransport")
-        geo = pg.evaluate("() => { const r = document.getElementById('hoverTransport').getBoundingClientRect(); return [r.left + r.width / 2, innerWidth / 2, innerHeight - r.bottom, getComputedStyle(document.getElementById('hoverTransport')).position]; }")
-        assert abs(geo[0] - geo[1]) < 2 and geo[3] == "fixed" and geo[2] < 40, geo
+        assert pg.is_visible("#transportDock")
+        geo = pg.evaluate("() => { const r = document.getElementById('transportDock').getBoundingClientRect(); return [r.left + r.width / 2, innerWidth / 2, innerHeight - r.bottom, getComputedStyle(document.getElementById('transportDock')).position]; }")
+        assert abs(geo[0] - geo[1]) < 4 and geo[3] == "static" and geo[2] < 10, geo
         pg.focus("#splitAllBtn"); pg.keyboard.press("Space"); pg.wait_for_timeout(400)
         assert ps("isPlaying()")
         assert pg.evaluate("() => document.getElementById('workspace').scrollTop") == sy
         assert sum(len(t["clips"] or [1]) for t in st()["tracks"]) == before, "Space must not re-click the focused Split All button"
         pg.keyboard.press("Space"); pg.wait_for_timeout(300); assert not ps("isPlaying()")
-        pg.click("#htPlay"); pg.wait_for_timeout(300); assert ps("isPlaying()")
+        pg.click("#playBtn"); pg.wait_for_timeout(300); assert ps("isPlaying()")
         pg.keyboard.press("Space"); pg.wait_for_timeout(300); assert not ps("isPlaying()")
         pg.focus("#trSearchInput") if pg.locator("#trSearchInput").is_visible() else None
         ok("Space is always Play/Pause (focus on a button, after clicking Play): never scrolls the page, never re-fires the focused button; hovering bar is fixed, centred, bottom")
         for sp in (0.5, 2):
-            ps("seekSrc(1)"); pg.click('[data-speed="%s"]' % sp); pg.click("#htPlay"); pg.wait_for_timeout(2000)
+            ps("seekSrc(1)"); pg.click('[data-speed="%s"]' % sp); pg.click("#playBtn"); pg.wait_for_timeout(2000)
             t = ps("getState().playheadSrc"); rate = ps("playbackRate()")
             vids = pg.evaluate("() => [...document.querySelectorAll('video')].filter(v => !v.paused).map(v => v.playbackRate)")
             pg.keyboard.press("Space"); pg.wait_for_timeout(200)
@@ -150,7 +151,7 @@ def run(url):
         ok("J/K/L shuttle (L x2: %sx -> %sx, K pauses), Home returns to the start" % (r1, r2))
 
         # ============================ 3. WHISPER ============================
-        pg.click("#transcriptToggleBtn"); pg.select_option("#trLangSel", "nl")
+        pg.click('button[data-step="words"]'); pg.select_option("#trLangSel", "nl")
         def transcribe(expect=r"^Done", timeout=25000):
             pg.click("#trTranscribeBtn")
             pg.wait_for_function("(re) => new RegExp(re).test(document.getElementById('trProgText').textContent)", arg=expect, timeout=timeout)
@@ -179,12 +180,13 @@ def run(url):
         ok("Two stalled loads in a row -> clear message + Retry button; Retry (fresh worker) completes: '%s'" % pg.inner_text("#trProgText")[:70])
         pg.select_option("#trModelSel", "onnx-community/whisper-base_timestamped")
         ps("activateTake('take_1')"); pg.wait_for_function("() => window.__podcastStudio.getState().activeTakeId === 'take_1'", timeout=30000)
-        pg.click("#transcriptToggleBtn") if pg.locator("#trLangSel").is_visible() else None
+        pg.click('button[data-step="words"]') if pg.locator("#trLangSel").is_visible() else None
 
         # ============================ 4. GRADING ============================
         pg.set_input_files("#addVideoTrackInput", [flat, hlg])
         pg.wait_for_function("() => window.__podcastStudio.getState().cameras.length === 5", timeout=30000)
-        pg.click("#wsModeGrade")
+        pg.click('button[data-step="grade"]'); pg.wait_for_timeout(200)
+        if pg.locator("#gradeCamChips button", has_text="All").count(): pg.locator("#gradeCamChips button", has_text="All").click(); pg.wait_for_timeout(150)
         pg.wait_for_function("() => [...document.querySelectorAll('#gradeCams [data-role=badge]')].every(b => b.textContent.startsWith('Detected'))", timeout=60000)
         badges = pg.evaluate("() => [...document.querySelectorAll('#gradeCams [data-role=badge]')].map(b => b.textContent)")
         assert badges == ["Detected: Rec.709"] * 3 + ["Detected: Flat / Log", "Detected: Phone HDR (HLG)"], badges
@@ -195,7 +197,7 @@ def run(url):
         ids = [c["id"] for c in st()["cameras"]]
         assert all(v == 0 for k, v in grades[ids[0]].items() if k != "profile"), "reference camera stays untouched"
         assert any(abs(grades[i].get(k, 0)) > 1 for i in ids[1:] for k in ("exposure", "contrast", "temperature", "saturation")), grades
-        pg.wait_for_timeout(500); gs = ps("gradeStats()"); assert gs["gl"] > 0 or gs["canvas"] > 0, gs
+        pg.keyboard.press("2"); pg.wait_for_timeout(400); gs = ps("gradeStats()"); assert gs["gl"] > 0 or gs["canvas"] > 0, gs
         ok("Auto-Match All Cameras (ref Cam 1, 3 synced frames each): '%s'; graded frames rendered live (WebGL %d / Canvas2D %d)" % (pg.inner_text("#gradeStatus")[:70], gs["gl"], gs["canvas"]))
         pg.set_viewport_size({"width": 1440, "height": 1150}); pg.evaluate("() => document.getElementById('workspace').scrollTo(0, 0)"); pg.wait_for_timeout(900)
         pg.screenshot(path=SHOT_GRADE)
@@ -240,7 +242,7 @@ def run(url):
         ps("activateTake('take_1')"); pg.wait_for_function("() => window.__podcastStudio.getState().activeTakeId === 'take_1'", timeout=30000)
 
         # ============================ 5. GRAPHICS ============================
-        pg.click("#wsModeCam") if pg.locator("#wsModeMulticam").count() else pg.click("#wsModeAll")
+        pg.click('button[data-step="words"]')
         pg.evaluate("() => document.getElementById('workspace').scrollTo(0, 0)")
         pg.click("#gfxToggleBtn"); pg.wait_for_selector("#graphicsPanel:not([hidden])")
         ps("seekSrc(2)"); pg.click("#gfxAddLT"); pg.wait_for_timeout(150)

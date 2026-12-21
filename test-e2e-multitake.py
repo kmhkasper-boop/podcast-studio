@@ -41,7 +41,7 @@ def run(url):
             pg.on("dialog", lambda d: d.dismiss())
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0")
             ok("v4.6 shell loaded")
 
             # 1. Drop the whole unsorted dump (incl. stale single-take project + MXF twin)
@@ -78,7 +78,7 @@ def run(url):
             ok("Offsets carried to Takes 2/4/6 through the recorder clock (<= 0.1 s from ground truth)")
 
             # 3. Edit step: Takes bar, only one take loaded
-            pg.click('button[data-step="edit"]')
+            pg.click('button[data-step="cut"]')
             pg.wait_for_selector("#takeBar:not([hidden])")
             assert pg.locator("#takeBarPills .take-pill").count() == 6
             pg.click('#takeBarPills .take-pill[data-take-id="take_4"]')
@@ -152,7 +152,7 @@ def run(url):
             pg2.close()
 
             # 7. Fullscreen preview + Resolve export + screenshot in multi-take mode
-            pg.click('#wsModeAll')
+            pg.click('button[data-step="cut"]')
             pg.evaluate("() => window.__podcastStudio.seekSrc(6)")
             pg.wait_for_timeout(700)
             pg.keyboard.press("f")

@@ -37,7 +37,7 @@ def run(url):
             pg.on("dialog", lambda d: d.dismiss())
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.5", "v4.6", "v5.0", "v5.1")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.5", "v4.6", "v5.0", "v5.1", "v6.0")
             ok("v4.5 shell loaded")
             for f in ("mxf.js", "livemix.js", "takes.js"):
                 code = urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode(); assert code == 200, f
@@ -67,7 +67,7 @@ def run(url):
             pg.wait_for_function("() => window.__podcastStudio.getState().activeTakeId === 'take_1' && window.__podcastStudio.getState().tracks.length > 0", timeout=60000)
 
             # go to the editor
-            pg.click('button[data-step="edit"]')
+            pg.click('button[data-step="cut"]')
             pg.wait_for_selector(".track-gain input", timeout=20000)
 
             # ---- Fix 1: zoom all the way out always fits; Fit all shows the whole camera clips
@@ -87,7 +87,7 @@ def run(url):
             wrap = pg.evaluate("() => { const r = document.getElementById('rulerScroll').getBoundingClientRect(); return [r.left, r.right]; }")
             if bars: assert all(l >= wrap[0] - 3 and r <= wrap[1] + 3 for l, r in bars), (bars, wrap)
             ps(pg, "setPlayhead(5)")
-            pg.evaluate("() => { const sl = document.getElementById('zoomSlider'); sl.value = 20; sl.dispatchEvent(new Event('input', {bubbles: true})); }")
+            pg.evaluate("() => { const sl = document.getElementById('zoomSlider'); sl.value = 0.6; sl.dispatchEvent(new Event('input', {bubbles: true})); }")
             pg.wait_for_timeout(300)
             vz = ps(pg, "view()")
             assert vz["width"] <= 30000 and vz["pxPerSec"] > v["pxPerSec"] * 5, vz
@@ -127,6 +127,7 @@ def run(url):
             wait_live(pg, "a.tracks['%s'].target > 0.99" % ids[1] + " && a.tracks['%s'].target === 0" % ids[0], 2000)
             pg.locator("button.trk-btn[title='Mute track']").nth(row[ids[0]]).click()
             # (d) Main Mix (ref) <-> Multitrack
+            pg.click('button[data-step="sync"]'); pg.wait_for_timeout(150)
             assert pg.locator("#mixModeWrap").is_visible()
             pg.click("#mixModeMain")
             wait_live(pg, "a.tracks['%s'].target === 1 && a.tracks['%s'].target === 0" % (main_id, ids[1]), 2000)

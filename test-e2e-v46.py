@@ -103,7 +103,7 @@ def run(url, real_dir=None):
             pg.route("http://127.0.0.1:8789/api/transcribe", transcribe)
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0")
             ok("v4.6 shell loaded")
             for f in ("whisper-worker.js", "mxf.js", "livemix.js"):
                 assert urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode() == 200, f
@@ -112,7 +112,7 @@ def run(url, real_dir=None):
             pg.wait_for_function("() => { const s = window.__podcastStudio.getState(); return s.takes.length === 6 && s.activeTakeId === 'take_1' && s.tracks.length > 0 && s.cameras.length === 3; }", timeout=90000)
             pg.click("#syncAllBtnStep1")
             pg.wait_for_function("() => window.__podcastStudio.getState().cameras.every(c => c.syncMethod === 'audio')", timeout=180000)
-            pg.click('button[data-step="edit"]')
+            pg.click('button[data-step="cut"]')
             pg.wait_for_selector(".track-gain input", timeout=20000)
 
             # ---------- Program Monitor: bigger by default ----------
@@ -128,7 +128,7 @@ def run(url, real_dir=None):
             pgs.goto(url, wait_until="networkidle"); pgs.wait_for_selector("#folderDropZone")
             pgs.set_input_files("#folderFileInput", dump)
             pgs.wait_for_function("() => { const s = window.__podcastStudio.getState(); return s.tracks.length > 0 && s.cameras.length === 3; }", timeout=90000)
-            pgs.click('button[data-step="edit"]'); pgs.wait_for_selector(".track-gain input")
+            pgs.click('button[data-step="cut"]'); pgs.wait_for_selector(".track-gain input")
             b2 = pgs.locator("#pgmCanvas").bounding_box()
             lay = pgs.evaluate("() => ({ ruler: document.getElementById('rulerScroll').getBoundingClientRect().top, scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth })")
             assert b2["width"] >= 390 and lay["scrollW"] <= lay["innerW"] + 1, (b2, lay)
@@ -205,12 +205,12 @@ def run(url, real_dir=None):
             pg.wait_for_function("() => !window.__podcastStudio.isPlaying()")
             ok("Floating monitor keeps rendering live video while the page scrolls underneath; its own Play/Pause works; screenshot saved")
             # survives workspace switches (audio-only layout hides the docked panel)
-            pg.click("#wsModeAudio"); pg.wait_for_timeout(300)
+            pg.click('button[data-step="sync"]'); pg.wait_for_timeout(300)
             assert pg.locator("#pgmCol").is_visible(), "floating monitor stays visible in Multitrack Audio mode"
-            pg.click("#wsModeAll"); pg.wait_for_timeout(200)
+            pg.click('button[data-step="cut"]'); pg.wait_for_timeout(200)
             # Esc docks
             pg.keyboard.press("Escape"); pg.wait_for_timeout(200)
-            assert pg.evaluate("() => !document.getElementById('pgmCol').classList.contains('pgm-floating') && document.getElementById('pgmCol').parentElement.classList.contains('mc-top')")
+            assert pg.evaluate("() => !document.getElementById('pgmCol').classList.contains('pgm-floating') && document.getElementById('pgmCol').parentElement.classList.contains('multicam-panel-v6')")
             d0 = pg.locator("#pgmCol").bounding_box(); assert abs(d0["width"] - r0["width"]) < 3, (d0, r0)
             # re-click Float toggles; Dock button docks; remembered position
             pg.click("#pgmFloatBtn"); pg.wait_for_selector("#pgmCol.pgm-floating")
@@ -222,7 +222,7 @@ def run(url, real_dir=None):
             ok("Dock round-trip: Esc, the Dock button (the Float toggle) and double-click on the title bar all snap it back into the layout at its original size; the floating spot is remembered")
 
             # ---------- Auto-Transcribe (stubbed worker: UI flow) ----------
-            pg.click("#transcriptToggleBtn")
+            pg.click('button[data-step="words"]')
             assert pg.locator("#trLangSel").is_visible() and pg.locator("#trModelSel").is_visible()
             langs = pg.eval_on_selector_all("#trLangSel option", "els => els.map(e => e.value)")
             assert langs == ["auto", "nl", "en", "de", "fr"], langs
@@ -272,7 +272,7 @@ def run(url, real_dir=None):
             pg.select_option("#trModelSel", "onnx-community/whisper-base_timestamped")
             pg.click("#trTranscribeBtn"); pg.wait_for_function("() => /^Done/.test(document.getElementById('trProgText').textContent)", timeout=20000)
             ok("Cancel stops the job at once, keeps the existing transcript, and Transcribe works again right after")
-            pg.click("#transcriptToggleBtn")
+            pg.click('button[data-step="words"]')
 
             # ---------- Resolve export carries captions (+ .srt companion) ----------
             pg.click('button[data-step="export"]'); pg.wait_for_selector("#resolveExportCard", state="visible")
@@ -294,7 +294,7 @@ def run(url, real_dir=None):
             assert len(caps) >= 2 and caps[0]["color"] == "YELLOW"
             ok("Resolve export: captions are markers in .fcpxml/.otio (%d cue markers) and a matching .srt downloads alongside (untick to skip); the card explains the Import ▸ Subtitle step" % len(caps))
             pg.check("#resolveSrtChk")
-            pg.click('button[data-step="edit"]'); pg.wait_for_selector(".track-gain input")
+            pg.click('button[data-step="cut"]'); pg.wait_for_selector(".track-gain input")
 
             # ---------- Auto-Level Mics ----------
             pl = ctx.new_page()
@@ -303,14 +303,14 @@ def run(url, real_dir=None):
             pl.goto(url, wait_until="networkidle"); pl.wait_for_selector("#folderDropZone")
             pl.set_input_files("#folderFileInput", lvl)
             pl.wait_for_function("() => window.__podcastStudio.getState().tracks.length > 0", timeout=60000)
-            pl.click('button[data-step="edit"]'); pl.wait_for_selector(".track-gain input")
+            pl.click('button[data-step="cut"]'); pl.wait_for_selector(".track-gain input")
             s0 = st(pl); mics = [t for t in s0["tracks"] if not t["hidden"] and not t["isMainMix"] and "Mix" not in t["name"]]
             assert len(mics) == 3 and all(t["gainDb"] == 0 for t in s0["tracks"]), ("import default stays untouched (all gains 0 dB, no auto-level)", [(x["name"],x["gainDb"],x["hidden"],x["isMainMix"]) for x in s0["tracks"]])
             assert s0["mastering"]["masterMode"] == "limiter" and s0["mastering"]["truePeakCeilingDb"] == -1.0
             assert pl.eval_on_selector(".track-gain input", "e => [e.min, e.max]") == ["-24", "24"]
             pl.click("#playBtn"); pl.wait_for_function("() => window.__podcastStudio.isPlaying() && window.__podcastStudio.liveAudio() && window.__podcastStudio.liveAudio().mode === 'live'")
             eng0 = ps(pl, "liveAudio()")["id"]
-            pl.click("#autoLevelMicsBtn")
+            pl.click('button[data-step="sync"]'); pl.wait_for_timeout(150); pl.click("#autoLevelMicsBtn")
             pl.wait_for_function("() => window.__podcastStudio.getState().tracks.some(t => !t.hidden && !t.isMainMix && t.gainDb !== 0)", timeout=30000)
             s1 = st(pl); g = {t["id"]: t["gainDb"] for t in s1["tracks"] if not t["hidden"] and not t["isMainMix"] and "Mix" not in t["name"]}
             assert [t["gainDb"] for t in s1["tracks"] if "Mix" in t["name"]] == [0], "a Stereo Mix reference is not levelled as a mic"
@@ -349,7 +349,7 @@ def run(url, real_dir=None):
                 pr.goto(url, wait_until="networkidle"); pr.wait_for_selector("#folderDropZone")
                 pr.set_input_files("#folderFileInput", real_dir)
                 pr.wait_for_function("() => window.__podcastStudio.getState().tracks.length > 0", timeout=60000)
-                pr.click('button[data-step="edit"]'); pr.click("#transcriptToggleBtn"); pr.select_option("#trLangSel", "nl")
+                pr.click('button[data-step="words"]'); pr.select_option("#trLangSel", "nl")
                 pr.click("#trTranscribeBtn")
                 pr.wait_for_function("() => /^(Done|Transcription failed|No speech)/.test(document.getElementById('trProgText').textContent)", timeout=600000)
                 txt = pr.locator("#trProgText").inner_text(); assert txt.startswith("Done"), txt
