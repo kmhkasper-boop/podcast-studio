@@ -14,7 +14,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio"><svg class="ico brand-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v6.0.1</span>
+    <span class="pill ver" id="verPill">v6.1</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <div class="topbar-sep"></div>
@@ -347,48 +347,61 @@
             <button class="btn-ghost btn-xs panel-swap-btn" data-swap-panel="mixer" title="Swap panel slot">⇄</button>
           </div>
           <div class="panel-body panel-body-mixer">
-      <div class="loudness-bar">
-        <div class="loudness-badge" id="lufsBadge" title="True-Peak Limiter &amp; Read-Only LUFS Meter">
-          <span class="dot"></span>
-          <span id="lufsText">Peak: — · GR: 0.0 dB · — LUFS</span>
-        </div>
-        <div class="spacer"></div>
-        <label class="inline-ctrl" title="Master dynamics mode — Clean Limiter preserves authentic sound with zero distortion">
-          <span class="muted">Dynamics</span>
-          <select id="masterModeSel" aria-label="Master dynamics mode">
-            <option value="limiter" selected>Clean Limiter (Default)</option>
-            <option value="peak">Gentle Peak Normalize</option>
-            <option value="lufs">LUFS Target (Opt-in)</option>
-          </select>
-        </label>
-        <label class="inline-ctrl" id="makeupWrap" title="Clean input trim / makeup gain before limiter (-12 to +18 dB)">
-          <span class="muted">Gain</span>
-          <input id="makeupSlider" type="range" min="-12" max="18" step="0.5" value="0" style="width:80px">
-          <span id="makeupVal" class="mono" style="min-width:44px">+0.0 dB</span>
-        </label>
-        <button id="matchPeakBtn" title="Cleanly adjust Gain so the loudest peak sits right at the limiter ceiling (no compression)">Match Peak</button>
-        <label class="inline-ctrl" title="True-Peak brickwall limiter ceiling">
-          <span class="muted">Ceiling</span>
-          <select id="ceilingSel" aria-label="True-Peak ceiling">
-            <option value="-1.0" selected>-1.0 dBTP</option>
-            <option value="-0.5">-0.5 dBTP</option>
-            <option value="-2.0">-2.0 dBTP</option>
-          </select>
-        </label>
-        <label class="inline-ctrl" id="targetLufsWrap" hidden>
-          <span class="muted">Target</span>
-          <select id="targetLufsSel" aria-label="Target loudness">
-            <option value="-16" selected>-16 LUFS (Stereo)</option>
-            <option value="-14">-14 LUFS (YouTube)</option>
-            <option value="-19">-19 LUFS (Mono)</option>
-          </select>
-        </label>
-        <label class="chk" title="Removes low-end mic rumble and table bumps below 80 Hz">
-          <input type="checkbox" id="hpfChk" checked> 80 Hz HPF
-        </label>
-      </div>
-
-            <div id="mixerStripsGrid" class="mixer-strips-grid"></div>
+            <div class="mixer-console-shell">
+              <div id="mixerStripsGrid" class="mixer-strips-grid mixer-console-rack" role="group" aria-label="Vertical channel faders and live meters"></div>
+              <div id="mixerMasterStrip" class="mx-master-strip" aria-label="Master bus and Clean Limiter">
+                <div class="mx-master-head">
+                  <span class="mx-sig-led" id="mxMasterLed" title="Master bus signal"></span>
+                  <span class="mx-master-title">MASTER</span>
+                </div>
+                <div class="mx-master-body">
+                  <div class="mx-master-meter-wrap" title="Live Master Output Level">
+                    <div class="mx-meter-scale mono"><span>0</span><span>-6</span><span>-12</span><span>-24</span><span>-48</span></div>
+                    <div class="mx-meter-col mx-meter-master">
+                      <div class="mx-meter-fill" id="mxMasterMeterFill"></div>
+                      <div class="mx-meter-peak" id="mxMasterMeterPeak"></div>
+                    </div>
+                  </div>
+                  <div class="mx-master-ctrls">
+                    <div class="loudness-badge mx-lufs-compact" id="lufsBadge" title="True-Peak Limiter &amp; Read-Only LUFS Meter">
+                      <span class="dot"></span>
+                      <span id="lufsText">Peak: — · GR: 0.0 dB · — LUFS</span>
+                    </div>
+                    <label class="mx-m-field" title="Master dynamics mode — Clean Limiter preserves authentic sound with zero distortion">
+                      <span class="muted">Limiter</span>
+                      <select id="masterModeSel" aria-label="Master dynamics mode">
+                        <option value="limiter" selected>Clean Limiter</option>
+                        <option value="peak">Peak Norm</option>
+                        <option value="lufs">LUFS Target</option>
+                      </select>
+                    </label>
+                    <label class="mx-m-field" id="makeupWrap" title="Clean input trim / makeup gain before limiter (-12 to +18 dB)">
+                      <span class="muted">Trim <span id="makeupVal" class="mono">+0.0 dB</span></span>
+                      <input id="makeupSlider" type="range" min="-12" max="18" step="0.5" value="0">
+                    </label>
+                    <div class="mx-m-row">
+                      <select id="ceilingSel" aria-label="True-Peak ceiling" title="True-Peak brickwall limiter ceiling">
+                        <option value="-1.0" selected>-1.0 dBTP</option>
+                        <option value="-0.5">-0.5 dBTP</option>
+                        <option value="-2.0">-2.0 dBTP</option>
+                      </select>
+                      <button id="matchPeakBtn" class="btn-ghost btn-xs" title="Cleanly adjust Gain so the loudest peak sits right at the limiter ceiling (no compression)">Match</button>
+                    </div>
+                    <label class="mx-m-field" id="targetLufsWrap" hidden>
+                      <span class="muted">Target</span>
+                      <select id="targetLufsSel" aria-label="Target loudness">
+                        <option value="-16" selected>-16 LUFS (Stereo)</option>
+                        <option value="-14">-14 LUFS (YouTube)</option>
+                        <option value="-19">-19 LUFS (Mono)</option>
+                      </select>
+                    </label>
+                    <label class="chk mx-hpf-chk" title="Removes low-end mic rumble and table bumps below 80 Hz">
+                      <input type="checkbox" id="hpfChk" checked> 80 Hz HPF
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
             <div class="mixer-footer">
               <label id="unusedToggleWrap" class="chk" hidden>
                 <input type="checkbox" id="showUnusedChk">
@@ -413,9 +426,10 @@
           <strong>Grading</strong>
           <span class="muted" title="Each camera's colour profile is auto-detected (container tag + frame statistics). Match everything to one reference with a click, then fine-tune. Rendered live in the Program Monitor, Floating Monitor, Full-screen Preview and the 4K / 1080p export — all local.">Profiles are auto-detected per camera — match all to one reference, then fine-tune. Live in the monitor, preview and export.</span>
         </div>
+        <div id="gradeCompareGrid" class="grade-compare-grid" aria-label="Side-by-side camera comparison"></div>
         <div class="grade-actions">
-          <label class="grade-ref">Reference <select id="gradeRefSel" title="Camera every other camera is matched to"></select></label>
-          <button id="gradeAutoAllBtn" class="btn-primary primary" title="Samples the same synced moments on every camera, converts each from its input profile, then matches luma range, white balance and saturation to the reference">✨ Auto-Match All Cameras</button>
+          <label class="grade-ref">Target / Ref <select id="gradeRefSel" title="Choose Cinematic Balanced (default), another look target, or a Reference Camera to match all angles to"></select></label>
+          <button id="gradeAutoAllBtn" class="btn-primary primary" title="Neutral + skin-tone anchored Auto-Match that ignores colored RGB background lights and stays within balanced cinematic bounds">✨ Auto-Match All Cameras</button>
           <span id="gradeStatus" class="muted" role="status" aria-live="polite"></span>
         </div>
         <div id="gradeCams" class="grade-cams"></div>
@@ -584,12 +598,17 @@
                 <span class="tl-div"></span>
                 <label class="tl-h-wrap" title="Track height (⌥/Alt + scroll wheel)">
                   <span class="tl-lbl"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4v16M8 8l4-4 4 4M8 16l4 4 4-4"/></svg>Height</span>
-                  <input id="trackHeightSlider" type="range" min="48" max="180" step="2" value="84" aria-label="Track height">
-                  <span id="trackHeightVal" class="mono tl-val">84 px</span>
+                  <input id="trackHeightSlider" type="range" min="48" max="180" step="2" value="112" aria-label="Track height">
+                  <span id="trackHeightVal" class="mono tl-val">112 px</span>
                 </label>
               </div>
 
               <div class="tl-grp tl-grp-edit">
+                <div class="seg tl-tool-seg" role="group" aria-label="Timeline cursor tool">
+                  <button id="toolSelectBtn" class="btn-xs on" aria-pressed="true" title="Select / Scrub tool (V)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 3.5l13.5 8-6.2 1.7-2.6 5.8z"/></svg>Select</button>
+                  <button id="toolRazorBtn" class="btn-xs" aria-pressed="false" title="Razor Blade tool (C) — click any audio track to split right there · Shift+Click splits all tracks · Esc returns to Select"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 20L19 5M14.5 4.5l5 5M6 14l4 4"/><path d="M12 2v4M12 18v4" stroke-dasharray="2 2"/></svg>Razor</button>
+                </div>
+                <span class="tl-div"></span>
                 <button id="splitClipBtn" class="btn-secondary btn-xs" title="Split ONLY the selected track at playhead (B)" disabled>✂ Split Track</button>
                 <button id="splitAllBtn" class="btn-secondary btn-xs" title="Split EVERY audio track at playhead (⇧B)">✂ Split All</button>
                 <button id="cutBtn" class="btn-secondary btn-xs" title="Select a range on a waveform first (Delete)" disabled>Cut out</button>
@@ -694,6 +713,7 @@
 
                 <!-- Audio Tracks (A1..An) -->
                 <div id="tracksContainer" class="tracks-container"></div>
+                <div id="tlRazorGuide" class="tl-razor-guide" hidden><span id="tlRazorTip" class="tl-razor-tip mono">00:00.0</span></div>
               </div>
             </div>
           </div>

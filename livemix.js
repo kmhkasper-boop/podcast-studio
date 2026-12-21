@@ -72,8 +72,17 @@
           src.buffer = s.buffer;
           src.playbackRate.value = rate || 1;
           const g = ctx.createGain(); g.gain.value = 0;
+          let trkAn = null;
+          if (typeof ctx.createAnalyser === 'function') {
+            try {
+              trkAn = ctx.createAnalyser();
+              trkAn.fftSize = 256;
+              if ('smoothingTimeConstant' in trkAn) trkAn.smoothingTimeConstant = 0.72;
+            } catch (e) { trkAn = null; }
+          }
           src.connect(g); g.connect(bus);
-          nodes[s.id] = { src, gain: g };
+          if (trkAn) { try { g.connect(trkAn); } catch (e) { trkAn = null; } }
+          nodes[s.id] = { src, gain: g, analyser: trkAn, buf: trkAn ? new Float32Array(trkAn.fftSize || 256) : null };
           src.start(0, outStartSec);
           if (first && onEnded) { src.onended = () => { if (!state.stopped) onEnded(); }; first = false; }
         }
@@ -100,8 +109,24 @@
       },
       stop() {
         state.stopped = true;
-        for (const sid of Object.keys(nodes)) { const n = nodes[sid]; try { n.src.onended = null; n.src.stop(); } catch (e) {} try { n.src.disconnect(); n.gain.disconnect(); } catch (e) {} }
+        for (const sid of Object.keys(nodes)) { const n = nodes[sid]; try { n.src.onended = null; n.src.stop(); } catch (e) {} try { n.src.disconnect(); n.gain.disconnect(); if (n.analyser) n.analyser.disconnect(); } catch (e) {} }
         try { bus.disconnect(); hpf.disconnect(); makeup.disconnect(); limiter.disconnect(); analyser.disconnect(); } catch (e) {}
+      },
+      /** Per-track post-fader { rmsDb, peakDb } in dBFS for live mixer meters. */
+      trackLevelDb(trackId) {
+        const n = nodes[trackId];
+        if (!n || !n.analyser || typeof n.analyser.getFloatTimeDomainData !== 'function') return { rmsDb: -140, peakDb: -140 };
+        const buf = n.buf || (n.buf = new Float32Array(n.analyser.fftSize || 256));
+        n.analyser.getFloatTimeDomainData(buf);
+        let s = 0, pk = 0;
+        for (let i = 0; i < buf.length; i++) { const a = Math.abs(buf[i]); s += a * a; if (a > pk) pk = a; }
+        const r = Math.sqrt(s / buf.length);
+        return { rmsDb: r > 1e-7 ? 20 * Math.log10(r) : -140, peakDb: pk > 1e-7 ? 20 * Math.log10(pk) : -140 };
+      },
+      trackLevelsDb() {
+        const out = {};
+        for (const sid of Object.keys(nodes)) out[sid] = engine.trackLevelDb(sid);
+        return out;
       },
       /** Linear RMS of the master output (what you hear) in dBFS. */
       levelDb() {

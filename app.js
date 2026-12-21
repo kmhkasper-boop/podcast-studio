@@ -87,10 +87,11 @@
     lastShoot: null,
     showSyncWave: false,
     selectedClip: null, // { kind: 'audio'|'video', id, trackId }
-    trackHeight: 84,     // v5.0 vertical track zoom (48..180 px)
+    tlTool: 'select',    // v6.1 timeline cursor tool: 'select' (V) | 'razor' (C)
+    trackHeight: 112,    // v6.1 taller default audio tracks (48..180 px)
     graphics: [],        // v5.0 G1 lane items (lower thirds, text, logo, QR) — times in OUTPUT seconds
     selectedGfxId: null,
-    grading: { refCamId: 'cam_1' },
+    grading: { refCamId: 'cinematic' },
     gradeBySlot: {},     // camera slot id -> grade, so a camera keeps its look across takes
     heightTouched: false,
     customCues: null, // editable C1 caption cues array
@@ -536,23 +537,134 @@
     }
   }
 
+  // v6.1: Classic vertical channel-strip mixing console + live per-track activity meters
+  const _mxPeakHold = {};
+  const _mxMeterEls = {};
+  const MX_FADER_MIN = -36; // -36 dB acts as -inf bottom
+  const MX_FADER_MAX = 12;
+
+  function dbToFaderPct(db) {
+    const v = Number(db) || 0;
+    if (v <= MX_FADER_MIN) return 0;
+    if (v >= MX_FADER_MAX) return 100;
+    return ((v - MX_FADER_MIN) / (MX_FADER_MAX - MX_FADER_MIN)) * 100;
+  }
+  function faderPctToDb(pct) {
+    const p = L.clamp(pct, 0, 100) / 100;
+    const raw = MX_FADER_MIN + p * (MX_FADER_MAX - MX_FADER_MIN);
+    return Math.round(raw * 2) / 2; // 0.5 dB steps
+  }
+  function fmtMixerDb(db) {
+    const v = Number(db) || 0;
+    if (v <= MX_FADER_MIN + 0.01) return '-∞';
+    return (v >= 0 ? '+' : '') + v.toFixed(1) + ' dB';
+  }
+  function dbToMeterPct(db) {
+    if (!isFinite(db) || db <= -60) return 0;
+    if (db >= 0) return 100;
+    return L.clamp(((db + 60) / 60) * 100, 0, 100);
+  }
+
+  function sampleTrackLevelAtTime(trk, sec) {
+    const anySolo = state.tracks.some(t => !t.hidden && t.solo);
+    const audible = !trk.hidden && (anySolo ? !!trk.solo : !trk.muted) && (Number(trk.gainDb) || 0) > MX_FADER_MIN + 0.1;
+    if (!audible) return { rmsDb: -140, peakDb: -140 };
+    if (state.playing && liveEngine && typeof liveEngine.trackLevelDb === 'function') {
+      const lv = liveEngine.trackLevelDb(trk.id);
+      if (lv && lv.peakDb > -135) return lv;
+    }
+    // Fallback to precomputed waveform peaks / audio buffer at playhead (works while scrubbing, paused, or in legacy mode)
+    const gainLin = Math.pow(10, (Number(trk.gainDb) || 0) / 20);
+    const chs = state.buffers[trk.id];
+    if (chs && chs.length && state.sampleRate > 0 && state.duration > 0) {
+      const ch = chs[0];
+      const idx = Math.floor(L.clamp(sec, 0, state.duration) * state.sampleRate);
+      const win = Math.max(128, Math.floor(state.sampleRate * 0.03));
+      const a = Math.max(0, idx - (win >> 1)), b = Math.min(ch.length, a + win);
+      let s = 0, pk = 0;
+      for (let i = a; i < b; i += 4) { const v = Math.abs(ch[i]) * gainLin; s += v * v; if (v > pk) pk = v; }
+      const n = Math.max(1, Math.ceil((b - a) / 4));
+      const r = Math.sqrt(s / n);
+      return { rmsDb: r > 1e-7 ? 20 * Math.log10(r) : -140, peakDb: pk > 1e-7 ? 20 * Math.log10(pk) : -140 };
+    }
+    const peaks = state.peaksCache[trk.id];
+    if (peaks && peaks.length && state.duration > 0) {
+      const pIdx = L.clamp(Math.floor((sec / state.duration) * peaks.length), 0, peaks.length - 1);
+      const v = peaks[pIdx] * gainLin;
+      const db = v > 1e-7 ? 20 * Math.log10(v) : -140;
+      return { rmsDb: db - 3, peakDb: db };
+    }
+    return { rmsDb: -140, peakDb: -140 };
+  }
+
+  function updateMixerMeters() {
+    const panel = $('panelMixer');
+    if (!panel || panel.offsetParent === null) return;
+    const now = performance.now();
+    const sec = state.playheadSrc || 0;
+    let masterPeakDb = -140;
+    const vis = state.tracks.filter(t => state.showUnused || !t.hidden);
+    for (const trk of vis) {
+      const els = _mxMeterEls[trk.id];
+      if (!els) continue;
+      const lv = sampleTrackLevelAtTime(trk, sec);
+      const pct = dbToMeterPct(lv.peakDb);
+      const prev = _mxPeakHold[trk.id] || { pct: 0, at: now };
+      let holdPct = prev.pct;
+      if (pct >= holdPct) { holdPct = pct; _mxPeakHold[trk.id] = { pct: holdPct, at: now }; }
+      else if (now - prev.at > 420) { holdPct = Math.max(pct, holdPct - 2.2); _mxPeakHold[trk.id] = { pct: holdPct, at: prev.at }; }
+      els.fill.style.height = pct.toFixed(1) + '%';
+      els.peak.style.bottom = holdPct.toFixed(1) + '%';
+      els.peak.style.opacity = holdPct > 1 ? '1' : '0';
+      const speaking = lv.peakDb > -34;
+      els.led.classList.toggle('active', speaking);
+      els.strip.classList.toggle('speaking', speaking);
+      if (lv.peakDb > masterPeakDb) masterPeakDb = lv.peakDb;
+    }
+    // Master vertical meter
+    if (state.playing && liveEngine && typeof liveEngine.levelDb === 'function') {
+      const mDb = liveEngine.levelDb();
+      if (isFinite(mDb) && mDb > -135) masterPeakDb = mDb;
+    }
+    const mFill = $('mxMasterMeterFill'), mPeak = $('mxMasterMeterPeak'), mLed = $('mxMasterLed');
+    if (mFill && mPeak) {
+      const mPct = dbToMeterPct(masterPeakDb);
+      const prevM = _mxPeakHold.__master || { pct: 0, at: now };
+      let holdM = prevM.pct;
+      if (mPct >= holdM) { holdM = mPct; _mxPeakHold.__master = { pct: holdM, at: now }; }
+      else if (now - prevM.at > 450) { holdM = Math.max(mPct, holdM - 2.0); _mxPeakHold.__master = { pct: holdM, at: prevM.at }; }
+      mFill.style.height = mPct.toFixed(1) + '%';
+      mPeak.style.bottom = holdM.toFixed(1) + '%';
+      mPeak.style.opacity = holdM > 1 ? '1' : '0';
+      if (mLed) mLed.classList.toggle('active', masterPeakDb > -34);
+    }
+  }
+
   function renderMixerStrips() {
     const host = $('mixerStripsGrid');
     if (!host) return;
     host.innerHTML = '';
+    for (const k of Object.keys(_mxMeterEls)) delete _mxMeterEls[k];
     const vis = state.tracks.filter(t => state.showUnused || !t.hidden);
     for (const trk of vis) {
-      const row = document.createElement('div');
-      row.className = 'mixer-strip-row';
-      const nm = document.createElement('div');
-      nm.className = 'mixer-strip-name';
-      nm.style.borderLeft = '3px solid ' + trk.color;
-      nm.style.paddingLeft = '6px';
-      nm.textContent = trk.name;
+      const strip = document.createElement('div');
+      strip.className = 'mx-strip mixer-strip-row' + (trk.muted ? ' muted' : '') + (trk.solo ? ' soloed' : '');
+      strip.dataset.trackId = trk.id;
+      strip.style.setProperty('--trk-col', trk.color || '#60a5fa');
 
-      const btns = document.createElement('div');
-      btns.className = 'inline-row';
-      btns.style.gap = '4px';
+      const head = document.createElement('div');
+      head.className = 'mx-head';
+      const led = document.createElement('span');
+      led.className = 'mx-sig-led';
+      led.title = 'Live speech/signal activity';
+      const nm = document.createElement('span');
+      nm.className = 'mx-name mixer-strip-name';
+      nm.textContent = trk.name;
+      nm.title = trk.name + (trk.isMainMix ? ' (Reference Main Mix)' : '');
+      head.append(led, nm);
+
+      const msRow = document.createElement('div');
+      msRow.className = 'mx-ms-row';
       const m = document.createElement('button');
       m.className = 'trk-btn' + (trk.muted ? ' m-on' : '');
       m.textContent = 'M'; m.title = 'Mute ' + trk.name;
@@ -561,22 +673,103 @@
       s.className = 'trk-btn' + (trk.solo ? ' s-on' : '');
       s.textContent = 'S'; s.title = 'Solo ' + trk.name;
       s.onclick = () => { pushUndo(); trk.solo = !trk.solo; rebuildMasterCache(true); renderMixerStrips(); renderTimeline(); };
-      btns.append(m, s);
+      const a = document.createElement('button');
+      a.className = 'trk-btn' + (trk.autoLevel ? ' a-on' : '');
+      a.textContent = 'A'; a.title = 'Auto-Level ' + trk.name;
+      a.onclick = () => { pushUndo(); trk.autoLevel = !trk.autoLevel; rebuildMasterCache(true); renderMixerStrips(); renderTimeline(); };
+      msRow.append(m, s, a);
 
+      // Vertical Fader + Live LED Activity Meter bay
+      const bay = document.createElement('div');
+      bay.className = 'mx-fader-bay';
+
+      const faderWrap = document.createElement('div');
+      faderWrap.className = 'mx-fader-wrap';
+      faderWrap.title = 'Drag vertically to set gain · Double-click to reset to 0.0 dB';
+      const faderRail = document.createElement('div');
+      faderRail.className = 'mx-fader-rail';
+      const faderZero = document.createElement('div');
+      faderZero.className = 'mx-fader-zero';
+      faderZero.style.bottom = dbToFaderPct(0) + '%';
+      const faderFill = document.createElement('div');
+      faderFill.className = 'mx-fader-fill';
+      const faderThumb = document.createElement('div');
+      faderThumb.className = 'mx-fader-thumb';
+      faderRail.append(faderZero, faderFill, faderThumb);
+
+      // Accessible native range input kept in sync
       const sl = document.createElement('input');
-      sl.type = 'range'; sl.min = '-24'; sl.max = '24'; sl.step = '0.5'; sl.value = String(trk.gainDb || 0);
-      const val = document.createElement('span');
-      val.className = 'mono';
-      val.textContent = (trk.gainDb >= 0 ? '+' : '') + Number(trk.gainDb || 0).toFixed(1) + ' dB';
-      sl.oninput = () => {
-        trk.gainDb = Number(sl.value);
-        val.textContent = (trk.gainDb >= 0 ? '+' : '') + trk.gainDb.toFixed(1) + ' dB';
-        rebuildMasterCache(false);
+      sl.type = 'range'; sl.className = 'mx-fader-sr';
+      sl.min = String(MX_FADER_MIN); sl.max = String(MX_FADER_MAX); sl.step = '0.5';
+      sl.value = String(L.clamp(Number(trk.gainDb) || 0, MX_FADER_MIN, MX_FADER_MAX));
+      sl.setAttribute('aria-label', trk.name + ' fader (dB)');
+      faderWrap.append(faderRail, sl);
+
+      const meterCol = document.createElement('div');
+      meterCol.className = 'mx-meter-col';
+      meterCol.title = 'Live activity meter (' + trk.name + ')';
+      const meterFill = document.createElement('div');
+      meterFill.className = 'mx-meter-fill';
+      const meterPeak = document.createElement('div');
+      meterPeak.className = 'mx-meter-peak';
+      meterCol.append(meterFill, meterPeak);
+
+      bay.append(faderWrap, meterCol);
+
+      const val = document.createElement('div');
+      val.className = 'mx-db mono';
+
+      const syncFaderVisual = db => {
+        const pct = dbToFaderPct(db);
+        faderFill.style.height = pct + '%';
+        faderThumb.style.bottom = pct + '%';
+        sl.value = String(L.clamp(db, MX_FADER_MIN, MX_FADER_MAX));
+        val.textContent = fmtMixerDb(db);
       };
+      syncFaderVisual(Number(trk.gainDb) || 0);
+
+      const applyGain = (db, commit) => {
+        trk.gainDb = L.clamp(db, MX_FADER_MIN, MX_FADER_MAX);
+        syncFaderVisual(trk.gainDb);
+        rebuildMasterCache(false);
+        if (commit) { pushUndo(); renderTimeline(); }
+      };
+
+      sl.oninput = () => applyGain(Number(sl.value), false);
       sl.onchange = () => { pushUndo(); renderTimeline(); };
-      row.append(nm, btns, sl, val);
-      host.appendChild(row);
+
+      faderWrap.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        faderWrap.setPointerCapture(e.pointerId);
+        const setFromY = clientY => {
+          const r = faderRail.getBoundingClientRect();
+          const pct = ((r.bottom - clientY) / Math.max(20, r.height)) * 100;
+          applyGain(faderPctToDb(pct), false);
+        };
+        setFromY(e.clientY);
+        const onMove = ev => setFromY(ev.clientY);
+        const onUp = ev => {
+          faderWrap.removeEventListener('pointermove', onMove);
+          faderWrap.removeEventListener('pointerup', onUp);
+          try { faderWrap.releasePointerCapture(ev.pointerId); } catch {}
+          pushUndo();
+          renderTimeline();
+        };
+        faderWrap.addEventListener('pointermove', onMove);
+        faderWrap.addEventListener('pointerup', onUp);
+      });
+      faderWrap.addEventListener('dblclick', e => {
+        e.preventDefault();
+        applyGain(0, true);
+        toast(trk.name + ' fader reset to 0.0 dB');
+      });
+
+      strip.append(head, msRow, bay, val);
+      host.appendChild(strip);
+      _mxMeterEls[trk.id] = { strip, led, fill: meterFill, peak: meterPeak };
     }
+    updateMixerMeters();
   }
 
   function renderExportChecklist() {
@@ -2072,6 +2265,7 @@
       if (pgmFloat.on) $('pgmFloatCam').textContent = formatCamLabel(activeCam, idx - 1);
     }
     drawFsPreview();
+    drawGradeCompareCanvases();
   }
 
   function recordCameraSwitch(camId) {
@@ -2463,6 +2657,7 @@
       }
       drawAllPlayheads();
       updateTimeDisplay();
+      updateMixerMeters();
       if (state.cameras.length > 0) updateMulticamMonitors(false);
       updateActiveTranscriptWord();
       if (state.cameras.length === 0) drawFsPreview();
@@ -3039,6 +3234,8 @@
 
   function applyZoomFactor(factor, anchorViewportX) {
     if (state.duration <= 0) return;
+    const sc = $('tlScroller');
+    const savedScrollTop = sc ? sc.scrollTop : 0;
     const v0 = getTimelineView();
     const ax = anchorViewportX != null ? anchorViewportX : (v0.viewportPx / 2);
     const res = TV.zoomAtAnchor(v0, factor, ax);
@@ -3052,6 +3249,7 @@
     }
     renderTimeline();
     setTimelineScroll(res.view.scroll, false);
+    if (sc && Math.abs(sc.scrollTop - savedScrollTop) > 0.5) sc.scrollTop = savedScrollTop;
   }
 
   function zoomByStep(mult) {
@@ -3165,12 +3363,18 @@
   function renderTimeline() {
     const container = $('tracksContainer');
     if (!container) return;
+    const sc = $('tlScroller');
+    const savedScrollTop = sc ? sc.scrollTop : 0;
     container.innerHTML = '';
     container.classList.toggle('trk-compact', state.trackHeight < 72);
     container.classList.toggle('trk-tight', state.trackHeight < 60);
     const v = getTimelineView();
     const w = v.width;
-    if ($('tlCanvasStage')) $('tlCanvasStage').style.minWidth = (getTrackHeadWidth() + w) + 'px';
+    const stageW = getTrackHeadWidth() + w;
+    if ($('tlCanvasStage')) {
+      $('tlCanvasStage').style.minWidth = stageW + 'px';
+      $('tlCanvasStage').style.width = stageW + 'px';
+    }
     if ($('rulerScroll')) $('rulerScroll').style.width = w + 'px';
 
     drawRuler(w);
@@ -3290,6 +3494,7 @@
     updateClipToolbar();
     updateOffscreenChip();
     drawMinimap();
+    if (sc && Math.abs(sc.scrollTop - savedScrollTop) > 0.5) sc.scrollTop = savedScrollTop;
   }
 
   function updateTrackSelectionClasses() {
@@ -3830,16 +4035,33 @@
         toast('Before take start (00:00) — only cameras exist here');
         return;
       }
-      anchorSec = L.clamp(raw, 0, state.duration);
+      const sec = L.clamp(raw, 0, state.duration);
+      // v6.1 Razor tool (C): click splits this track at clicked timestamp (Shift+Click splits all tracks)
+      if (state.tlTool === 'razor' && trackId) {
+        e.preventDefault(); e.stopPropagation();
+        state.playheadSrc = sec;
+        if (e.shiftKey) splitAllTracksAtTime(sec);
+        else splitTrackAtTime(trackId, sec);
+        drawAllPlayheads(); updateTimeDisplay(); updateMixerMeters();
+        return;
+      }
+      anchorSec = sec;
       dragging = true; didDrag = false; lastClientX = e.clientX; lastTs = 0;
       if (trackId) { state.activeTrackId = trackId; updateTrackSelectionClasses(); }
       cv.setPointerCapture(e.pointerId);
       if (!edgeRaf) edgeRaf = requestAnimationFrame(edgeLoop);
     });
     cv.addEventListener('pointermove', e => {
+      if (state.tlTool === 'razor') {
+        updateRazorGuide(e.clientX);
+        return;
+      }
       if (!dragging) return;
       lastClientX = e.clientX;
       updateSelFromClientX(e.clientX);
+    });
+    cv.addEventListener('pointerleave', () => {
+      if (state.tlTool === 'razor') hideRazorGuide();
     });
     cv.addEventListener('pointerup', e => {
       if (!dragging) return;
@@ -3850,7 +4072,7 @@
         if (trackId) selectClipAtTime(trackId, sec);
         renderInspector();
         if (state.playing) startPlayback(state.playbackRate);
-        else { drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); }
+        else { drawAllPlayheads(); updateTimeDisplay(); updateMixerMeters(); updateMulticamMonitors(true); }
       } else {
         // Range select: DO NOT move playhead (spec §6.6 / T6)!
         state.selection = { start: Math.min(anchorSec, sec), end: Math.max(anchorSec, sec), trackId: trackId || null };
@@ -6603,7 +6825,7 @@
         if (!(v.videoWidth > 0)) continue;
         cx.fillStyle = '#000'; cx.fillRect(0, 0, W, H);
         drawVideoFit(cx, v, W, H, 'cover');
-        out.push(G.rgbaToSamples(cx.getImageData(0, 0, W, H).data, 1));
+        out.push(G.rgbaToSamples(cx.getImageData(0, 0, W, H).data, 1, W, H));
       }
     } finally { try { v.removeAttribute('src'); v.load(); } catch {} }
     return out.length ? G.mergeSamples(out) : null;
@@ -6646,7 +6868,7 @@
     try {
       status('Detecting camera profiles…');
       for (const c of cams) if (!c.detected) await detectCamera(c);
-      const ref = $('gradeRefSel').value || state.grading.refCamId || 'natural';
+      const ref = $('gradeRefSel').value || state.grading.refCamId || 'cinematic';
       const need = cams.filter(c => !onlyIds || onlyIds.includes(c.id) || c.id === ref);
       const times = matchTimes(), items = [];
       for (const c of need) {
@@ -6665,22 +6887,44 @@
         const cam = state.cameras.find(c => c.id === it.id); const g = res.grades[it.id]; if (!cam || !g) continue;
         if (onlyIds && !onlyIds.includes(cam.id)) continue;
         setCamGrade(cam, g);
-        cam.gradeReport = res.reports[it.id] ? ((res.reports[it.id].reference ? 'Reference · ' : '') + G.describeStats(res.reports[it.id].before) + '  →  ' + G.describeStats(res.reports[it.id].after)) : '';
+        const rep = res.reports[it.id];
+        cam.coloredLightPct = (rep && rep.coloredLightPct) || 0;
+        const clNote = cam.coloredLightPct >= 5 ? (' · Ignored ' + cam.coloredLightPct + '% colored light') : '';
+        cam.gradeReport = rep ? ((rep.reference ? 'Reference · ' : '') + G.describeStats(rep.before) + '  →  ' + G.describeStats(rep.after) + clNote) : '';
         cam.gradeBypass = false;
         lines.push(cam);
       }
       state.grading.refCamId = ref;
       renderGradePanel(); gradeRefresh();
-      const refName = ref === 'natural' ? 'the Natural Podcast Target' : ((state.cameras.find(c => c.id === ref) || {}).name || ref).split(' — ')[0];
-      status('Matched ' + lines.filter(c => c.id !== ref).length + ' camera(s) to ' + refName + ' using ' + times.length + ' synced frames each.');
-      toast('Auto-Match done — cameras matched to ' + refName);
+      const targetPreset = G.TARGETS && G.TARGETS[ref];
+      const refName = targetPreset ? targetPreset.label : (ref === 'natural' ? 'Cinematic Balanced' : ((state.cameras.find(c => c.id === ref) || {}).name || ref).split(' — ')[0]);
+      const maxCl = Math.max(0, ...lines.map(c => c.coloredLightPct || 0));
+      const clSummary = maxCl >= 5 ? (' (ignored up to ' + maxCl + '% colored accent light)') : '';
+      status('Matched ' + lines.filter(c => c.id !== ref).length + ' camera(s) to ' + refName + clSummary + '.');
+      toast('Auto-Match done — matched to ' + refName);
       return res;
     } catch (err) {
       console.warn('Auto-Match failed', err); status('Auto-Match failed: ' + err.message); toast('Auto-Match failed: ' + err.message); return null;
     } finally { gradeBusy = false; $('gradeAutoAllBtn').disabled = false; }
   }
+  function drawGradeCompareCanvases() {
+    const grid = $('gradeCompareGrid');
+    if (!grid || grid.offsetParent === null || !state.cameras.length) return;
+    const canvases = grid.querySelectorAll('canvas[data-cam-id]');
+    for (const cv of canvases) {
+      const cam = state.cameras.find(c => c.id === cv.dataset.camId);
+      if (!cam) continue;
+      const ctx = cv.getContext('2d');
+      ctx.fillStyle = '#09090e';
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      if (cam.videoEl && cam.videoEl.readyState >= 2 && cam.videoEl.videoWidth > 0) {
+        if (!drawGradedVideo(ctx, cam, cv.width, cv.height)) drawVideoFit(ctx, cam.videoEl, cv.width, cv.height, cam.fit || 'cover');
+      }
+    }
+  }
   function gradeRefresh() {
     if (isStudioStep()) updateMulticamMonitors(true);
+    drawGradeCompareCanvases();
     if (fsState.open) drawFsPreview();
   }
 
@@ -6701,13 +6945,77 @@
   function fmtGradeVal(k, v) { return k === 'exposure' ? (v >= 0 ? '+' : '') + Number(v).toFixed(2) : (v > 0 ? '+' : '') + Math.round(v); }
   function renderGradePanel() {
     const wrap = $('gradeCams'); if (!wrap) return;
-    const sel = $('gradeRefSel'), prevRef = state.grading.refCamId || (state.cameras[0] && state.cameras[0].id) || 'natural';
+    const sel = $('gradeRefSel'), prevRef = state.grading.refCamId || 'cinematic';
     sel.innerHTML = '';
-    state.cameras.forEach((c, i) => { const o = document.createElement('option'); o.value = c.id; o.textContent = 'Cam ' + (i + 1) + (i === 0 ? ' (default)' : ''); sel.appendChild(o); });
-    const nat = document.createElement('option'); nat.value = 'natural'; nat.textContent = 'Natural Podcast Target'; sel.appendChild(nat);
-    sel.value = [...sel.options].some(o => o.value === prevRef) ? prevRef : (state.cameras[0] ? state.cameras[0].id : 'natural');
-    sel.onchange = () => { state.grading.refCamId = sel.value; };
-    if (!sel.value) sel.value = 'natural';
+    const presetDefs = [
+      ['cinematic', 'Cinematic Balanced (Default)'],
+      ['warm', 'Warm Studio'],
+      ['neutral', 'Clean Neutral'],
+    ];
+    for (const [val, lbl] of presetDefs) {
+      const o = document.createElement('option'); o.value = val; o.textContent = lbl; sel.appendChild(o);
+    }
+    state.cameras.forEach((c, i) => {
+      const o = document.createElement('option'); o.value = c.id;
+      o.textContent = 'Match to Ref: Cam ' + (i + 1) + ' — ' + ((c.name || '').split(' — ')[0] || c.name);
+      sel.appendChild(o);
+    });
+    sel.value = [...sel.options].some(o => o.value === prevRef) ? prevRef : 'cinematic';
+    state.grading.refCamId = sel.value;
+    sel.onchange = () => { state.grading.refCamId = sel.value; renderGradePanel(); };
+
+    // v6.1: Side-by-side live multi-camera comparison strip
+    const cmpGrid = $('gradeCompareGrid');
+    if (cmpGrid) {
+      cmpGrid.innerHTML = '';
+      if (state.cameras.length) {
+        if (!state.gradeFocusCamId) state.gradeFocusCamId = state.cameras[0].id;
+        state.cameras.forEach((cam, i) => {
+          const tile = document.createElement('div');
+          const isFocus = state.gradeFocusCamId === cam.id || state.gradeFocusCamId === 'all';
+          tile.className = 'grade-cmp-tile' + (state.gradeFocusCamId === cam.id ? ' active' : '') + (isFocus ? ' in-focus' : '');
+          tile.dataset.camId = cam.id;
+          tile.title = 'Click to select Cam ' + (i + 1) + ' for slider fine-tuning';
+          tile.onclick = () => { state.gradeFocusCamId = cam.id; renderGradePanel(); };
+
+          const cv = document.createElement('canvas');
+          cv.className = 'grade-cmp-canvas';
+          cv.width = 320; cv.height = 180;
+          cv.dataset.camId = cam.id;
+
+          const meta = document.createElement('div');
+          meta.className = 'grade-cmp-meta';
+          const left = document.createElement('div');
+          left.className = 'grade-cmp-title';
+          const dot = document.createElement('span');
+          dot.className = 'gc-dot'; dot.style.background = cam.color || '#60a5fa';
+          const lbl = document.createElement('strong');
+          lbl.textContent = cam.name || ('Cam ' + (i + 1));
+          left.append(dot, lbl);
+
+          const badges = document.createElement('div');
+          badges.className = 'grade-cmp-badges';
+          if (state.grading.refCamId === cam.id) {
+            const rb = document.createElement('span'); rb.className = 'pill grade-ref-pill'; rb.textContent = 'REF'; badges.appendChild(rb);
+          }
+          const bd = gradeBadge(cam);
+          const pb = document.createElement('span'); pb.className = 'gc-badge ' + bd.cls; pb.textContent = (cam.detected && G.PROFILES[cam.detected.id]) ? G.PROFILES[cam.detected.id].short : 'Detecting…';
+          badges.appendChild(pb);
+          if ((cam.coloredLightPct || 0) >= 5) {
+            const cl = document.createElement('span');
+            cl.className = 'pill grade-cl-pill';
+            cl.textContent = 'Ignored ' + cam.coloredLightPct + '% colored light';
+            cl.title = 'Saturated RGB/LED accent lighting excluded from Auto-Match white balance & exposure';
+            badges.appendChild(cl);
+          }
+          meta.append(left, badges);
+          tile.append(cv, meta);
+          cmpGrid.appendChild(tile);
+        });
+        drawGradeCompareCanvases();
+      }
+    }
+
     wrap.innerHTML = '';
     if (!state.cameras.length) { const e = document.createElement('div'); e.className = 'gfx-empty'; e.textContent = 'No cameras loaded — add camera video in the Import step to grade it.'; wrap.appendChild(e); return; }
     const chipsHost = $('gradeCamChips');
@@ -6748,9 +7056,11 @@
       ps.value = grade.profile || 'auto';
       ps.onchange = () => { pushUndo(); setCamGrade(cam, Object.assign({}, cam.grade || G.defaultGrade(), { profile: ps.value })); renderGradePanel(); gradeRefresh(); };
       prow.append(pl, ps);
-      const sl = document.createElement('div'); sl.className = 'gc-sliders';
+      const sl = document.createElement('div'); sl.className = 'gc-sliders gc-sliders-3col';
       for (const [sec, defs] of GRADE_SLIDER_DEFS) {
-        const h = document.createElement('div'); h.className = 'gsec'; h.textContent = sec; sl.appendChild(h);
+        const col = document.createElement('div'); col.className = 'gc-sec-col';
+        const h = document.createElement('div'); h.className = 'gsec'; h.textContent = sec; col.appendChild(h);
+        const grid = document.createElement('div'); grid.className = 'gc-sec-grid';
         for (const [key, label, min, max, step] of defs) {
           const lb = document.createElement('span'); lb.textContent = label;
           const rg = document.createElement('input'); rg.type = 'range'; rg.min = min; rg.max = max; rg.step = step; rg.value = grade[key] || 0; rg.dataset.key = key; rg.setAttribute('aria-label', label + ' (Cam ' + (idx + 1) + ')');
@@ -6763,8 +7073,10 @@
           };
           rg.onchange = () => { gradeUndoOnce = false; };
           rs.onclick = () => { pushUndo(); setCamGrade(cam, Object.assign({}, cam.grade || G.defaultGrade(), { [key]: 0 })); rg.value = 0; vl.textContent = fmtGradeVal(key, 0); gradeRefresh(); };
-          sl.append(lb, rg, vl, rs);
+          grid.append(lb, rg, vl, rs);
         }
+        col.appendChild(grid);
+        sl.appendChild(col);
       }
       const btns = document.createElement('div'); btns.className = 'gc-btns';
       const mk = (txt, title, fn, role) => { const b = document.createElement('button'); b.textContent = txt; b.title = title; b.dataset.role = role; b.onclick = fn; btns.appendChild(b); return b; };
@@ -7281,19 +7593,66 @@
     const sc = state.selectedClip && state.selectedClip.kind === 'audio' ? state.selectedClip.trackId : null;
     return state.tracks.find(t => t.id === (sc || state.activeTrackId)) || state.tracks.find(t => !t.hidden) || null;
   }
-  function splitTrackAtPlayhead(trackId) {
+  function setTimelineTool(tool) {
+    state.tlTool = tool === 'razor' ? 'razor' : 'select';
+    const isR = state.tlTool === 'razor';
+    if ($('toolSelectBtn')) { $('toolSelectBtn').classList.toggle('on', !isR); $('toolSelectBtn').setAttribute('aria-pressed', !isR ? 'true' : 'false'); }
+    if ($('toolRazorBtn')) { $('toolRazorBtn').classList.toggle('on', isR); $('toolRazorBtn').setAttribute('aria-pressed', isR ? 'true' : 'false'); }
+    if ($('tlScroller')) $('tlScroller').classList.toggle('tl-tool-razor', isR);
+    if ($('timelineWrap')) $('timelineWrap').classList.toggle('tl-tool-razor', isR);
+    if (!isR) hideRazorGuide();
+    return state.tlTool;
+  }
+  function updateRazorGuide(clientX) {
+    const guide = $('tlRazorGuide'), tip = $('tlRazorTip'), sc = $('tlScroller');
+    if (!guide || !sc || state.tlTool !== 'razor' || state.duration <= 0) return;
+    const laneX = clientXToLaneX(clientX);
+    if (laneX < 0 || laneX > getTimelineViewportPx()) { guide.hidden = true; return; }
+    const v = getTimelineView();
+    const sec = L.clamp(TV.xToTime(v, laneX), 0, state.duration);
+    const stageX = getTrackHeadWidth() + (sec - v.t0) * v.pps;
+    guide.style.left = stageX + 'px';
+    guide.hidden = false;
+    if (tip) tip.textContent = L.fmtTime(sec, true);
+  }
+  function hideRazorGuide() {
+    const guide = $('tlRazorGuide');
+    if (guide) guide.hidden = true;
+  }
+  function splitTrackAtTime(trackId, sec) {
     const trk = state.tracks.find(t => t.id === trackId) || pickSplitTrack();
     if (!trk || state.duration <= 0) return false;
-    const r = L.splitTrackClip(trk, state.playheadSrc, state.duration);
-    if (!r.split) { toast('Move the playhead inside a clip of "' + trk.name + '" to split it'); return false; }
+    const t = L.clamp(Number(sec) || 0, 0, state.duration);
+    const r = L.splitTrackClip(trk, t, state.duration);
+    if (!r.split) { toast('Click inside a clip of "' + trk.name + '" to split it'); return false; }
     pushUndo();
     trk.clips = r.clips;
     state.activeTrackId = trk.id;
     state.selectedClip = { kind: 'audio', id: r.rightId, trackId: trk.id };
     rebuildMasterCache(true);
     renderTimeline();
-    toast('Split only "' + trk.name + '" at ' + L.fmtTime(state.playheadSrc, true) + ' — other tracks untouched (⇧B splits all tracks)');
+    toast('Split "' + trk.name + '" at ' + L.fmtTime(t, true) + ' — other tracks untouched');
     return true;
+  }
+  function splitAllTracksAtTime(sec) {
+    if (state.duration <= 0) return 0;
+    const t = L.clamp(Number(sec) || 0, 0, state.duration);
+    const results = [];
+    for (const trk of state.tracks) {
+      if (trk.hidden) continue;
+      const r = L.splitTrackClip(trk, t, state.duration);
+      if (r.split) results.push([trk, r]);
+    }
+    if (!results.length) { toast('Nothing to split at ' + L.fmtTime(t, true)); return 0; }
+    pushUndo();
+    for (const [trk, r] of results) trk.clips = r.clips;
+    rebuildMasterCache(true);
+    renderTimeline();
+    toast('Split ' + results.length + ' track' + (results.length === 1 ? '' : 's') + ' at ' + L.fmtTime(t, true));
+    return results.length;
+  }
+  function splitTrackAtPlayhead(trackId) {
+    return splitTrackAtTime(trackId, state.playheadSrc);
   }
   function splitSelectedAudioClipAtPlayhead() {   // B key / Split Track button
     const trk = pickSplitTrack();
@@ -7301,20 +7660,7 @@
     return splitTrackAtPlayhead(trk.id);
   }
   function splitAllTracksAtPlayhead() {
-    if (state.duration <= 0) return 0;
-    const results = [];
-    for (const trk of state.tracks) {
-      if (trk.hidden) continue;
-      const r = L.splitTrackClip(trk, state.playheadSrc, state.duration);
-      if (r.split) results.push([trk, r]);
-    }
-    if (!results.length) { toast('Nothing to split at the playhead'); return 0; }
-    pushUndo();
-    for (const [trk, r] of results) trk.clips = r.clips;
-    rebuildMasterCache(true);
-    renderTimeline();
-    toast('Split ' + results.length + ' track' + (results.length === 1 ? '' : 's') + ' at ' + L.fmtTime(state.playheadSrc, true));
-    return results.length;
+    return splitAllTracksAtTime(state.playheadSrc);
   }
   function deleteSelectedClip() {
     const sel = findSelectedClip();
@@ -7405,8 +7751,16 @@
           const dt = ((ev.clientX - startX) / laneW) * dragSpan;
           if (mode === 'trimL') trk.clips = L.trimClip(origClips, clip.id, 'left', dt, state.duration);
           else if (mode === 'trimR') trk.clips = L.trimClip(origClips, clip.id, 'right', dt, state.duration);
-          else if (mode === 'fadeIn') trk.clips = L.setClipFade(origClips, clip.id, 'in', (origClip.fadeIn || 0) + dt);
-          else if (mode === 'fadeOut') trk.clips = L.setClipFade(origClips, clip.id, 'out', (origClip.fadeOut || 0) - dt);
+          else if (mode === 'fadeIn') {
+            trk.clips = L.setClipFade(origClips, clip.id, 'in', (origClip.fadeIn || 0) + dt);
+            const cur = trk.clips.find(c => c.id === clip.id);
+            if (cur) showTlHint('Fade in: ' + (cur.fadeIn || 0).toFixed(2) + 's');
+          }
+          else if (mode === 'fadeOut') {
+            trk.clips = L.setClipFade(origClips, clip.id, 'out', (origClip.fadeOut || 0) - dt);
+            const cur = trk.clips.find(c => c.id === clip.id);
+            if (cur) showTlHint('Fade out: ' + (cur.fadeOut || 0).toFixed(2) + 's');
+          }
           else if (mode === 'move') trk.clips = L.moveClip(origClips, clip.id, origClip.start + dt);
           renderTimeline();
         };
@@ -7421,21 +7775,61 @@
       };
       const mk = (cls, mode, title) => { const h = document.createElement('div'); h.className = cls; if (title) h.title = title; h.onpointerdown = e => drag(e, mode); return h; };
       const grab = document.createElement('div');
-      grab.className = 'clip-grab'; grab.title = 'Drag to move this clip · click to select';
-      grab.onpointerdown = e => { if (e.target && e.target.classList && e.target.classList.contains('clip-del')) return; drag(e, 'move'); };
+      grab.className = 'clip-grab'; grab.title = 'Drag to move this clip · click to select · right-click for actions';
+      grab.onpointerdown = e => {
+        if (state.tlTool === 'razor') {
+          e.preventDefault(); e.stopPropagation();
+          const sec = L.clamp(TV.xToTime(getTimelineView(), clientXToLaneX(e.clientX)), 0, state.duration);
+          if (e.shiftKey) splitAllTracksAtTime(sec); else splitTrackAtTime(trk.id, sec);
+          return;
+        }
+        drag(e, 'move');
+      };
+      grab.oncontextmenu = e => {
+        e.preventDefault(); e.stopPropagation();
+        selectClip(trk.id, clip.id);
+        const sec = L.clamp(TV.xToTime(getTimelineView(), clientXToLaneX(e.clientX)), 0, state.duration);
+        openClipContextMenu(e.clientX, e.clientY, trk, clip, sec);
+      };
       const lbl = document.createElement('span');
       lbl.className = 'clip-grab-label';
       lbl.textContent = trk.name + (clips.length > 1 ? ' · ' + (idx + 1) + '/' + clips.length : '') + ' · ' + clip.duration.toFixed(1) + 's';
       grab.appendChild(lbl);
-      const del = document.createElement('span');
-      del.className = 'clip-del'; del.textContent = '×'; del.title = 'Delete this clip';
-      del.onpointerdown = e => { e.stopPropagation(); };
-      del.onclick = e => { e.stopPropagation(); selectClip(trk.id, clip.id); deleteSelectedClip(); };
-      grab.appendChild(del);
-      box.append(grab, mk('clip-trim-l', 'trimL'), mk('clip-trim-r', 'trimR'), mk('clip-fade-l', 'fadeIn', 'Drag to fade in'), mk('clip-fade-r', 'fadeOut', 'Drag to fade out'));
+      // v6.1: NO inline × delete button near fade handles — delete via toolbar Delete Clip, Del key, or right-click menu
+      const fInTitle = 'Drag right to fade in' + ((clip.fadeIn || 0) > 0.01 ? (' (' + clip.fadeIn.toFixed(2) + 's)') : '');
+      const fOutTitle = 'Drag left to fade out' + ((clip.fadeOut || 0) > 0.01 ? (' (' + clip.fadeOut.toFixed(2) + 's)') : '');
+      box.append(grab, mk('clip-trim-l', 'trimL', 'Drag to trim start'), mk('clip-trim-r', 'trimR', 'Drag to trim end'), mk('clip-fade-l', 'fadeIn', fInTitle), mk('clip-fade-r', 'fadeOut', fOutTitle));
       layer.appendChild(box);
     });
     waveWrap.appendChild(layer);
+  }
+
+  let _clipCtxEl = null;
+  function closeClipContextMenu() {
+    if (_clipCtxEl) { _clipCtxEl.remove(); _clipCtxEl = null; }
+  }
+  function openClipContextMenu(x, y, trk, clip, sec) {
+    closeClipContextMenu();
+    const menu = document.createElement('div');
+    menu.className = 'clip-ctx-menu';
+    menu.style.left = Math.min(window.innerWidth - 190, Math.max(8, x)) + 'px';
+    menu.style.top = Math.min(window.innerHeight - 180, Math.max(8, y)) + 'px';
+    const addItem = (label, fn, cls) => {
+      const b = document.createElement('button');
+      b.className = 'clip-ctx-item' + (cls ? ' ' + cls : '');
+      b.textContent = label;
+      b.onclick = () => { closeClipContextMenu(); fn(); };
+      menu.appendChild(b);
+    };
+    addItem('✂ Split at Cursor', () => splitTrackAtTime(trk.id, sec));
+    addItem('Fade In (0.5s)', () => { selectClip(trk.id, clip.id); setSelectedClipFade('in', 0.5); });
+    addItem('Fade Out (0.5s)', () => { selectClip(trk.id, clip.id); setSelectedClipFade('out', 0.5); });
+    addItem('Reset Fades', () => { selectClip(trk.id, clip.id); setSelectedClipFade('in', 0); setSelectedClipFade('out', 0); });
+    const sep = document.createElement('div'); sep.className = 'clip-ctx-sep'; menu.appendChild(sep);
+    addItem('Delete Clip', () => { selectClip(trk.id, clip.id); deleteSelectedClip(); }, 'danger');
+    document.body.appendChild(menu);
+    _clipCtxEl = menu;
+    setTimeout(() => { window.addEventListener('pointerdown', closeClipContextMenu, { once: true }); }, 0);
   }
 
   async function addExtraAudioTrack(files) {
@@ -7627,7 +8021,19 @@
     $('clipFadeOutInp').onchange = e => setSelectedClipFade('out', e.target.value);
     $('fadeInQuickBtn').onclick = () => { setSelectedClipFade('in', Number($('fadeQuickSel').value)); $('fadeInQuickBtn').blur(); };
     $('fadeOutQuickBtn').onclick = () => { setSelectedClipFade('out', Number($('fadeQuickSel').value)); $('fadeOutQuickBtn').blur(); };
-    try { const th = Number(localStorage.getItem('ps.trackHeight')); if (th) { state.heightTouched = true; state.trackHeight = L.clampTrackHeight(th); } } catch (_) {}
+    if ($('toolSelectBtn')) $('toolSelectBtn').onclick = () => { setTimelineTool('select'); $('toolSelectBtn').blur(); };
+    if ($('toolRazorBtn')) $('toolRazorBtn').onclick = () => { setTimelineTool('razor'); $('toolRazorBtn').blur(); };
+    try {
+      const thVer = localStorage.getItem('ps.trackHeightVer');
+      if (thVer !== '3') {
+        localStorage.setItem('ps.trackHeightVer', '3');
+        localStorage.removeItem('ps.trackHeight');
+        state.trackHeight = 112;
+      } else {
+        const th = Number(localStorage.getItem('ps.trackHeight'));
+        if (th) { state.heightTouched = true; state.trackHeight = L.clampTrackHeight(th); }
+      }
+    } catch (_) {}
     setTrackHeight(state.trackHeight);
     window.addEventListener('load', updateStickyOffsets);
     if ($('fitTakeBtn')) $('fitTakeBtn').onclick = () => toggleFitTake();
@@ -7959,7 +8365,9 @@
       }
       else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); performTrackMuteRegion(); }
       else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); if (e.shiftKey) splitAllTracksAtPlayhead(); else splitSelectedAudioClipAtPlayhead(); }
-      else if (e.key === 'Escape') { e.preventDefault(); if (pgmFloat.on) setPgmFloating(false); else clearSelection(); }
+      else if ((e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); setTimelineTool('select'); }
+      else if ((e.key === 'c' || e.key === 'C') && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); setTimelineTool('razor'); }
+      else if (e.key === 'Escape') { e.preventDefault(); if (state.tlTool === 'razor') setTimelineTool('select'); else if (pgmFloat.on) setPgmFloating(false); else clearSelection(); }
     });
 
     window.addEventListener('resize', () => {
@@ -8242,7 +8650,7 @@
       exportResolveOtio: () => exportResolveOtioFile(),
       exportResolveFcpxml: () => exportResolveFcpxmlFile(),
       setWorkspaceMode,
-      splitSelectedAudioClipAtPlayhead, splitTrackAtPlayhead, splitAllTracksAtPlayhead, deleteSelectedClip, setSelectedClipFade, setTrackHeight, selectClip,
+      splitSelectedAudioClipAtPlayhead, splitTrackAtPlayhead, splitTrackAtTime, splitAllTracksAtPlayhead, splitAllTracksAtTime, deleteSelectedClip, setSelectedClipFade, setTrackHeight, selectClip, setTimelineTool, tlTool: () => state.tlTool, updateMixerMeters, drawGradeCompareCanvases,
       trackHeight: () => state.trackHeight,
       exportAss: () => exportAssFile(),
       exportTranscriptPdf,

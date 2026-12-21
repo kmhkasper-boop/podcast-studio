@@ -245,20 +245,74 @@
   // 4. Frame statistics, profile detection, Auto-Match
   // =========================================================================
   /** Samples = { n, r, g, b } Float32Arrays (0..1). rgbaToSamples reads a canvas ImageData. */
-  function rgbaToSamples(rgba, step) {
+  function rgbaToSamples(rgba, step, width, height) {
     step = Math.max(1, step | 0 || 1);
     const total = Math.floor(rgba.length / 4), n = Math.ceil(total / step);
-    const s = { n, r: new Float32Array(n), g: new Float32Array(n), b: new Float32Array(n) };
-    for (let i = 0, k = 0; i < total; i += step, k++) { s.r[k] = rgba[i * 4] / 255; s.g[k] = rgba[i * 4 + 1] / 255; s.b[k] = rgba[i * 4 + 2] / 255; }
+    const hasSpatial = width > 0 && height > 0 && width * height <= total + 4;
+    const s = { n, r: new Float32Array(n), g: new Float32Array(n), b: new Float32Array(n), w: hasSpatial ? new Float32Array(n) : null };
+    for (let i = 0, k = 0; i < total; i += step, k++) {
+      s.r[k] = rgba[i * 4] / 255; s.g[k] = rgba[i * 4 + 1] / 255; s.b[k] = rgba[i * 4 + 2] / 255;
+      if (hasSpatial) {
+        // Center-weighted mask: podcast speakers occupy the central 65% of the frame; colored LED practicals sit near edges.
+        const px = i % width, py = (i - px) / width;
+        const nx = (px / Math.max(1, width - 1)) * 2 - 1;
+        const ny = (py / Math.max(1, height - 1)) * 2 - 1;
+        const dist2 = nx * nx * 0.85 + ny * ny; // horizontal elliptical center
+        s.w[k] = dist2 <= 0.42 ? 1.0 : Math.max(0.22, Math.exp(-(dist2 - 0.42) * 1.4));
+      }
+    }
     return s;
   }
   function mergeSamples(list) {
-    const n = list.reduce((a, s) => a + s.n, 0), o = { n, r: new Float32Array(n), g: new Float32Array(n), b: new Float32Array(n) }; let p = 0;
-    for (const s of list) { o.r.set(s.r, p); o.g.set(s.g, p); o.b.set(s.b, p); p += s.n; }
+    const n = list.reduce((a, s) => a + s.n, 0);
+    const hasW = list.some(s => s.w);
+    const o = { n, r: new Float32Array(n), g: new Float32Array(n), b: new Float32Array(n), w: hasW ? new Float32Array(n) : null };
+    let p = 0;
+    for (const s of list) {
+      o.r.set(s.r, p); o.g.set(s.g, p); o.b.set(s.b, p);
+      if (o.w) { if (s.w) o.w.set(s.w, p); else o.w.fill(1, p, p + s.n); }
+      p += s.n;
+    }
     return o;
   }
   const lumaOf = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
   function pct(sorted, p) { if (!sorted.length) return 0; const i = clamp(p * (sorted.length - 1), 0, sorted.length - 1), lo = Math.floor(i), hi = Math.ceil(i); return sorted[lo] + (sorted[hi] - sorted[lo]) * (i - lo); }
+
+  /** HSV hue (0..360) and saturation (0..1) for colored-light classification. */
+  function rgbToHs(r, g, b) {
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+    if (d < 1e-6 || mx < 0.03) return { h: 0, s: 0, v: mx };
+    let h = mx === r ? ((g - b) / d) % 6 : (mx === g ? (b - r) / d + 2 : (r - g) / d + 4);
+    h *= 60; if (h < 0) h += 360;
+    return { h, s: d / mx, v: mx };
+  }
+
+  /** Classifies whether a pixel is likely a colored accent / LED effect light that should NOT be white-balanced out. */
+  function isColoredAccentLight(r, g, b) {
+    const hs = rgbToHs(r, g, b);
+    // Dim shadows and low-saturation pixels are never RGB accent lights
+    if (hs.v < 0.18 || hs.s < 0.32) return false;
+    const inWarmSkinHue = (hs.h >= 0 && hs.h <= 50) || hs.h >= 352;
+    // Neon / RGB accent bands (green, cyan, blue, purple, magenta: 82°..345°) at vivid saturation
+    if (!inWarmSkinHue && hs.s > 0.34 && hs.h >= 82 && hs.h <= 345) return true;
+    // Any non-skin pixel with high saturation (> 0.44)
+    if (!inWarmSkinHue && hs.s > 0.44) return true;
+    // Extreme neon red/orange LEDs well beyond human skin saturation
+    if (hs.s > 0.68 && hs.v > 0.30) return true;
+    return false;
+  }
+
+  /** Robust trimmed weighted mean (drops bottom/top trimFrac outliers by ratio). */
+  function trimmedMean(vals, trimFrac) {
+    const n = vals.length;
+    if (!n) return 0;
+    vals.sort((a, b) => a - b);
+    const lo = Math.floor(n * trimFrac), hi = Math.max(lo + 1, Math.ceil(n * (1 - trimFrac)));
+    let sum = 0;
+    for (let i = lo; i < hi; i++) sum += vals[i];
+    return sum / (hi - lo);
+  }
+
   function sampleStats(s) {
     const n = s.n, ys = new Float32Array(n), sats = [];
     let mr = 0, mg = 0, mb = 0, mn = 0, ar = 0, ag = 0, ab = 0;
@@ -272,8 +326,68 @@
     let sm = 0; for (const v of sats) sm += v;
     return { n, p5: pct(ys, 0.05), p50: pct(ys, 0.5), p95: pct(ys, 0.95), mid, sat: sats.length ? sm / sats.length : 0, satMed: pct(sats, 0.5) };
   }
+
+  /** v6.1: Colored-light-immune, center-weighted neutral + skin-tone anchored frame statistics. */
+  function sampleStatsClean(s) {
+    const n = s.n, sw = s.w;
+    const cleanYs = [], cleanSats = [];
+    const anchorR = [], anchorG = [], anchorB = [];
+    let mr = 0, mg = 0, mb = 0, mw = 0;
+    let coloredCount = 0, validCount = 0;
+    for (let i = 0; i < n; i++) {
+      const r = s.r[i], g = s.g[i], b = s.b[i], y = lumaOf(r, g, b);
+      if (y > 0.04) validCount++;
+      if (isColoredAccentLight(r, g, b)) { coloredCount++; continue; }
+      const spW = sw ? sw[i] : 1;
+      cleanYs.push(y);
+      const hs = rgbToHs(r, g, b);
+      if (hs.v > 0.04) cleanSats.push(hs.s);
+      if (y > 0.2 && y < 0.8) {
+        mr += r * spW; mg += g * spW; mb += b * spW; mw += spW;
+        const isNeutral = hs.s <= 0.16;
+        const isSkin = ((hs.h >= 0 && hs.h <= 48) || hs.h >= 352) && hs.s >= 0.10 && hs.s <= 0.54;
+        if (isNeutral || isSkin) {
+          anchorR.push(r / Math.max(y, 0.05));
+          anchorG.push(g / Math.max(y, 0.05));
+          anchorB.push(b / Math.max(y, 0.05));
+        }
+      }
+    }
+    const coloredLightFraction = validCount > 0 ? coloredCount / validCount : 0;
+    // Fallback to raw stats only if >88% of the entire frame is extreme colored light
+    if (cleanYs.length < Math.max(12, n * 0.12)) {
+      const raw = sampleStats(s);
+      raw.coloredLightFraction = coloredLightFraction;
+      return raw;
+    }
+    cleanYs.sort((a, b) => a - b);
+    cleanSats.sort((a, b) => a - b);
+    const p50 = pct(cleanYs, 0.5);
+    let mid;
+    if (mw > 0) {
+      mid = [mr / mw, mg / mw, mb / mw];
+    } else if (anchorR.length >= 8) {
+      const nr = trimmedMean(anchorR, 0.10), ng = trimmedMean(anchorG, 0.10), nb = trimmedMean(anchorB, 0.10);
+      const scale = Math.max(0.15, p50);
+      mid = [nr * scale, ng * scale, nb * scale];
+    } else {
+      mid = sampleStats(s).mid;
+    }
+    let sm = 0; for (const v of cleanSats) sm += v;
+    return {
+      n: cleanYs.length,
+      p5: pct(cleanYs, 0.05),
+      p50,
+      p95: pct(cleanYs, 0.95),
+      mid,
+      sat: cleanSats.length ? sm / cleanSats.length : 0,
+      satMed: pct(cleanSats, 0.5),
+      coloredLightFraction
+    };
+  }
+
   function transformSamples(s, compiled) {
-    const o = { n: s.n, r: new Float32Array(s.n), g: new Float32Array(s.n), b: new Float32Array(s.n) };
+    const o = { n: s.n, r: new Float32Array(s.n), g: new Float32Array(s.n), b: new Float32Array(s.n), w: s.w || null };
     for (let i = 0; i < s.n; i++) { const t = compiled.apply(s.r[i], s.g[i], s.b[i]); o.r[i] = t[0]; o.g[i] = t[1]; o.b[i] = t[2]; }
     return o;
   }
@@ -304,20 +418,40 @@
     return out('rec709', tag.kind === 'rec709' ? 'high' : 'medium', reasons.join(', '));
   }
 
-  /** What a typical natural podcast frame looks like (used when no reference camera is chosen). */
+  /** v6.1: Balanced Cinematic & Studio target presets (replace overly extreme legacy Natural target). */
+  const CINEMATIC_TARGET = { id: 'cinematic', label: 'Cinematic Balanced', p5: 0.045, p50: 0.41, p95: 0.86, mid: [0.435, 0.412, 0.388], sat: 0.24 };
+  const TARGETS = {
+    cinematic: CINEMATIC_TARGET,
+    warm:      { id: 'warm',      label: 'Warm Studio',        p5: 0.050, p50: 0.42, p95: 0.87, mid: [0.455, 0.418, 0.378], sat: 0.26 },
+    neutral:   { id: 'neutral',   label: 'Clean Neutral',      p5: 0.050, p50: 0.43, p95: 0.88, mid: [0.430, 0.430, 0.430], sat: 0.23 },
+  };
+  /** Legacy target kept for backward compatibility when ref === 'natural'. */
   const NATURAL_TARGET = { p5: 0.07, p50: 0.45, p95: 0.88, mid: [0.5, 0.455, 0.41], sat: 0.3 };
   function log2(v) { return Math.log(Math.max(v, 1e-6)) / Math.LN2; }
-  function limitGrade(g) {
+  function limitGrade(g, conservative) {
+    if (conservative) {
+      g.exposure = clamp(g.exposure, -0.45, 0.45);
+      g.contrast = clamp(g.contrast, -12, 15);
+      g.highlights = clamp(g.highlights, -25, 25);
+      g.shadows = clamp(g.shadows, -25, 25);
+      g.temperature = clamp(g.temperature, -18, 18);
+      g.tint = clamp(g.tint, -18, 18);
+      g.saturation = clamp(g.saturation, -15, 12);
+      return g;
+    }
     g.exposure = clamp(g.exposure, -2, 2); g.contrast = clamp(g.contrast, -50, 50); g.highlights = clamp(g.highlights, -50, 50); g.shadows = clamp(g.shadows, -50, 50);
     g.temperature = clamp(g.temperature, -50, 50); g.tint = clamp(g.tint, -50, 50); g.saturation = clamp(g.saturation, -60, 40);
     return g;
   }
-  /** Finds a grade for one camera so that its percentile luma, white balance and saturation match the target stats. */
+  /** Finds a grade for one camera using colored-light-immune neutral + skin-tone anchored statistics. */
   function matchCameraToTarget(samples, profileId, base, target, opts) {
     opts = opts || {};
+    const conservative = !!opts.conservative;
+    const damp = opts.damp != null ? opts.damp : (conservative ? 0.72 : 1.0);
+    const statsFn = opts.rawStats ? sampleStats : sampleStatsClean;
     const g = clampGrade(Object.assign({}, base));
     for (const k of ['exposure', 'contrast', 'highlights', 'shadows', 'temperature', 'tint', 'saturation']) g[k] = 0;
-    const before = sampleStats(transformSamples(samples, compileGrade(g, profileId)));
+    const before = statsFn(transformSamples(samples, compileGrade(g, profileId)));
     let st = before, it = 0, best = null;
     const iters = opts.iterations || 14;
     const errOf = x => Math.abs(x.p50 - target.p50) * 4 + Math.abs((x.p95 - x.p5) - (target.p95 - target.p5)) * 2 + Math.abs(x.p5 - target.p5) + Math.abs(x.p95 - target.p95)
@@ -334,30 +468,46 @@
       g.tint += clamp(-2.2 * gm / 0.6 * 50 * 0.7, -20, 20);
       const f = (1 + g.saturation / 100) * Math.pow(clamp(target.sat / Math.max(st.sat, 0.02), 0.5, 2), 0.8);
       g.saturation = (f - 1) * 100;
-      limitGrade(g);
-      st = sampleStats(transformSamples(samples, compileGrade(g, profileId)));
+      limitGrade(g, conservative);
+      st = statsFn(transformSamples(samples, compileGrade(g, profileId)));
       const e = errOf(st); if (!best || e < best.e) best = { e, g: Object.assign({}, g), st };
       if (Math.abs(st.p50 - target.p50) < 0.004 && Math.abs(st.p95 - st.p5 - (target.p95 - target.p5)) < 0.01 && Math.abs(Math.log(st.mid[0] / st.mid[2]) - Math.log(target.mid[0] / target.mid[2])) < 0.01) break;
     }
-    if (best) { for (const k of GRADE_KEYS) g[k] = best.g[k]; st = best.st; }     // keep the best iteration, not just the last one
+    if (best) { for (const k of GRADE_KEYS) g[k] = best.g[k]; st = best.st; }
+    // Apply damped pull & conservative cinematic caps so Auto-Match never looks extreme or garish
+    if (damp < 0.999) {
+      for (const k of ['exposure', 'contrast', 'highlights', 'shadows', 'temperature', 'tint', 'saturation']) g[k] *= damp;
+      limitGrade(g, conservative);
+      st = statsFn(transformSamples(samples, compileGrade(g, profileId)));
+    }
     for (const k of GRADE_KEYS) g[k] = Math.round(g[k] * 100) / 100;
-    return { grade: clampGrade(g), before, after: st, iterations: it + 1 };
+    const coloredLightPct = Math.round((before.coloredLightFraction || 0) * 100);
+    return { grade: clampGrade(g), before, after: st, iterations: it + 1, coloredLightPct };
   }
-  /** cams: [{ id, samples, profileId, grade }]; ref: camera id, or 'natural'. Returns { grades, reports, target }. */
+  /** cams: [{ id, samples, profileId, grade }]; ref: camera id, 'cinematic', 'warm', 'neutral', or 'natural'. */
   function autoMatch(cams, ref, opts) {
     opts = opts || {};
-    let target;
-    const refCam = ref && ref !== 'natural' ? cams.find(c => c.id === ref) : null;
+    let target, isPresetTarget = false;
+    const presetTarget = ref && TARGETS[ref] ? TARGETS[ref] : null;
+    const refCam = ref && !presetTarget && ref !== 'natural' ? cams.find(c => c.id === ref) : null;
     const grades = {}, reports = {};
     if (refCam) {
-      const g0 = clampGrade(Object.assign(defaultGrade(), refCam.grade || {}));   // the reference keeps whatever grade it already has
+      const g0 = clampGrade(Object.assign(defaultGrade(), refCam.grade || {}));
       grades[refCam.id] = g0;
-      target = sampleStats(transformSamples(refCam.samples, compileGrade(g0, refCam.profileId)));
-      reports[refCam.id] = { reference: true, before: target, after: target, iterations: 0 };
-    } else target = NATURAL_TARGET;
+      target = sampleStatsClean(transformSamples(refCam.samples, compileGrade(g0, refCam.profileId)));
+      const coloredLightPct = Math.round((target.coloredLightFraction || 0) * 100);
+      reports[refCam.id] = { reference: true, before: target, after: target, iterations: 0, coloredLightPct };
+    } else if (presetTarget) {
+      target = presetTarget;
+      isPresetTarget = true;
+    } else {
+      target = ref === 'natural' ? NATURAL_TARGET : CINEMATIC_TARGET;
+      isPresetTarget = ref !== 'natural';
+    }
+    const matchOpts = Object.assign({}, opts, isPresetTarget && opts.conservative === undefined ? { conservative: true, damp: 0.72 } : {});
     for (const c of cams) {
       if (refCam && c.id === refCam.id) continue;
-      const r = matchCameraToTarget(c.samples, c.profileId, Object.assign({}, c.grade), target, opts);
+      const r = matchCameraToTarget(c.samples, c.profileId, Object.assign({}, c.grade), target, matchOpts);
       r.grade.profile = (c.grade && c.grade.profile) || 'auto';
       grades[c.id] = r.grade; reports[c.id] = r;
     }
@@ -461,11 +611,11 @@
   }
 
   return {
-    PROFILES, PROFILE_OPTIONS, GRADE_LIMITS, GRADE_KEYS, NATURAL_TARGET,
+    PROFILES, PROFILE_OPTIONS, GRADE_LIMITS, GRADE_KEYS, NATURAL_TARGET, CINEMATIC_TARGET, TARGETS,
     classifyColorTag, resolveProfile, inputTransform, brandHint, detectProfile,
     defaultGrade, clampGrade, gradeIsNeutral, compileGrade, gradePixel, gradeKey, wbGains, skinWeight,
     buildLut3D, toCube, parseCube, sampleLut, curvesToTexture,
-    rgbaToSamples, mergeSamples, sampleStats, transformSamples, matchCameraToTarget, autoMatch, describeStats,
+    rgbaToSamples, mergeSamples, sampleStats, sampleStatsClean, isColoredAccentLight, transformSamples, matchCameraToTarget, autoMatch, describeStats,
     applyToImageData, createGlRenderer,
     clogLin, slog3Lin, vlogLin, hlgInv, pqInv, shoulder, srgbToLin, linToSrgb
   };

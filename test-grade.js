@@ -237,6 +237,35 @@ const srcOf = buf => ({ size: buf.length, read: async (o, l) => new Uint8Array(b
     const k0 = G.gradeKey(G.defaultGrade(), 'rec709'); for (const k of G.GRADE_KEYS) assert.notStrictEqual(G.gradeKey(Object.assign(G.defaultGrade(), { [k]: 5 }), 'rec709'), k0, k);
     assert.notStrictEqual(G.gradeKey(G.defaultGrade(), 'flat'), k0);
   });
+  await test('v6.1 Colored-light immunity: 35% neon purple/cyan LED background does not swing WB off neutral', () => {
+    const clean = makeScene(6000, 42);
+    const lit = { n: clean.n, r: new Float32Array(clean.r), g: new Float32Array(clean.g), b: new Float32Array(clean.b) };
+    for (let i = 0; i < Math.floor(clean.n * 0.35); i++) {
+      if (i % 2 === 0) { lit.r[i] = 0.84; lit.g[i] = 0.08; lit.b[i] = 0.92; } // neon purple/magenta
+      else             { lit.r[i] = 0.05; lit.g[i] = 0.86; lit.b[i] = 0.95; } // neon cyan
+    }
+    const resRef = G.autoMatch([
+      { id: 'ref', samples: clean, profileId: 'rec709', grade: G.defaultGrade() },
+      { id: 'lit', samples: lit,   profileId: 'rec709', grade: G.defaultGrade() },
+    ], 'ref');
+    assert.ok(resRef.reports.lit.coloredLightPct >= 30, 'detected >=30% colored light, got ' + resRef.reports.lit.coloredLightPct);
+    assert.ok(Math.abs(resRef.grades.lit.temperature) <= 4, 'WB temp unaffected by purple/cyan LEDs: ' + resRef.grades.lit.temperature);
+    assert.ok(Math.abs(resRef.grades.lit.tint) <= 4, 'WB tint unaffected by purple/cyan LEDs: ' + resRef.grades.lit.tint);
+    assert.ok(Math.abs(resRef.grades.lit.saturation) <= 8, 'saturation not crushed by LEDs: ' + resRef.grades.lit.saturation);
+  });
+  await test('v6.1 Cinematic Balanced target stays strictly within conservative guardrails (never extreme)', () => {
+    const scene = makeScene(5000, 77);
+    const extreme = mapSamples(scene, (r, g, b) => [clamp01(r * 0.35 * 1.4), clamp01(g * 0.35), clamp01(b * 0.35 * 0.55)]);
+    const res = G.autoMatch([{ id: 'ext', samples: extreme, profileId: 'rec709', grade: G.defaultGrade() }], 'cinematic');
+    const g = res.grades.ext;
+    assert.ok(Math.abs(g.exposure) <= 0.45 + 1e-6, 'exposure capped at ±0.45: ' + g.exposure);
+    assert.ok(Math.abs(g.temperature) <= 18 + 1e-6, 'temp capped at ±18: ' + g.temperature);
+    assert.ok(Math.abs(g.tint) <= 18 + 1e-6, 'tint capped at ±18: ' + g.tint);
+    assert.ok(g.contrast >= -12 - 1e-6 && g.contrast <= 15 + 1e-6, 'contrast capped: ' + g.contrast);
+    assert.ok(Math.abs(g.shadows) <= 25 + 1e-6, 'shadows capped: ' + g.shadows);
+    assert.ok(Math.abs(g.highlights) <= 25 + 1e-6, 'highlights capped: ' + g.highlights);
+    assert.ok(g.saturation >= -15 - 1e-6 && g.saturation <= 12 + 1e-6, 'saturation capped: ' + g.saturation);
+  });
   console.log('\n' + (failed ? failed + ' grade test(s) FAILED' : 'All ' + passed + ' grade unit tests passed!'));
   process.exit(failed ? 1 : 0);
 })();
