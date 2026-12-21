@@ -511,9 +511,10 @@
           else togglePlay();
         };
       } else if (state.step === 'grade') {
-        pBtn.textContent = 'Auto-Match All Cameras';
-        pBtn.disabled = camCount < 1;
-        pBtn.onclick = () => { if ($('gradeAutoAllBtn')) $('gradeAutoAllBtn').click(); };
+        // v6.0.1: the single Auto-Match CTA lives inside the Grade panel (#gradeAutoAllBtn) — no duplicate here.
+        pBtn.hidden = true;
+        pBtn.onclick = null;
+        if ($('gradeAutoAllBtn')) $('gradeAutoAllBtn').disabled = camCount < 1;
       } else if (state.step === 'words') {
         pBtn.textContent = hasWords ? 'Transcript PDF' : 'Transcribe (Whisper)';
         pBtn.onclick = () => { if (hasWords) exportTranscriptPdf(); else transcribeAuto(); };
@@ -1987,91 +1988,7 @@
       vw.append(keyBadge, nameLbl);
 
       const nudge = document.createElement('div');
-      nudge.className = 'mv-nudge';
-      const mkBtn = (txt, deltaSec, tip) => {
-        const b = document.createElement('button');
-        b.textContent = txt;
-        b.title = tip;
-        b.onclick = e => {
-          e.stopPropagation();
-          pushUndo();
-          cam.offsetSec = Math.round((cam.offsetSec + deltaSec) * 1000) / 1000;
-          cam.syncConfidence = 'Manual';
-          cam.syncMethod = 'manual';
-          offLbl.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
-          renderCameraImportCards();
-          renderVideoTracks();
-          updateMulticamMonitors(true);
-        };
-        return b;
-      };
-      const offLbl = document.createElement('span');
-      offLbl.className = 'mv-offset';
-      offLbl.title = 'Click to type exact offset (e.g. -1.5 or -1500ms)';
-      offLbl.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
-      offLbl.onclick = e => {
-        e.stopPropagation();
-        const inp = document.createElement('input');
-        inp.type = 'text';
-        inp.className = 'mv-offset-input';
-        inp.value = cam.offsetSec.toFixed(2);
-        let committed = false;
-        const commit = () => {
-          if (committed) return;
-          committed = true;
-          const raw = inp.value.trim().toLowerCase();
-          let val = parseFloat(raw);
-          if (!Number.isNaN(val)) {
-            if (raw.endsWith('ms')) val = val / 1000;
-            pushUndo();
-            cam.offsetSec = Math.round(val * 1000) / 1000;
-            cam.syncConfidence = 'Manual';
-            cam.syncMethod = 'manual';
-            renderCameraImportCards();
-            renderVideoTracks();
-            updateMulticamMonitors(true);
-          }
-          offLbl.textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + 's';
-          if (inp.parentNode) inp.replaceWith(offLbl);
-        };
-        inp.onkeydown = ev => {
-          ev.stopPropagation();
-          if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
-          else if (ev.key === 'Escape') { if (inp.parentNode) inp.replaceWith(offLbl); }
-        };
-        inp.onblur = commit;
-        offLbl.replaceWith(inp);
-        inp.focus();
-        inp.select();
-      };
-      const rstBtn = document.createElement('button');
-      rstBtn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M20 11a8 8 0 0 0-14.3-4.3L4 8.5\"/><path d=\"M4 4v4.5h4.5\"/><path d=\"M4 13a8 8 0 0 0 14.3 4.3L20 15.5\"/><path d=\"M20 20v-4.5h-4.5\"/></svg>";
-      rstBtn.title = 'Reset offset to 0.00s';
-      rstBtn.onclick = e => {
-        e.stopPropagation();
-        pushUndo();
-        cam.offsetSec = 0;
-        cam.syncConfidence = null;
-        cam.syncMethod = null;
-        offLbl.textContent = '+0.00s';
-        renderCameraImportCards();
-        renderVideoTracks();
-        updateMulticamMonitors(true);
-      };
-      const chkBtn = document.createElement('button');
-      chkBtn.textContent = '🔊';
-      chkBtn.title = 'Listen to Cam + Master together for 3s to check sync by ear';
-      chkBtn.onclick = e => { e.stopPropagation(); playSyncCheck(cam); };
-
-      const visBtn = document.createElement('button');
-      visBtn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>";
-      visBtn.title = 'Visual Sync (works even with no original camera audio)';
-      visBtn.onclick = e => { e.stopPropagation(); visualSyncCamera(cam); };
-      const matchBtn = document.createElement('button');
-      matchBtn.innerHTML = "<svg class=\"ico\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"12\" cy=\"12\" r=\"7.5\"/><circle cx=\"12\" cy=\"12\" r=\"2.5\"/><path d=\"M12 2v3M12 19v3M2 12h3M19 12h3\"/></svg>";
-      matchBtn.title = 'Match Playhead: lock a visual frame to the current audio playhead';
-      matchBtn.onclick = e => { e.stopPropagation(); openMatchPlayheadModal(cam); };
-
+      nudge.className = 'mv-chip-row';
       const chip = document.createElement('button');
       const isSynced = !!(cam.syncConfidence && cam.syncConfidence !== 'Unsynced');
       chip.className = 'mv-offset-chip' + (isSynced ? ' synced' : '');
@@ -2154,7 +2071,6 @@
       $('pgmBadge').textContent = 'PGM · ' + formatCamLabel(activeCam, idx - 1);
       if (pgmFloat.on) $('pgmFloatCam').textContent = formatCamLabel(activeCam, idx - 1);
     }
-    if (state.workspaceMode === 'grade') scheduleGradeThumbs();
     drawFsPreview();
   }
 
@@ -3022,10 +2938,24 @@
   let _wheelCursorX = 0;
   let _scrollRaf = 0;
 
+  // v6.0.1: the track-header column width is CSS-driven (--tl-head-w, differs per density) — always measure it, never hardcode.
+  const TL_HEAD_FALLBACK_PX = 184;
+  function getTrackHeadWidth() {
+    const sp = document.querySelector('#tlScroller .track-head-spacer') || document.querySelector('#tlScroller .track-head');
+    const w = sp ? sp.getBoundingClientRect().width : 0;
+    return w > 40 ? w : TL_HEAD_FALLBACK_PX;
+  }
+  // Viewport-relative X (px from the left edge of the lane area) for a pointer clientX
+  function clientXToLaneX(clientX) {
+    const sc = $('tlScroller');
+    const scRect = sc ? sc.getBoundingClientRect() : { left: 0 };
+    return clientX - scRect.left - getTrackHeadWidth();
+  }
+
   function getTimelineViewportPx() {
     const sc = $('tlScroller');
     if (!sc) return 800;
-    return Math.max(200, sc.clientWidth - 184);
+    return Math.max(200, sc.clientWidth - getTrackHeadWidth());
   }
 
   function getTimelineView() {
@@ -3240,7 +3170,7 @@
     container.classList.toggle('trk-tight', state.trackHeight < 60);
     const v = getTimelineView();
     const w = v.width;
-    if ($('tlCanvasStage')) $('tlCanvasStage').style.minWidth = (184 + w) + 'px';
+    if ($('tlCanvasStage')) $('tlCanvasStage').style.minWidth = (getTrackHeadWidth() + w) + 'px';
     if ($('rulerScroll')) $('rulerScroll').style.width = w + 'px';
 
     drawRuler(w);
@@ -3796,7 +3726,7 @@
       const sc = $('tlScroller');
       if (!sc || state.duration <= 0) return;
       const scRect = sc.getBoundingClientRect();
-      const vpX = clientX - scRect.left - 184;
+      const vpX = clientXToLaneX(clientX);
       const view = getTimelineView();
       const rawT = TV.xToTime(view, vpX);
       if (rawT < 0) {
@@ -3821,7 +3751,7 @@
       lastTs = ts;
       if (sc) {
         const scRect = sc.getBoundingClientRect();
-        const vpX = lastClientX - scRect.left - 184;
+        const vpX = clientXToLaneX(lastClientX);
         const vel = TV.computeEdgeAutoScroll(vpX, getTimelineViewportPx(), 40);
         if (Math.abs(vel) > 1) {
           setTimelineScroll(state.scroll + vel * dt, true);
@@ -3864,7 +3794,7 @@
       const sc = $('tlScroller');
       if (!sc) return 0;
       const scRect = sc.getBoundingClientRect();
-      const vpX = clientX - scRect.left - 184;
+      const vpX = clientXToLaneX(clientX);
       return TV.xToTime(getTimelineView(), vpX);
     };
     const updateSelFromClientX = clientX => {
@@ -3884,7 +3814,7 @@
       lastTs = ts;
       if (sc) {
         const scRect = sc.getBoundingClientRect();
-        const vpX = lastClientX - scRect.left - 184;
+        const vpX = clientXToLaneX(lastClientX);
         const vel = TV.computeEdgeAutoScroll(vpX, getTimelineViewportPx(), 40);
         if (Math.abs(vel) > 1) {
           setTimelineScroll(state.scroll + vel * dt, true);
@@ -6752,7 +6682,6 @@
   function gradeRefresh() {
     if (isStudioStep()) updateMulticamMonitors(true);
     if (fsState.open) drawFsPreview();
-    scheduleGradeThumbs();
   }
 
   // ---- panel
@@ -6761,20 +6690,7 @@
     ['Colour', [['temperature', 'Temperature', -50, 50, 1], ['tint', 'Tint', -50, 50, 1], ['saturation', 'Saturation', -100, 100, 1], ['vibrance', 'Vibrance / skin protect', -100, 100, 1]]],
     ['Lift / Gamma / Gain', [['lift', 'Lift', -50, 50, 1], ['gamma', 'Gamma', -50, 50, 1], ['gain', 'Gain', -50, 50, 1]]]
   ];
-  let gradeThumbRaf = 0, gradeUndoOnce = false;
-  function scheduleGradeThumbs() {
-    if (gradeThumbRaf || state.workspaceMode !== 'grade') return;
-    gradeThumbRaf = requestAnimationFrame(() => { gradeThumbRaf = 0; drawGradeThumbs(); });
-  }
-  function drawGradeThumbs() {
-    for (const cv of document.querySelectorAll('#gradeCams canvas.gc-thumb')) {
-      const cam = state.cameras.find(c => c.id === cv.dataset.camId); if (!cam) continue;
-      const ctx = cv.getContext('2d');
-      ctx.fillStyle = '#0b0d12'; ctx.fillRect(0, 0, cv.width, cv.height);
-      if (!(cam.videoEl && cam.videoEl.videoWidth > 0)) continue;
-      if (!drawGradedVideo(ctx, cam, cv.width, cv.height)) drawVideoFit(ctx, cam.videoEl, cv.width, cv.height, 'cover');
-    }
-  }
+  let gradeUndoOnce = false;
   function gradeBadge(cam) {
     const d = cam.detected;
     if (!d) return { text: 'Detecting…', cls: 'k-wait', reason: 'Reading the colour tag and a few frames…' };
@@ -6825,7 +6741,6 @@
       const bd = gradeBadge(cam); const badge = document.createElement('span'); badge.className = 'gc-badge ' + bd.cls; badge.textContent = bd.text; badge.title = bd.reason; badge.dataset.role = 'badge';
       head.append(dot, nm, badge);
       const reason = document.createElement('div'); reason.className = 'gc-reason muted'; reason.textContent = bd.reason;
-      const th = document.createElement('canvas'); th.className = 'gc-thumb'; th.width = 320; th.height = 180; th.dataset.camId = cam.id;
       const prow = document.createElement('div'); prow.className = 'gc-row';
       const pl = document.createElement('span'); pl.textContent = 'Input profile';
       const ps = document.createElement('select'); ps.dataset.role = 'profile'; ps.title = 'Override the detected profile if the badge is wrong';
@@ -6865,10 +6780,9 @@
       mk('Export .cube', 'Download this camera grade as a .cube LUT (apply it to the camera clip in DaVinci Resolve etc.)', () => exportCube(cam, idx, Number(lutSel.value)), 'cube');
       btns.appendChild(lutSel);
       const rep = document.createElement('div'); rep.className = 'gc-report'; rep.textContent = cam.gradeReport || '';
-      card.append(head, reason, th, prow, sl, btns, rep);
+      card.append(head, reason, prow, sl, btns, rep);
       wrap.appendChild(card);
     });
-    scheduleGradeThumbs();
   }
   function exportCube(cam, idx, N) {
     const grade = cam.grade || G.defaultGrade(), pid = camProfileId(cam);
@@ -7685,9 +7599,7 @@
       }
       if (intent === 'h-zoom') {       // ⌘/Ctrl + wheel or trackpad pinch -> cursor-anchored exponential zoom!
         e.preventDefault();
-        const sc = $('tlScroller');
-        const scRect = sc ? sc.getBoundingClientRect() : { left: 0 };
-        _wheelCursorX = L.clamp(e.clientX - scRect.left - 184, 0, getTimelineViewportPx());
+        _wheelCursorX = L.clamp(clientXToLaneX(e.clientX), 0, getTimelineViewportPx());
         _wheelAccumFactor *= TV.wheelDeltaToRatio(e.deltaY, e.deltaMode, e.ctrlKey);
         if (!_wheelRaf) {
           _wheelRaf = requestAnimationFrame(() => {
@@ -8285,6 +8197,8 @@
       setStep,
       getTimelineView,
       applyZoomFactor,
+      getTrackHeadWidth,
+      clientXToLaneX,
       setTimelineScroll,
       setDurationForTest: (durSec) => { state.duration = durSec; state.pps = null; state.scroll = 0; renderTimeline(); },
       loadMulticamDemo,

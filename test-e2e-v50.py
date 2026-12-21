@@ -62,11 +62,11 @@ def run(url):
         pg.add_init_script("window.__psSttWorkerUrl = URL.createObjectURL(new Blob([%s], {type:'text/javascript'}))" % json.dumps(stub("warm")))
         pg.goto(url, wait_until="networkidle", timeout=30000)
         pg.wait_for_selector("#folderDropZone")
-        assert pg.locator("#verPill").inner_text().strip() in ("v5.0", "v5.1", "v6.0")
+        assert pg.locator("#verPill").inner_text().strip() in ("v5.0", "v5.1", "v6.0", "v6.0.1")
         for f in ("grade.js", "graphics.js", "whisper-worker.js"):
             r = pg.evaluate("async (f) => (await fetch(f)).status", f); assert r == 200, f
         assert re.search(r"v(5\.[01]|6\.0)", pg.evaluate("async () => await (await fetch('sw.js')).text()"))
-        assert re.search(r'"v(5\.[01]|6\.0)"', pg.evaluate("async () => await (await fetch('version.json')).text()"))
+        assert re.search(r'"v(5\.[01]|6\.0(\.1)?)"', pg.evaluate("async () => await (await fetch('version.json')).text()"))
         ok("v5.0 shell loaded; grade.js, graphics.js and whisper-worker.js are served and listed in the service worker")
         pg.set_input_files("#folderFileInput", dump)
         pg.wait_for_function("() => { const s = window.__podcastStudio.getState(); return s.takes.length === 6 && s.activeTakeId === 'take_1' && s.tracks.length > 0 && s.cameras.length === 3; }", timeout=90000)

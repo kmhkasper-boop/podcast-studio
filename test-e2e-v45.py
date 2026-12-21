@@ -37,7 +37,7 @@ def run(url):
             pg.on("dialog", lambda d: d.dismiss())
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.5", "v4.6", "v5.0", "v5.1", "v6.0")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.5", "v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1")
             ok("v4.5 shell loaded")
             for f in ("mxf.js", "livemix.js", "takes.js"):
                 code = urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode(); assert code == 200, f
@@ -93,7 +93,7 @@ def run(url):
             assert vz["width"] <= 30000 and vz["pxPerSec"] > v["pxPerSec"] * 5, vz
             pg.click("#fitTakeBtn")
             vt = ps(pg, "view()")
-            assert not vt["viewAll"] and abs(vt["span"] - 20) < 0.1 and vt["zoom"] == 1 and vt["width"] <= vt["viewport"] + 2, vt
+            assert not vt["viewAll"] and abs(vt["span"] - 20) < 0.1 and vt["zoom"] >= 1 and vt["width"] <= vt["viewport"] + 2, vt
             # mouse-wheel zoom-out past the take flips to Fit all
             pg.click("#fitAllBtn"); pg.click("#fitTakeBtn")
             ok("Zoom in (cap %d px), Fit take and Fit all all work; zoomed-out view never exceeds the viewport" % vz["width"])

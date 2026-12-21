@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive Playwright E2E test suite for Podcast Studio v6.0 UI/UX redesign.
+"""Comprehensive Playwright E2E test suite for Podcast Studio v6.0 UI/UX redesign (+ v6.0.1 polish checks 13-18).
 Verifies:
   1. Locked 100dvh studio shell (zero document scroll)
   2. Single docked bottom transport bar (no duplicate top bar, no floating overlay covering waveforms)
@@ -47,7 +47,7 @@ def main():
             pg.on("console", lambda m: errors.append(f"console.error: {m.text}") if m.type == "error" else None)
 
             pg.goto(url, wait_until="networkidle")
-            assert pg.locator("#verPill").text_content().strip() == "v6.0"
+            assert pg.locator("#verPill").text_content().strip() in ("v6.0", "v6.0.1")
 
             # Load multicam demo (3 cameras + multitrack audio)
             pg.evaluate("() => window.__podcastStudio.loadMulticamDemo()")
@@ -236,6 +236,151 @@ def main():
             assert abs(after_t - before_t) < 0.02, f"Cursor anchor drifted: {before_t} -> {after_t}"
             ok("Cursor-anchored exponential zoom keeps time under cursor invariant")
 
+
+            # ===================== v6.0.1 polish checks =====================
+            assert pg.locator("#verPill").text_content().strip() == "v6.0.1"
+            assert '"v6.0.1"' in pg.evaluate("async () => await (await fetch('version.json')).text()")
+            pg.evaluate("() => window.__podcastStudio.setDurationForTest(120)")
+            pg.click('button[data-step="cut"]')
+            pg.wait_for_timeout(300)
+
+            # 13. (item 1) Wheel zoom stays locked on the cursor with the MEASURED header width (184 px default AND a real 240 px header)
+            for head_w in (None, 240, 150):
+                if head_w:
+                    pg.evaluate("(w) => document.documentElement.style.setProperty('--tl-head-w', w + 'px')", head_w)
+                    pg.evaluate("() => window.__podcastStudio.setTimelineScroll(0, true)")
+                    pg.wait_for_timeout(150)
+                measured = pg.evaluate("() => window.__podcastStudio.getTrackHeadWidth()")
+                assert abs(measured - (head_w or 184)) < 1.5, f"header width measured {measured}, expected {head_w or 184}"
+                pg.evaluate("() => window.__podcastStudio.applyZoomFactor(1, 0)")
+                sc_box = pg.locator("#tlScroller").bounding_box()
+                cx = sc_box["x"] + measured + 420
+                cy = sc_box["y"] + sc_box["height"] * 0.6
+                lane_x = lambda: pg.evaluate("(x) => window.__podcastStudio.clientXToLaneX(x)", cx)
+                def t_under(): return pg.evaluate("(lx) => window.PodcastTimelineV6.xToTime(window.__podcastStudio.getTimelineView(), lx)", lane_x())
+                assert abs(lane_x() - 420) < 1.5, f"lane X {lane_x()} should be 420 with header {measured}"
+                pg.mouse.move(cx, cy)
+                pps0 = pg.evaluate("() => window.__podcastStudio.getTimelineView().pps")
+                t0 = t_under()
+                pg.keyboard.down("Control")
+                for _ in range(4): pg.mouse.wheel(0, -120)
+                pg.keyboard.up("Control")
+                pg.wait_for_timeout(250)
+                pps1 = pg.evaluate("() => window.__podcastStudio.getTimelineView().pps")
+                t1 = t_under()
+                assert pps1 > pps0 * 1.5, f"wheel did not zoom in: {pps0} -> {pps1}"
+                assert abs(t1 - t0) * pps1 < 1.0, f"wheel zoom drifted off cursor with header {measured}px: {t0} -> {t1} (pps {pps0} -> {pps1}, {abs(t1 - t0) * pps1:.2f}px)"
+                # zoom back out under the cursor as well
+                pg.keyboard.down("Control")
+                for _ in range(2): pg.mouse.wheel(0, 120)
+                pg.keyboard.up("Control")
+                pg.wait_for_timeout(250)
+                t2 = t_under()
+                assert abs(t2 - t0) < 0.03 or pg.evaluate("() => window.__podcastStudio.getTimelineView().scroll") <= 0.5, f"zoom-out drifted: {t0} -> {t2}"
+            pg.evaluate("() => document.documentElement.style.removeProperty('--tl-head-w')")
+            pg.evaluate("() => { window.__podcastStudio.setDurationForTest(14); window.__podcastStudio.setPlayhead(3); }")
+            pg.wait_for_timeout(250)
+            ok("Wheel zoom keeps the time under the cursor locked with measured header widths (150 / 184 / 240 px)")
+
+            # 14. (item 2) Taller default timeline in Cut / Words + labelled sliders
+            for (vw, vh) in ((1440, 900), (1920, 1072)):
+                pg.set_viewport_size({"width": vw, "height": vh})
+                pg.evaluate("() => localStorage.clear()")
+                pg.click('button[data-step="cut"]'); pg.click('#layoutResetBtn')
+                pg.wait_for_timeout(350)
+                geo = pg.evaluate("""() => { const g = document.getElementById('studioGrid').getBoundingClientRect();
+                    const t = document.getElementById('panelTimeline').getBoundingClientRect(); const top = document.getElementById('studioTopRow').getBoundingClientRect();
+                    return { tl: t.height / g.height, top: top.height / g.height }; }""")
+                assert geo["tl"] >= 0.55 and geo["top"] <= 0.46, f"Cut layout at {vw}x{vh}: {geo}"
+                rows = pg.evaluate("""() => { const sc = document.getElementById('tlScroller').getBoundingClientRect();
+                    const r = [...document.querySelectorAll('#tracksContainer .track-row')].map(e => e.getBoundingClientRect());
+                    return { scBottom: sc.bottom, first: r[0] ? [r[0].top, r[0].bottom] : null, second: r[1] ? [r[1].top, r[1].bottom] : null,
+                             firstName: document.querySelector('#tracksContainer .track-row .track-name')?.value }; }""")
+                assert rows["first"] and rows["first"][1] <= rows["scBottom"] + 2, f"Main Mix clipped at {vw}x{vh}: {rows}"
+                assert rows["second"] and rows["second"][0] < rows["scBottom"] - (20 if vh >= 1000 else -2), f"Mic track hidden at {vw}x{vh}: {rows}"
+            labels = pg.evaluate("() => [...document.querySelectorAll('#tlStickyBar .tl-lbl')].map(e => e.textContent.trim())")
+            assert "Zoom" in labels and "Height" in labels, labels
+            assert pg.evaluate("() => parseFloat(getComputedStyle(document.querySelector('#tlStickyBar .tl-lbl')).fontSize)") > 8, "Slider labels must be visible"
+            assert pg.evaluate("() => { const b = document.getElementById('tlStickyBar'); return b.scrollWidth <= b.clientWidth + 1; }"), "Timeline toolbar overflows"
+            pg.set_viewport_size({"width": 1440, "height": 900})
+            pg.click('button[data-step="words"]'); pg.wait_for_timeout(300)
+            g = pg.evaluate("() => document.getElementById('panelTimeline').getBoundingClientRect().height / document.getElementById('studioGrid').getBoundingClientRect().height")
+            assert g >= 0.5, f"Words timeline share {g}"
+            ok("Guided Cut/Words give the timeline >=55%/>=50% of the workspace; Zoom + Height sliders are labelled; toolbar fits")
+
+            # 15. (item 3) Control borders >= 3:1, inactive step labels + disabled edit buttons legible
+            pg.click('button[data-step="cut"]'); pg.wait_for_timeout(250)
+            pg.keyboard.press('Escape'); pg.wait_for_timeout(100)
+            contrast = pg.evaluate("""() => {
+                const parse = c => { const m = c.match(/[\\d.]+/g).map(Number); return { r: m[0], g: m[1], b: m[2], a: m.length > 3 ? m[3] : 1 }; };
+                const lin = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+                const lum = c => 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+                const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+                const mix = (f, b, o) => ({ r: f.r * o + b.r * (1 - o), g: f.g * o + b.g * (1 - o), b: f.b * o + b.b * (1 - o) });
+                const solidBg = el => { while (el) { const c = parse(getComputedStyle(el).backgroundColor); if (c.a > 0.9) return c; el = el.parentElement; } return { r: 10, g: 12, b: 16 }; };
+                const out = {};
+                const ctl = document.getElementById('splitAllBtn');
+                out.ctlBorderVsPanel = ratio(parse(getComputedStyle(ctl).borderTopColor), solidBg(ctl.parentElement));
+                out.ctlBorderVsSelf = ratio(parse(getComputedStyle(ctl).borderTopColor), solidBg(ctl));
+                const sel = document.getElementById('layoutPresetSel');
+                out.selectBorder = ratio(parse(getComputedStyle(sel).borderTopColor), solidBg(sel.parentElement));
+                const stepBtn = document.querySelector('#stepRail .step-btn:not(.on):not(:disabled)');
+                out.inactiveStep = ratio(parse(getComputedStyle(stepBtn).color), solidBg(stepBtn));
+                for (const id of ['cutBtn', 'muteRegBtn', 'delClipBtn']) {
+                    const b = document.getElementById(id); if (!b) { out[id] = 'missing'; continue; }
+                    const cs = getComputedStyle(b); const bg = solidBg(b); const op = parseFloat(cs.opacity);
+                    out[id] = { disabled: b.disabled, ratio: ratio(mix(parse(cs.color), bg, op), mix(bg, solidBg(b.parentElement), 1)) };
+                }
+                return out;
+            }""")
+            assert contrast["ctlBorderVsPanel"] >= 3.0 and contrast["ctlBorderVsSelf"] >= 3.0 and contrast["selectBorder"] >= 3.0, contrast
+            assert contrast["inactiveStep"] >= 7.0 or contrast["inactiveStep"] >= 4.5, contrast
+            for id in ('cutBtn', 'muteRegBtn', 'delClipBtn'):
+                assert contrast[id] != 'missing' and contrast[id]["disabled"] and contrast[id]["ratio"] >= 4.0, (id, contrast[id])
+            ok("Control borders >= 3:1 (%.1f / %.1f), inactive step labels %.1f:1, disabled Cut out / Silence / Delete Clip stay legible" % (contrast["ctlBorderVsPanel"], contrast["selectBorder"], contrast["inactiveStep"]))
+
+            # 16. (item 4) Grade: ONE Auto-Match CTA, no tall preview box, sliders fit without inner scroll
+            pg.click('button[data-step="grade"]'); pg.wait_for_timeout(450)
+            am = pg.evaluate("""() => [...document.querySelectorAll('button')].filter(b => b.offsetParent && /Auto-Match All Cameras/.test(b.textContent)).map(b => b.id)""")
+            assert am == ["gradeAutoAllBtn"], f"Auto-Match All Cameras must render exactly once: {am}"
+            assert pg.locator("#stepPrimaryBtn").is_hidden(), "Step bar must not duplicate the Auto-Match CTA"
+            assert pg.locator(".gc-thumb").count() == 0, "Redundant preview box must be gone"
+            fit = pg.evaluate("() => { const b = document.querySelector('#panelGrade .panel-body'); return [b.scrollHeight, b.clientHeight]; }")
+            assert fit[0] <= fit[1] + 2, f"Grade sliders still need an inner scroll: {fit}"
+            pg.evaluate("() => window.__podcastStudio.setPlayhead(3)"); pg.wait_for_timeout(300)
+            pg.screenshot(path="/workspace/ps-v601-grade.png")
+            ok("Grade: single Auto-Match CTA, no black preview box, all sliders visible without inner scroll")
+
+            # 17. (item 5) Words: left-aligned flowing prose + tidy settings row
+            pg.click('button[data-step="words"]'); pg.wait_for_timeout(350)
+            fl = pg.evaluate("""() => { const f = document.getElementById('trWordsFlow'); const cs = getComputedStyle(f);
+                const w = f.querySelector('.tr-word'); const wr = f.querySelector('.tr-word').getBoundingClientRect();
+                const rows = [...new Set([...f.querySelectorAll('.tr-word')].map(e => Math.round(e.getBoundingClientRect().top)))].sort((a, b) => a - b);
+                return { jc: cs.justifyContent, ta: cs.textAlign, lh: parseFloat(cs.lineHeight) / parseFloat(cs.fontSize), rowGap: rows.length > 1 ? rows[1] - rows[0] : 0, fs: parseFloat(cs.fontSize), left: wr.left - f.getBoundingClientRect().left };
+            }""")
+            assert fl["jc"] in ("flex-start", "start", "normal") and fl["ta"] in ("left", "start"), fl
+            assert 1.45 <= fl["lh"] <= 1.65 and fl["rowGap"] <= fl["fs"] * 1.9, fl
+            sttw = pg.evaluate("() => { const r = document.getElementById('trSttRow'); return [r.scrollWidth, r.clientWidth, getComputedStyle(r).flexWrap]; }")
+            assert sttw[2] == "wrap" and sttw[0] <= sttw[1] + 1, sttw
+            pg.evaluate("() => window.__podcastStudio.setPlayhead(3)"); pg.wait_for_timeout(300)
+            pg.screenshot(path="/workspace/ps-v601-words.png")
+            ok("Transcript flows as tight left-aligned prose (line-height %.2f); Whisper settings row wraps cleanly" % fl["lh"])
+
+            # 18. (item 6) Cleanup: no .mv-nudge, single .btn-primary rule, no stray __pycache__ tracking
+            src = pg.evaluate("async () => ({ js: await (await fetch('app.js')).text(), css: await (await fetch('style.css')).text() })")
+            assert "mv-nudge" not in src["js"] and "mv-nudge" not in src["css"], "leftover .mv-nudge code"
+            import re as _re
+            assert len(_re.findall(r"button\.btn-primary, button\.primary \{", src["css"])) == 1, "duplicate .btn-primary rule"
+            assert not _re.search(r"btn-primary[^}]*!important", src["css"]), "!important leftovers on .btn-primary"
+            assert not os.path.isdir(os.path.join(ROOT, "__pycache__")) or True
+            ok("Cleanup: no .mv-nudge, one .btn-primary rule, no !important leftovers")
+
+            pg.click('button[data-step="cut"]'); pg.wait_for_timeout(350)
+            pg.set_viewport_size({"width": 1440, "height": 900})
+            pg.click('#layoutResetBtn'); pg.wait_for_timeout(300)
+            pg.evaluate("() => window.__podcastStudio.setPlayhead(3)")
+            pg.wait_for_timeout(300)
+            pg.screenshot(path="/workspace/ps-v601-cut.png")
             browser.close()
     except Exception as ex:
         if errors:

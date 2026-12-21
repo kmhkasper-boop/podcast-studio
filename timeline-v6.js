@@ -7,7 +7,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const LAYOUT_VERSION = 1;
+  const LAYOUT_VERSION = 2;  // v6.0.1: new default splits (taller timeline) — resets v6.0 saved splits once
   const RULER_STEPS = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200];
 
   function clamp(v, lo, hi) {
@@ -442,9 +442,9 @@
 
   const STEP_DEFAULT_LAYOUTS = {
     sync:  { preset: 'guided', slots: { A: 'mixer',   B: 'monitor',   C: 'timeline', D: 'inspector' }, splitTop: 0.42, splitLeft: 0.56, collapsed: { A: false, B: false, D: false } },
-    cut:   { preset: 'guided', slots: { A: 'monitor', B: 'multiview', C: 'timeline', D: 'inspector' }, splitTop: 0.46, splitLeft: 0.54, collapsed: { A: false, B: false, D: true  } },
+    cut:   { preset: 'guided', slots: { A: 'monitor', B: 'multiview', C: 'timeline', D: 'inspector' }, splitTop: 0.40, splitLeft: 0.54, collapsed: { A: false, B: false, D: true  } },
     grade: { preset: 'guided', slots: { A: 'monitor', B: 'grade',     C: null,       D: null        }, splitTop: 0.92, splitLeft: 0.54, collapsed: { A: false, B: false, D: true  } },
-    words: { preset: 'guided', slots: { A: 'words',   B: 'monitor',   C: 'timeline', D: 'inspector' }, splitTop: 0.50, splitLeft: 0.50, collapsed: { A: false, B: false, D: true  } },
+    words: { preset: 'guided', slots: { A: 'words',   B: 'monitor',   C: 'timeline', D: 'inspector' }, splitTop: 0.46, splitLeft: 0.50, collapsed: { A: false, B: false, D: true  } },
   };
 
   const LAYOUT_PRESETS = {

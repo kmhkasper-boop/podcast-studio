@@ -103,7 +103,7 @@ def run(url, real_dir=None):
             pg.route("http://127.0.0.1:8789/api/transcribe", transcribe)
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1")
             ok("v4.6 shell loaded")
             for f in ("whisper-worker.js", "mxf.js", "livemix.js"):
                 assert urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode() == 200, f

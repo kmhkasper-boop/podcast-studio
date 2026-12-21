@@ -1,4 +1,4 @@
-const CACHE = 'podcast-studio-v6.0';
+const CACHE = 'podcast-studio-v6.0.1';
 const SHELL = ['./', 'index.html', 'style.css', 'lib.js', 'timeline-v6.js', 'takes.js', 'mxf.js', 'livemix.js', 'grade.js', 'graphics.js', 'transcript-pdf.js', 'whisper-worker.js', 'app.js', 'version.json', 'vendor/mp4-muxer.min.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));

@@ -14,7 +14,7 @@
   <header id="topbar">
     <span class="brand" title="Podcast Studio"><svg class="ico brand-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v6.0</span>
+    <span class="pill ver" id="verPill">v6.0.1</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
 
     <div class="topbar-sep"></div>
@@ -411,11 +411,11 @@
       <div id="gradePanel" class="grade-panel" hidden>
         <div class="grade-head">
           <strong>Grading</strong>
-          <span class="muted">Each camera's colour profile is auto-detected (container tag + frame statistics). Match everything to one reference with a click, then fine-tune. Rendered live in the Program Monitor, Floating Monitor, Full-screen Preview and the 4K / 1080p export — all local.</span>
+          <span class="muted" title="Each camera's colour profile is auto-detected (container tag + frame statistics). Match everything to one reference with a click, then fine-tune. Rendered live in the Program Monitor, Floating Monitor, Full-screen Preview and the 4K / 1080p export — all local.">Profiles are auto-detected per camera — match all to one reference, then fine-tune. Live in the monitor, preview and export.</span>
         </div>
         <div class="grade-actions">
           <label class="grade-ref">Reference <select id="gradeRefSel" title="Camera every other camera is matched to"></select></label>
-          <button id="gradeAutoAllBtn" class="primary" title="Samples the same synced moments on every camera, converts each from its input profile, then matches luma range, white balance and saturation to the reference">✨ Auto-Match All Cameras</button>
+          <button id="gradeAutoAllBtn" class="btn-primary primary" title="Samples the same synced moments on every camera, converts each from its input profile, then matches luma range, white balance and saturation to the reference">✨ Auto-Match All Cameras</button>
           <span id="gradeStatus" class="muted" role="status" aria-live="polite"></span>
         </div>
         <div id="gradeCams" class="grade-cams"></div>
@@ -574,6 +574,7 @@
             <!-- Placement Grid: VIEW (left) | EDIT TOOLS (centre) | TRACKS (right) -->
             <div id="tlStickyBar" class="tl-sticky" role="toolbar" aria-label="Timeline view and edit tools">
               <div class="tl-grp tl-grp-view">
+                <label class="tl-lbl" for="zoomSlider" title="Horizontal zoom (⌘/Ctrl + wheel)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5M8 10.5h5"/></svg>Zoom</label>
                 <button id="zoomOutBtn" class="btn-ghost btn-icon" title="Zoom out (−)" aria-label="Zoom out">−</button>
                 <input id="zoomSlider" type="range" min="0" max="1" step="0.005" value="0" aria-label="Logarithmic horizontal timeline zoom" title="Horizontal zoom (⌘/Ctrl + wheel)">
                 <button id="zoomInBtn" class="btn-ghost btn-icon" title="Zoom in (+)" aria-label="Zoom in">+</button>
@@ -582,9 +583,9 @@
                 <span id="viewSpanInfo" class="muted mono view-span-info"></span>
                 <span class="tl-div"></span>
                 <label class="tl-h-wrap" title="Track height (⌥/Alt + scroll wheel)">
-                  <span class="muted">↕</span>
+                  <span class="tl-lbl"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4v16M8 8l4-4 4 4M8 16l4 4 4-4"/></svg>Height</span>
                   <input id="trackHeightSlider" type="range" min="48" max="180" step="2" value="84" aria-label="Track height">
-                  <span id="trackHeightVal" class="mono tl-val">84px</span>
+                  <span id="trackHeightVal" class="mono tl-val">84 px</span>
                 </label>
               </div>
 
