@@ -4936,7 +4936,7 @@
         // v6.2.1: Native Render needs helper >= 4.3.1 (streamed uploads; older helpers answered 500 on big camera files)
         const hv = String(info.version || '0').split('.').map(n => parseInt(n, 10) || 0);
         state.helper.outdated = (hv[0] * 10000 + (hv[1] || 0) * 100 + (hv[2] || 0)) < 40301;
-        if (state.helper.outdated && !silent) setTimeout(() => toast('Mac Helper v' + info.version + ' is outdated — reinstall the latest Mac Helper (v4.3.1) for Native Render'), 1600);
+        if (state.helper.outdated && !silent) setTimeout(() => toast('Mac Helper v' + info.version + ' is outdated — reinstall the latest Mac Helper (v4.3.2) for Native Render'), 1600);
         try { localStorage.setItem('ps_helper_enabled', '1'); } catch {}
         updateHelperUI();
         if (!silent) toast('Connected to Local Helper v' + info.version);
@@ -5294,12 +5294,34 @@
       const plan = buildHelperRenderPlan();
       // v6.2.1: upload every camera the program actually switches to (streamed to disk by helper 4.3.1)
       const usedCams = [...new Set((plan.videoPieces || []).map(p => p.cam))];
+      // v6.2.2 zero-copy: helper 4.3.2 finds the camera originals already on this Mac (exact name + size), so tens of GB
+      // are not copied through localhost into a temp folder (that copy is what needed 79 GB of free disk).
+      const camFiles = {};
       for (const key of usedCams) {
         const cam = state.cameras[Number(key.slice(4))];
         const blob = cam && (cam.originalBlob || cam.blob);
         if (!blob) throw new Error('camera "' + (cam ? cam.name : key) + '" has no media loaded — relink the media folder first');
-        fd.append(key, blob, cam.filename || (key + '.mp4'));
+        camFiles[key] = { blob, name: (blob.name || cam.filename || (key + '.mp4')) };
       }
+      let inPlace = {};
+      const caps = (state.helper.info && state.helper.info.capabilities) || {};
+      if (caps.locate_media && usedCams.length) {
+        try {
+          $('exportProgText').textContent = 'Looking for your camera originals on this Mac (no copy needed)…';
+          const lr = await fetch(state.helper.url + '/api/locate-media', { method: 'POST', headers: helperHeaders(true),
+            body: JSON.stringify({ files: usedCams.map(k => ({ key: k, name: camFiles[k].name, size: camFiles[k].blob.size })) }) });
+          const lj = await lr.json();
+          if (lr.ok && lj && lj.ok && lj.found) inPlace = lj.found;
+        } catch {}
+      }
+      const camPaths = {};
+      let copyBytes = 0;
+      for (const key of usedCams) {
+        if (inPlace[key]) camPaths[key] = inPlace[key];
+        else { fd.append(key, camFiles[key].blob, camFiles[key].name); copyBytes += camFiles[key].blob.size; }
+      }
+      if (Object.keys(camPaths).length) plan.camPaths = camPaths;
+      if (window.__podcastStudio) window.__podcastStudio.lastNativeRender = { inPlace: Object.keys(camPaths), copied: usedCams.filter(k => !camPaths[k]), copyBytes };
       const refs = new Set(plan.overlays.map(o => o.ref));
       for (const ref of refs) {
         const ph = state.speakerPhotos.find(p => p.id === ref);
@@ -5312,13 +5334,13 @@
       }
       plan.srt = state.captions.burnIn ? L.exportSrt(state.captionCuesCache) : '';
       fd.append('plan', JSON.stringify(plan));
-      $('exportProgText').textContent = 'Rendering on your Mac via the Helper (native FFmpeg' + (state.helper.info && state.helper.info.videoToolbox ? ' + Apple Silicon encoder' : '') + ')… ' + (usedCams.length ? usedCams.length + ' camera' + (usedCams.length > 1 ? 's' : '') + ', ' + plan.videoPieces.length + ' shots' : 'audio-only');
+      $('exportProgText').textContent = 'Rendering on your Mac via the Helper (native FFmpeg' + (state.helper.info && state.helper.info.videoToolbox ? ' + Apple Silicon encoder' : '') + ')… ' + (usedCams.length ? usedCams.length + ' camera' + (usedCams.length > 1 ? 's' : '') + ', ' + plan.videoPieces.length + ' shots' + (Object.keys(camPaths).length ? ' · originals read in place, no copy' : '') : 'audio-only');
       const r = await fetch(state.helper.url + '/api/render', { method: 'POST', headers: helperHeaders(false), body: fd });
       if (!r.ok) {
         let detail = '';
         try { const j = await r.json(); detail = j && j.error ? String(j.error) : ''; } catch {}
         if (r.status === 500 && !detail) detail = 'the Mac Helper may be an old version — reinstall the latest Mac Helper';
-        if (state.helper.outdated) detail += (detail ? ' — ' : '') + 'your Mac Helper v' + state.helper.info.version + ' is outdated: reinstall Mac Helper v4.3.1';
+        if (state.helper.outdated) detail += (detail ? ' — ' : '') + 'your Mac Helper v' + state.helper.info.version + ' is outdated: reinstall Mac Helper v4.3.2';
         throw new Error('error ' + r.status + (detail ? ': ' + detail : ''));
       }
       const blob = await r.blob();

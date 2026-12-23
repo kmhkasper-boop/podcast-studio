@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Playwright E2E suite for Podcast Studio v6.2.1 + Mac Helper 4.3.1.
+"""Playwright E2E suite for Podcast Studio v6.2.1/v6.2.2 + Mac Helper 4.3.1/4.3.2.
   1. Words & Graphics: Transcript sits ABOVE Speaker Photos & Inserts; the photos drawer is collapsed in multicam,
      open in audio-only; the transcript viewport is tall (>= 280 px and most of the panel)
   2. Premiere Pro-style speaker blocks: timecode + speaker label | flowing prose; click word seeks; timecode seeks
@@ -33,7 +33,7 @@ def start_server():
 
 
 def start_helper(work):
-    env = dict(os.environ, HOME=os.path.join(work, 'home'), PODCAST_HELPER_TOKEN_FILE=os.path.join(work, 'tok'), PODCAST_HELPER_ALLOWED_ROOTS=work)
+    env = dict(os.environ, HOME=os.path.join(work, 'home'), PODCAST_HELPER_TOKEN_FILE=os.path.join(work, 'priv', 'tok'), PODCAST_HELPER_ALLOWED_ROOTS=work)
     os.makedirs(env['HOME'], exist_ok=True)
     log = open(os.path.join(work, 'helper.log'), 'w')
     proc = subprocess.Popen([sys.executable, os.path.join(ROOT, 'helper', 'server.py'), '--port', '8789'], env=env, stdout=subprocess.DEVNULL, stderr=log)
@@ -298,6 +298,39 @@ def main():
             assert abs(d1 - out_dur) < 0.2 and {s['codec_type'] for s in st1} == {'video', 'audio'}, (d1, out_dur)
             txt = pg.locator("#exportProgText").text_content()
             assert 'Done' in txt, txt
+            # v6.2.2 zero-copy: when the helper finds the camera originals on disk, the app sends paths, not 10s of GB
+            os.makedirs(os.path.join(work, 'orig'), exist_ok=True)
+            found = {}
+            for i, key in enumerate(cams_used):
+                fp = os.path.join(work, 'orig', '%s.mp4' % key)
+                subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=%s:s=640x360:r=25:d=90' % ('red', 'lime', 'blue')[i % 3], '-c:v', 'libx264', '-preset', 'ultrafast', fp], check=True)
+                found[key] = fp
+            seen = []
+            def fake_locate(route):
+                seen.append(json.loads(route.request.post_data or '{}'))
+                route.fulfill(status=200, content_type='application/json', headers={'Access-Control-Allow-Origin': '*'}, body=json.dumps({'ok': True, 'found': found}))
+            pg.route('**/api/locate-media', fake_locate)
+            tok = open(os.path.join(work, 'priv', 'tok')).read().strip()
+            pg.evaluate("t => localStorage.setItem('podcast_studio_helper_token', t)", tok)
+            def fake_health(route):
+                resp = route.fetch(); j = resp.json(); j['capabilities']['locate_media'] = True
+                route.fulfill(response=resp, body=json.dumps(j))
+            pg.route('**/api/health', fake_health)
+            pg.evaluate("() => %s.checkHelperHealth(true)" % S); pg.wait_for_timeout(400)
+            with pg.expect_request(lambda r: r.url.endswith('/api/render') and r.method == 'POST') as rq:
+                with pg.expect_download(timeout=300000) as dl:
+                    pg.click("#exportHelperBtn")
+            body = rq.value.post_data_buffer or b''
+            path3 = os.path.join(work, 'zerocopy.mp4'); dl.value.save_as(path3)
+            d3, _ = ffprobe(path3)
+            zc = pg.evaluate("() => %s.lastNativeRender" % S)
+            assert seen and sorted(f['key'] for f in seen[0]['files']) == cams_used and all(f['size'] > 0 for f in seen[0]['files']), seen
+            assert zc and sorted(zc['inPlace']) == cams_used and zc['copyBytes'] == 0 and b'"camPaths"' in body and b'name="cam_' not in body, (zc, len(body))
+            assert abs(d3 - out_dur) < 0.2, (d3, out_dur)
+            pg.unroute('**/api/locate-media'); pg.unroute('**/api/health')
+            pg.evaluate("() => %s.checkHelperHealth(true)" % S); pg.wait_for_timeout(300)
+            pg.evaluate("() => localStorage.removeItem('podcast_studio_helper_token')")
+            ok("7b. Zero-copy Native Render: helper found %d camera originals in place -> plan.camPaths, no camera bytes uploaded (%d KB request), %.2f s MP4" % (len(cams_used), len(body) // 1024, d3))
             # audio-only (card) mode
             pg.click("#exportModeCard")
             pg.wait_for_timeout(200)

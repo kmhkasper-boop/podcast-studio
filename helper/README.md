@@ -1,4 +1,4 @@
-# Podcast Studio Helper (v4.3.1 — Optional Local Companion)
+# Podcast Studio Helper (v4.3.2 — Optional Local Companion)
 
 Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
@@ -43,6 +43,13 @@ python3 server.py --port 8789
 ```
 
 
+## v4.3.2 — Correct disk space + no more copying camera files (Podcast Studio v6.2.2)
+
+- **Disk space now matches Finder.** macOS keeps "purgeable" space (iCloud/Photos caches, local snapshots) that it frees by itself when an app writes. The old check (statvfs, like Terminal's df) left that out, so it reported about 34–39 GB free while Finder showed about 94 GB. The helper now asks macOS for the same "available" number Finder shows.
+- **Realistic space estimate.** A render needs the upload once plus room for the H.264 MP4: 25% of the upload, at least 2 GiB and at most 8 GiB. The error now says what is needed and what is available.
+- **Zero-copy Native Render.** The browser used to send every camera original (e.g. 79 GB) to the helper, which copied it into a temp folder first; that copy is what needed the space. Helper 4.3.2 finds the originals already on your Mac with Spotlight (exact file name and byte size, only in your home folder and /Volumes) and reads them in place, so only the master audio and small images are sent. If a file cannot be found it falls back to the upload.
+- **Leftover temp folders are cleaned up** at startup and before each render (folders left by a crashed or stopped render; never one that is still in use).
+
 ## v4.3.1 — Native Render fix (Podcast Studio v6.2.1)
 - **Fixed HTTP 500 on Native Render (Helper).** The upload (master WAV + original camera files) was read from the
   socket in one single call; for multi-GB camera files macOS refuses that read (OSError: [Errno 22] Invalid argument).
@@ -52,7 +59,7 @@ python3 server.py --port 8789
 - Uses the Apple Silicon hardware H.264 encoder (h264_videotoolbox) when it works on this Mac, with automatic libx264 fallback.
 - Every failure now returns a clear JSON error message (shown in Podcast Studio) instead of a bare 500.
 - Updating: double-click **install.command** (if macOS blocks it: right-click → Open). It replaces the old helper and
-  restarts it; check http://127.0.0.1:8789/api/health shows "version": "4.3.1".
+  restarts it; check http://127.0.0.1:8789/api/health shows "version": "4.3.2".
 
 ## v4.3.0 — Podcast Studio v6.2 renders
 

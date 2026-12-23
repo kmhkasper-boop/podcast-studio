@@ -7,6 +7,7 @@ Provides:
   POST /api/transcribe           - Local Dutch (nl) speech-to-text with word-level timestamps
   POST /api/render               - Fast native 720p/1080p/4K MP4 render via ffmpeg with Clean Limiter
   POST /api/proxy-local          - 720p proxies from local folder paths (token required, source fps preserved)
+  POST /api/locate-media         - find camera originals on this Mac by exact name + size (zero-copy render, token required)
   POST /api/render-local         - Native render straight from local files (token required, source fps preserved)
   POST /api/storyboard-previews  - Storyboard Studio: background job making <clip dir>/_previews/<stem>.preview.mp4
   POST /api/captions-prores4444 - Storyboard Studio: alpha captions -> ProRes 4444 (yuva444p10le) .mov job
@@ -24,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.3.1"
+VERSION = "4.3.2"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -58,7 +59,163 @@ def _cd_param(cd, key):
     return m.group(1) if m else None
 
 
-def parse_multipart_to_dir(handler, tmpdir, max_field_bytes=16 << 20):
+GIB = 1 << 30
+
+
+def _macos_important_free(path):
+    """v4.3.2: the free space Finder shows. statvfs()/shutil.disk_usage() (and df) leave out APFS purgeable space
+    (iCloud/Photos caches, local snapshots) that macOS frees automatically when an app writes, so on a Mac they can
+    say 34 GB while Finder says 94 GB. Ask CoreFoundation for VolumeAvailableCapacityForImportantUsage instead."""
+    import ctypes
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
+    cf.CFURLCreateFromFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_bool]
+    cf.CFURLCopyResourcePropertyForKey.restype = ctypes.c_bool
+    cf.CFURLCopyResourcePropertyForKey.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    cf.CFNumberGetValue.restype = ctypes.c_bool
+    cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    key = ctypes.c_void_p.in_dll(cf, "kCFURLVolumeAvailableCapacityForImportantUsageKey")
+    raw = os.fsencode(path)
+    url = cf.CFURLCreateFromFileSystemRepresentation(None, raw, len(raw), True)
+    if not url:
+        return None
+    try:
+        out = ctypes.c_void_p()
+        if not cf.CFURLCopyResourcePropertyForKey(url, key, ctypes.byref(out), None) or not out.value:
+            return None
+        val = ctypes.c_int64(0)
+        ok = cf.CFNumberGetValue(out, 4, ctypes.byref(val))  # kCFNumberSInt64Type
+        cf.CFRelease(out)
+        return val.value if ok and val.value > 0 else None
+    finally:
+        cf.CFRelease(url)
+
+
+def disk_free_bytes(path):
+    """Free space a new file can use: Finder's number on macOS, statvfs elsewhere (or if CoreFoundation fails)."""
+    statvfs_free = shutil.disk_usage(path).free
+    if sys.platform == "darwin":
+        try:
+            imp = _macos_important_free(path)
+            if imp:
+                return max(imp, statvfs_free)
+        except Exception:
+            pass
+    return statvfs_free
+
+
+def render_space_needed(upload_bytes):
+    """v4.3.2: the upload lands on disk once (1.0x), plus room for the H.264 output and its intermediate pieces,
+    which are far smaller than camera originals: a quarter of the upload, at least 2 GiB, at most 8 GiB."""
+    return int(upload_bytes + min(max(upload_bytes * 0.25, 2 * GIB), 8 * GIB))
+
+
+TMP_PREFIXES = ("ps-render-", "ps-proxy-", "ps-transcribe-", "ps-stt-")
+ACTIVE_TMP = set()
+ACTIVE_LOCK = threading.Lock()
+
+
+def make_job_tmp(prefix):
+    d = tempfile.mkdtemp(prefix=prefix)
+    try:
+        open(os.path.join(d, ".ps-owner-%d" % os.getpid()), "w").close()
+    except OSError:
+        pass
+    with ACTIVE_LOCK:
+        ACTIVE_TMP.add(os.path.realpath(d))
+    return d
+
+
+def drop_job_tmp(d):
+    shutil.rmtree(d, ignore_errors=True)
+    with ACTIVE_LOCK:
+        ACTIVE_TMP.discard(os.path.realpath(d))
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def _tmp_in_use(d):
+    """A job folder is in use when this process is working in it or the helper process that made it still runs."""
+    with ACTIVE_LOCK:
+        if d in ACTIVE_TMP:
+            return True
+    try:
+        owners = [int(n[len(".ps-owner-"):]) for n in os.listdir(d) if n.startswith(".ps-owner-")]
+    except (OSError, ValueError):
+        return True
+    if not owners:
+        return None  # made by helper <= 4.3.1: decide by age
+    return any(pid != os.getpid() and _pid_alive(pid) for pid in owners)
+
+
+def purge_stale_tmp(min_age=600):
+    """v4.3.2: delete job folders left behind by crashed/aborted renders (never one that is in use)."""
+    root = tempfile.gettempdir(); freed = 0; now = time.time(); gone = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0, []
+    for n in names:
+        if not n.startswith(TMP_PREFIXES):
+            continue
+        d = os.path.realpath(os.path.join(root, n))
+        try:
+            if not os.path.isdir(d) or os.path.islink(os.path.join(root, n)):
+                continue
+            busy = _tmp_in_use(d)
+            if busy or (busy is None and now - os.path.getmtime(d) < min_age):
+                continue
+            for r, _, fs in os.walk(d):
+                for f in fs:
+                    try: freed += os.path.getsize(os.path.join(r, f))
+                    except OSError: pass
+        except OSError:
+            continue
+        shutil.rmtree(d, ignore_errors=True); gone.append(n)
+    return freed, gone
+
+
+def locate_media_files(items):
+    """v4.3.2 zero-copy render: find the camera originals already on this Mac (Spotlight, exact name + byte size),
+    so the browser does not have to copy tens of GB through localhost into a temp folder."""
+    found = {}
+    if sys.platform != "darwin" or not has_tool("mdfind"):
+        return found
+    for it in items[:32]:
+        if not isinstance(it, dict):
+            continue
+        key = str(it.get("key") or ""); name = str(it.get("name") or "")
+        try:
+            size = int(it.get("size") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not re.fullmatch(r"cam_\d{1,3}", key) or size <= 0 or not name or len(name) > 255 or "/" in name or any(c in name for c in "'\"\\*\x00\n"):
+            continue
+        try:
+            r = subprocess.run(["mdfind", "-0", "kMDItemFSName == '%s'" % name], capture_output=True, timeout=15)
+        except Exception:
+            continue
+        for cand in [x.decode("utf-8", "replace") for x in r.stdout.split(b"\0") if x]:
+            try:
+                real = check_media_input(cand, key)
+                if os.path.getsize(real) == size:
+                    found[key] = real
+                    break
+            except (HttpError, OSError):
+                continue
+    return found
+
+
+def parse_multipart_to_dir(handler, tmpdir, max_field_bytes=16 << 20, need_fn=None):
     """v4.3.1: stream a multipart/form-data upload straight from the socket into tmpdir.
 
     Returns (fields{name: str}, files{name: (filename, path)}).
@@ -84,13 +241,14 @@ def parse_multipart_to_dir(handler, tmpdir, max_field_bytes=16 << 20):
         handler.close_connection = True
         raise HttpError(411, "Upload is missing Content-Length")
     try:
-        free = shutil.disk_usage(tmpdir).free
+        free = disk_free_bytes(tmpdir)
     except OSError:
         free = None
-    if free is not None and free < clen + (512 << 20):
+    need = need_fn(clen) if need_fn else clen + (512 << 20)
+    if free is not None and free < need:
         handler.close_connection = True
         handler._body_read = True
-        raise HttpError(507, "Not enough free disk space for this render upload (%.1f GB upload, %.1f GB free)" % (clen / 1e9, free / 1e9))
+        raise HttpError(507, "Not enough free disk space: this render needs about %.1f GB (%.1f GB upload + room for the MP4) and the disk has %.1f GB available" % (need / 1e9, clen / 1e9, free / 1e9))
 
     st = {"remaining": clen, "buf": b"\r\n"}  # leading CRLF so the first boundary matches the same delimiter
     def fill():
@@ -927,9 +1085,11 @@ class HelperHandler(BaseHTTPRequestHandler):
                 "defaultLanguage": "nl",
                 "videoToolbox": has_videotoolbox(),
                 "localFolderMode": True,
+                "diskFreeBytes": self._disk_free_or_none(),
+                "zeroCopyRender": sys.platform == "darwin",
                 "storyboardPreviews": True,
                 "captionsProres4444": True,
-                "capabilities": {"captions_prores4444": True, "storyboard_previews": True, "local_folder_mode": True},
+                "capabilities": {"captions_prores4444": True, "storyboard_previews": True, "local_folder_mode": True, "locate_media": sys.platform == "darwin"},
             })
             return
         if protected and not self._check_token():
@@ -956,7 +1116,7 @@ class HelperHandler(BaseHTTPRequestHandler):
             return self._send_json(200, snap)
         self._send_json(404, {"ok": False, "error": "Not found"})
 
-    JSON_POSTS = ("/api/proxy-local", "/api/render-local", "/api/storyboard-previews", "/api/captions-prores4444")
+    JSON_POSTS = ("/api/proxy-local", "/api/render-local", "/api/storyboard-previews", "/api/captions-prores4444", "/api/locate-media")
     UPLOAD_POSTS = ("/api/proxy", "/api/transcribe", "/api/render")
 
     def do_POST(self):
@@ -982,6 +1142,12 @@ class HelperHandler(BaseHTTPRequestHandler):
                     self._handle_render_local()
                 elif path == "/api/captions-prores4444":
                     self._handle_captions_prores()
+                elif path == "/api/locate-media":
+                    body = self._read_json_body()
+                    items = body.get("files") if isinstance(body, dict) else None
+                    if not isinstance(items, list):
+                        raise HttpError(400, "files must be a list of {key, name, size}")
+                    self._send_json(200, {"ok": True, "found": locate_media_files(items)})
                 else:
                     self._handle_storyboard_previews()
             elif path == "/api/proxy":
@@ -1005,7 +1171,7 @@ class HelperHandler(BaseHTTPRequestHandler):
     def _handle_proxy(self):
         if not has_tool("ffmpeg"):
             return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
-        tmpdir = tempfile.mkdtemp(prefix="ps-proxy-")
+        tmpdir = make_job_tmp("ps-proxy-")
         try:
             _, files = parse_multipart_to_dir(self, tmpdir)
             if "file" not in files:
@@ -1022,10 +1188,10 @@ class HelperHandler(BaseHTTPRequestHandler):
             subprocess.check_call(cmd)
             self._send_file(out_path, "video/mp4", "proxy-720p.mp4")
         finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            drop_job_tmp(tmpdir)
 
     def _handle_transcribe(self):
-        tmpdir = tempfile.mkdtemp(prefix="ps-transcribe-")
+        tmpdir = make_job_tmp("ps-transcribe-")
         try:
             fields, files = parse_multipart_to_dir(self, tmpdir)
             if "file" not in files:
@@ -1035,14 +1201,15 @@ class HelperHandler(BaseHTTPRequestHandler):
             res = run_local_whisper(in_path, language=language)
             self._send_json(200 if res.get("ok") else 501, res)
         finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            drop_job_tmp(tmpdir)
 
     def _handle_render(self):
         if not has_tool("ffmpeg"):
             return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
-        tmpdir = tempfile.mkdtemp(prefix="ps-render-")
+        tmpdir = make_job_tmp("ps-render-")
         try:
-            fields, files = parse_multipart_to_dir(self, tmpdir)
+            purge_stale_tmp()
+            fields, files = parse_multipart_to_dir(self, tmpdir, need_fn=render_space_needed)
             if "audio" not in files:
                 raise HttpError(400, "Render upload has no master audio (audio field missing)")
             try:
@@ -1110,6 +1277,14 @@ class HelperHandler(BaseHTTPRequestHandler):
             # small ffmpeg job per piece on the output frame grid, then concatenated losslessly.
             pieces = plan.get("videoPieces") or []
             cam_paths = {k: v[1] for k, v in files.items() if k.startswith("cam_")}
+            # v4.3.2 zero-copy: cameras the app found in place via /api/locate-media (reading local paths needs the token)
+            if plan.get("camPaths"):
+                got = self.headers.get("X-Helper-Token", "") or ""
+                if not TOKEN or not hmac.compare_digest(got.encode("utf-8"), TOKEN.encode("utf-8")):
+                    raise HttpError(401, "Missing or wrong helper token (X-Helper-Token) for in-place camera files")
+            for k, pth in (plan.get("camPaths") or {}).items() if isinstance(plan.get("camPaths"), dict) else []:
+                if re.fullmatch(r"cam_\d{1,3}", str(k)) and k not in cam_paths:
+                    cam_paths[k] = check_media_input(pth, k)
             if pieces and cam_paths:
                 vid_path = render_program_pieces(pieces, cam_paths, tmpdir, W, H, fps, dur, enc)
                 plan["videoStartSec"] = 0
@@ -1174,7 +1349,14 @@ class HelperHandler(BaseHTTPRequestHandler):
             run_ffmpeg_with_fallback(final_cmd, enc, W, H, "Native render")
             self._send_file(out_path, "video/mp4", "podcast-native.mp4")
         finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            drop_job_tmp(tmpdir)
+
+    @staticmethod
+    def _disk_free_or_none():
+        try:
+            return disk_free_bytes(tempfile.gettempdir())
+        except OSError:
+            return None
 
     def _read_json_body(self, limit=8 * 1024 * 1024):
         try:
@@ -1600,6 +1782,9 @@ def main():
     ap.add_argument("--port", type=int, default=8789)
     args = ap.parse_args()
     TOKEN = load_or_create_token()
+    freed, gone = purge_stale_tmp()
+    if gone:
+        sys.stderr.write(f"[helper] removed {len(gone)} leftover job folder(s), {freed / 1e9:.1f} GB freed\n")
     srv = ThreadingHTTPServer((args.host, args.port), HelperHandler)
     sys.stderr.write(f"[helper] Podcast Studio Helper v{VERSION} listening on http://{args.host}:{args.port} (ffmpeg={has_tool('ffmpeg')}, stt={detect_stt_backends()})\n")
     sys.stderr.write(f"[helper] Helper token for Storyboard Studio / Podcast Studio is stored in: {token_file_path()}\n")

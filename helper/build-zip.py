@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds dist/Podcast-Studio-Helper-Mac.zip (v4.3.1) with the .app bundle layout install.sh expects."""
+"""Builds dist/Podcast-Studio-Helper-Mac.zip (v4.3.2) with the .app bundle layout install.sh expects."""
 import zipfile, stat
 from pathlib import Path
 H = Path(__file__).resolve().parent
@@ -14,7 +14,7 @@ plist = '''<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundleIdentifier</key><string>com.lucascasca.podcaststudiohelper</string>
   <key>CFBundleName</key><string>Podcast Studio Helper</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>4.3.1</string>
+  <key>CFBundleShortVersionString</key><string>4.3.2</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>LSUIElement</key><true/>
 </dict>

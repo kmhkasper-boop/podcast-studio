@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helper v4.3.1 tests: streamed multipart uploads + /api/render (audio-only, photos/inserts, multicam switching,
+"""Helper v4.3.1/4.3.2 tests: Finder-accurate disk space, realistic space estimate, orphan cleanup, zero-copy render, streamed multipart uploads + /api/render (audio-only, photos/inserts, multicam switching,
 take-trim offsets, >2 GiB upload without RAM spike, clean JSON errors)."""
 import http.client, json, os, subprocess, sys, tempfile, time, importlib.util, uuid
 from pathlib import Path
@@ -11,7 +11,12 @@ def check(c, m):
     results.append(bool(c)); print(('PASS ' if c else 'FAIL ') + m, flush=True)
 
 spec = importlib.util.spec_from_file_location('srv', HELPER); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
-check(srv.VERSION == '4.3.1', 'VERSION is 4.3.1')
+check(srv.VERSION == '4.3.2', 'VERSION is 4.3.2')
+G = 1 << 30
+check(srv.render_space_needed(79 * 10**9) == 79 * 10**9 + 8 * G and srv.render_space_needed(10**9) == 10**9 + 2 * G and srv.render_space_needed(20 * G) == 25 * G,
+      'render_space_needed = upload x1.0 + MP4 room (25%%, 2..8 GiB), not 2x: 79 GB upload -> %.1f GB' % (srv.render_space_needed(79 * 10**9) / 1e9))
+import shutil as _sh
+check(srv.disk_free_bytes(tempfile.gettempdir()) >= _sh.disk_usage(tempfile.gettempdir()).free, 'disk_free_bytes >= statvfs free (adds APFS purgeable space on macOS)')
 pp = srv.plan_program_pieces([
     {'cam': 'cam_0', 'camStart': 1.0, 'outStart': 0, 'outEnd': 2},
     {'cam': 'cam_0', 'camStart': 3.0, 'outStart': 2, 'outEnd': 4},      # contiguous -> merged
@@ -31,12 +36,16 @@ wav = base / 'master.wav'; ff('-f', 'lavfi', '-i', 'sine=f=330:d=20:sample_rate=
 photo = base / 'p1.jpg'; ff('-f', 'lavfi', '-i', 'color=c=yellow:s=400x400', '-frames:v', '1', str(photo))
 ins = base / 'i1.jpg'; ff('-f', 'lavfi', '-i', 'color=c=magenta:s=640x360', '-frames:v', '1', str(ins))
 
-env = dict(os.environ, HOME=str(base / 'home'), PODCAST_HELPER_TOKEN_FILE=str(base / 'tok'), PODCAST_HELPER_ALLOWED_ROOTS=str(base))
-(base / 'home').mkdir()
+env = dict(os.environ, HOME=str(base / 'home'), PODCAST_HELPER_TOKEN_FILE=str(base / 'priv' / 'tok'), PODCAST_HELPER_ALLOWED_ROOTS=str(base))
+(base / 'home').mkdir(); (base / 'priv').mkdir()
 proc = subprocess.Popen([sys.executable, str(HELPER), '--port', str(PORT)], env=env, stdout=subprocess.DEVNULL, stderr=open(base / 'helper.log', 'w'))
 GH = 'https://kmhkasper-boop.github.io'
+TMPROOT = Path(tempfile.gettempdir())
+ORPHAN = TMPROOT / ('ps-render-orphan' + uuid.uuid4().hex[:6]); ORPHAN.mkdir(); (ORPHAN / '.ps-owner-999999').touch(); (ORPHAN / 'upload-1.mov').write_bytes(b'x' * 1000)
+LIVE = TMPROOT / ('ps-render-live' + uuid.uuid4().hex[:6]); LIVE.mkdir(); (LIVE / ('.ps-owner-%d' % os.getpid())).touch()
 PRE = set(Path(tempfile.gettempdir()).glob('ps-render-*'))
 
+HDR_EXTRA = {}
 def mp_post(path, fields, files, timeout=900):
     """Stream a multipart body like the browser does (never builds it in RAM)."""
     b = '----WebKitFormBoundary' + uuid.uuid4().hex[:16]
@@ -64,7 +73,7 @@ def mp_post(path, fields, files, timeout=900):
         yield tail
     c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=timeout)
     c.putrequest('POST', path)
-    for k, v in {'Origin': GH, 'Content-Type': f'multipart/form-data; boundary={b}', 'Content-Length': str(total)}.items(): c.putheader(k, v)
+    for k, v in {'Origin': GH, 'Content-Type': f'multipart/form-data; boundary={b}', 'Content-Length': str(total), **HDR_EXTRA}.items(): c.putheader(k, v)
     c.endheaders()
     for chunk in gen(): c.send(chunk)
     r = c.getresponse(); data = r.read(); ct = r.getheader('Content-Type', ''); c.close()
@@ -93,7 +102,7 @@ try:
     for i in range(80):
         try: s, d = get('/api/health'); break
         except Exception: time.sleep(0.1)
-    check(s == 200 and json.loads(d)['version'] == '4.3.1', 'health reports 4.3.1')
+    check(s == 200 and json.loads(d)['version'] == '4.3.2' and json.loads(d).get('diskFreeBytes', 0) > 0, 'health reports 4.3.2 + diskFreeBytes')
 
     # 1. audio-only, no photos/inserts
     plan = {'resolution': 720, 'fps': 25, 'ceilingDb': -1.0, 'highPass80': False, 'makeupDb': 0, 'duration': 20.0, 'videoPieces': [], 'overlays': []}
@@ -144,6 +153,36 @@ try:
     s, d = get('/api/health')
     check(s == 200, '4. connection/server healthy after error responses')
 
+    # 6. v4.3.2: realistic 507 message, orphan cleanup, zero-copy render from camera files in place
+    c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=20); c.putrequest('POST', '/api/render')
+    for k, v in {'Origin': GH, 'Content-Type': 'multipart/form-data; boundary=zz', 'Content-Length': str(10**15)}.items(): c.putheader(k, v)
+    c.endheaders(); rr = c.getresponse(); d = rr.read(); c.close()
+    check(rr.status == 507 and 'needs about' in json.loads(d)['error'] and 'available' in json.loads(d)['error'], f'6. too-big upload -> 507 with need/available: {d[:160]}')
+    check(not ORPHAN.exists() and LIVE.exists(), '6. orphaned job folder (dead helper) purged, folder of a running helper kept')
+    tok = (base / 'priv' / 'tok').read_text().strip()
+    def post_json(path, body, token=tok):
+        c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=30); h = {'Origin': GH, 'Content-Type': 'application/json'}
+        if token: h['X-Helper-Token'] = token
+        c.request('POST', path, body=json.dumps(body), headers=h); r = c.getresponse(); dd = r.read(); c.close(); return r.status, json.loads(dd)
+    s, j = post_json('/api/locate-media', {'files': [{'key': 'cam_0', 'name': 'A.mp4', 'size': 123}, {'key': 'x', 'name': "a'b", 'size': 1}]})
+    check(s == 200 and j['ok'] and isinstance(j['found'], dict), f'6. /api/locate-media answers {s} {j}')
+    s, j = post_json('/api/locate-media', {'files': []}, token='')
+    check(s == 401, '6. /api/locate-media requires the token')
+    plan6 = dict(plan, resolution=720, videoPieces=pieces[:2], duration=9.0, camPaths={'cam_0': str(cams['cam_0']), 'cam_1': str(cams['cam_1'])})
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(plan6)}, {'audio': ('master.wav', wav)})
+    check(s == 401, f'6. in-place camera paths without token -> {s}')
+    HDR_EXTRA['X-Helper-Token'] = tok
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(plan6)}, {'audio': ('master.wav', wav)})
+    HDR_EXTRA.clear()
+    if s == 200:
+        out = base / 'z.mp4'; out.write_bytes(d)
+        got = {t: color_name(rgb_at(out, t)) for t in (2.0, 6.5)}
+    check(s == 200 and got == {2.0: 'red', 6.5: 'green'}, f'6. zero-copy render reads cameras in place (no camera upload) -> {s} {d[:200] if s != 200 else got}')
+    HDR_EXTRA['X-Helper-Token'] = tok
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(dict(plan6, camPaths={'cam_0': '/etc/passwd'}))}, {'audio': ('master.wav', wav)})
+    HDR_EXTRA.clear()
+    check(s == 403, f'6. camera path outside the allowed folders -> {s}')
+
     # 5. > 2 GiB upload (the case that crashed v4.3.0 on macOS): streamed, low memory, HTTP 200
     if BIG:
         pad = base / 'big.mov'
@@ -161,6 +200,7 @@ try:
     check(not leftovers, f'temp render folders cleaned up ({len(leftovers)} left)')
 finally:
     proc.terminate(); proc.wait(5)
+    import shutil as _s2; _s2.rmtree(LIVE, ignore_errors=True); _s2.rmtree(ORPHAN, ignore_errors=True)
 
 log = (base / 'helper.log').read_text()
 check('Traceback' not in log, 'no Python tracebacks in the helper log')
