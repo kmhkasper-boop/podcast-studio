@@ -439,7 +439,7 @@ test('exportResolveOtio & exportResolveFcpxml produce valid timelines with exact
   assert.ok(xml.includes('FFVideoFormat1080p25'));
   assert.ok(xml.includes('duration="18s"'));  // v6.2.5: reduced rationals (450/25s)
   assert.ok(xml.includes('lane="1"') && xml.includes('enabled="0"'));
-  assert.ok(xml.includes('role="dialogue"'));
+  assert.ok(xml.includes('audioRole="dialogue"'));
   assert.ok(xml.includes('<marker '));
 });
 

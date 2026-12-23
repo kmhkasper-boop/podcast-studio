@@ -7154,20 +7154,54 @@
 
   /** v4.6: captions travel inside .otio/.fcpxml as MARKERS only — so also hand over the real subtitles as .srt (opt-out checkbox). */
   function resolveCaptionPackage() { refreshCaptionCues(); return L.buildResolveCaptionPackage(Object.assign({}, state, { customCues: state.customCues })); }
-  function resolveSrtCompanion(safeName) {
-    const pkg = resolveCaptionPackage();
-    if (pkg.cueCount === 0) return '';
+  // v6.2.6: the .srt is timed on the EXPORTED Resolve timeline (same cuts, take trim, fps) starting at 01:00:00:00, so
+  // "Insert Selected Subtitles to Timeline Using Timecode" lands every caption on its frame (Resolve ignores markers).
+  function resolveSrtCompanion(safeName, opts) {
+    refreshCaptionCues();
     const want = $('resolveSrtChk') ? $('resolveSrtChk').checked : true;
-    if (!want) return ' ' + pkg.cueCount + ' captions are inside as markers.';
-    setTimeout(() => triggerDownload(new Blob([pkg.srt], { type: 'text/plain;charset=utf-8' }), safeName + '.srt'), 350);
-    return ' + ' + safeName + '.srt (' + pkg.cueCount + ' captions: markers inside the timeline, real subtitles via File ▸ Import ▸ Subtitle).';
+    const pkg = L.exportResolveSrt(Object.assign({}, state, { customCues: state.customCues }), opts || {});
+    if (pkg.cueCount === 0) return '';
+    if (!want) return '';
+    const name = safeName + ' - Resolve subtitles.srt';
+    setTimeout(() => triggerDownload(new Blob([pkg.srt], { type: 'text/plain;charset=utf-8' }), name), 350);
+    if (window.__podcastStudio && window.__podcastStudio.lastResolveExport) window.__podcastStudio.lastResolveExport.srt = { name, cues: pkg.cueCount, startTc: pkg.startTc };
+    return ' + ' + name + ' (' + pkg.cueCount + ' captions from ' + pkg.startTc + ')';
+  }
+  /** v6.2.6: every graded camera as a 33³ .cube named after its file — Media Pool ▸ 3D LUT in Resolve grades every cut/angle. */
+  function resolveLutCompanion(safeName) {
+    const want = $('resolveLutChk') ? $('resolveLutChk').checked : true;
+    if (!want || !G) return '';
+    const files = [];
+    state.cameras.forEach((cam, idx) => {
+      if (cam.hidden || !cam.grade || G.gradeIsNeutral(cam.grade)) return;
+      const pid = camProfileId(cam);
+      const N = 33;
+      const lut = G.buildLut3D(G.compileGrade(cam.grade, pid, 'file'), N);
+      const stem = String(cam.filename || ('Cam ' + (idx + 1))).replace(/\.[^.]+$/, '').replace(/[\/:*?"<>|]+/g, '_');
+      const name = stem + ' - Cam ' + (idx + 1) + ' grade.cube';
+      const text = G.toCube(lut, N, stem + ' - Cam ' + (idx + 1) + ' Podcast Studio grade (' + ((G.PROFILES[pid] || {}).short || pid) + ' to Rec.709)');
+      files.push({ name, text, camId: cam.id });
+    });
+    files.forEach((f, i) => setTimeout(() => triggerDownload(new Blob([f.text], { type: 'text/plain' }), f.name), 700 + i * 350));
+    if (window.__podcastStudio && window.__podcastStudio.lastResolveExport) window.__podcastStudio.lastResolveExport.luts = files.map(f => ({ name: f.name, camId: f.camId, bytes: f.text.length }));
+    return files.length ? ' + ' + files.length + ' camera grade LUT' + (files.length > 1 ? 's' : '') + ' (.cube)' : '';
+  }
+  function resolveExportOpts(mediaPaths) {
+    const fpsSel = $('resolveFpsSel') ? $('resolveFpsSel').value : 'auto';
+    return { includeCameraStack: $('resolveStackChk') ? $('resolveStackChk').checked : true, mediaPaths, cuts: renderCuts(), fps: fpsSel || 'auto' };
   }
   function updateResolveCaptionNote() {
     const el = $('resolveCaptionNote'); if (!el) return;
     const pkg = resolveCaptionPackage();
     if (pkg.cueCount === 0) { el.innerHTML = '<strong>Captions:</strong> none yet — run <strong>Transcribe</strong> in the editor (Transcript panel) and they will be included.'; return; }
-    el.innerHTML = '<strong>Captions (' + pkg.cueCount + ' cues):</strong> carried inside the <code>.otio</code>/<code>.fcpxml</code> as <em>timeline markers</em> (yellow, marker name = caption text) with your cuts applied — Resolve does not turn markers into a subtitle track. '
-      + 'For real subtitles keep <em>“Also download captions as .srt”</em> ticked and in Resolve use <strong>File ▸ Import ▸ Subtitle…</strong> (18+; older: import the .srt in the Media Pool and drag it onto a subtitle track). If they land an hour off, move the subtitle clip to the timeline start.';
+    let rateTxt = '';
+    if (state.cameras.some(c => (c.originalBlob || c.blob) && c.srcTcProbed !== (c.originalBlob || c.blob).size) && !updateResolveCaptionNote.busy) {
+      updateResolveCaptionNote.busy = true;   // read each camera's header once (frame rate + timecode), then refresh the note
+      Promise.all(state.cameras.map(c => probeCameraSourceMeta(c))).catch(() => {}).then(() => { updateResolveCaptionNote.busy = false; updateResolveCaptionNote(); });
+    }
+    try { const r = L.resolveTimelineRate(state, { fps: $('resolveFpsSel') ? $('resolveFpsSel').value : 'auto' }); rateTxt = (Math.round(r.num / r.den * 1000) / 1000) + ' fps'; } catch (e) { /* ignore */ }
+    el.innerHTML = (rateTxt ? '<strong>Resolve timeline: ' + rateTxt + '</strong> (set your Resolve project to this before importing). ' : '')
+      + '<strong>Captions (' + pkg.cueCount + ' cues):</strong> Resolve does not import captions from .otio/.fcpxml (markers are ignored), so they come as a separate <code>.srt</code> timed on this exact timeline from <strong>01:00:00:00</strong>: Media Pool ▸ right-click ▸ <em>Import Subtitle…</em>, then right-click the subtitle clip ▸ <strong>Insert Selected Subtitles to Timeline Using Timecode</strong>.';
   }
 
   // v6.2.5: DaVinci Resolve relink. Resolve conforms clips to media by name AND by the file's embedded timecode, so before
@@ -7232,12 +7266,13 @@
   }
   async function exportResolveOtioFile() {
     if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
-    const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
     const { mediaPaths } = await prepareResolveExport();
-    const otio = L.exportResolveOtio(state, { includeCameraStack, mediaPaths });
+    const o = resolveExportOpts(mediaPaths);
+    const otio = L.exportResolveOtio(state, o);
     const safeName = exportBaseName();
+    noteResolveExport(o, safeName + '.otio');
     triggerDownload(new Blob([otio], { type: 'application/json;charset=utf-8' }), safeName + '.otio');
-    toast('Downloaded ' + safeName + '.otio for DaVinci Resolve (File > Import > Timeline…)' + resolveSrtCompanion(safeName));
+    toast('Downloaded ' + safeName + '.otio for DaVinci Resolve (File > Import > Timeline…)' + resolveSrtCompanion(safeName, o) + resolveLutCompanion(safeName));
     return otio;
   }
 
@@ -7258,13 +7293,23 @@
 
   async function exportResolveFcpxmlFile() {
     if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
-    const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
     const { mediaPaths } = await prepareResolveExport();
-    const xml = L.exportResolveFcpxml(state, { includeCameraStack, mediaPaths });
+    const o = resolveExportOpts(mediaPaths);
+    o.multicam = ($('resolveMulticamChk') ? $('resolveMulticamChk').checked : true) && state.cameras.some(c => !c.hidden);
+    const xml = L.exportResolveFcpxml(state, o);
     const safeName = exportBaseName();
-    triggerDownload(new Blob([xml], { type: 'application/xml;charset=utf-8' }), safeName + '.fcpxml');
-    toast('Downloaded ' + safeName + '.fcpxml for DaVinci Resolve!' + resolveSrtCompanion(safeName));
+    const name = safeName + (o.multicam ? ' (Multicam)' : '') + '.fcpxml';
+    noteResolveExport(o, name);
+    triggerDownload(new Blob([xml], { type: 'application/xml;charset=utf-8' }), name);
+    toast('Downloaded ' + name + ' for DaVinci Resolve!' + resolveSrtCompanion(safeName, o) + resolveLutCompanion(safeName));
     return xml;
+  }
+  function noteResolveExport(o, fileName) {
+    const P = L.buildResolvePlan(state, Object.assign({}, o, { includeCameraStack: false }));
+    const ps = window.__podcastStudio;
+    if (ps) ps.lastResolveExport = Object.assign({}, ps.lastResolveExport || {}, { file: fileName, multicam: !!o.multicam,
+      rate: P.rate.num + '/' + P.rate.den, mixedRates: P.mixedRates, frames: P.totalFrames, srt: null, luts: [] });
+    if (P.mixedRates.length) toast('Note: ' + P.mixedRates.length + ' camera(s) have a different frame rate than the ' + (Math.round(P.fps * 1000) / 1000) + ' fps timeline — Resolve will conform them.');
   }
 
 
@@ -10252,6 +10297,7 @@
     $('trPdfBtn').onclick = exportTranscriptPdf;
     $('exportOtioBtn').onclick = exportResolveOtioFile;
     $('exportFcpxmlBtn').onclick = exportResolveFcpxmlFile;
+    if ($('resolveFpsSel')) $('resolveFpsSel').onchange = updateResolveCaptionNote;
     if ($('exportAssBtn')) $('exportAssBtn').onclick = exportAssFile;
 
                     $('splitClipBtn').onclick = splitSelectedAudioClipAtPlayhead;
@@ -10491,6 +10537,10 @@
       serializeProject: () => L.serializeProject(state),
       applyLoadedProject: json => applyLoadedProject(typeof json === 'string' ? L.deserializeProject(json) : json),
       seekSrc: t => { state.playheadSrc = L.clamp(t, 0, state.duration); drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); },
+      v626: {
+        setCamGrade: (id, g) => { const cam = state.cameras.find(c => c.id === id); if (cam) { setCamGrade(cam, Object.assign(G.defaultGrade(), g || {})); } return !!cam; },
+        captionNote: () => (($('resolveCaptionNote') || {}).textContent || '')
+      },
       v62: {
         setTakeTrim: (a, b) => setTakeTrim(a, b), takeTrim, toggleTakeTrimPop,
         setTrackGain: (id, db) => { const t = state.tracks.find(x => x.id === id); if (t) { t.gainDb = db; rebuildMasterCache(true); } return !!t; },

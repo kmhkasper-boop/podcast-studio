@@ -1,8 +1,18 @@
-# Podcast Studio (v6.2.5)
+# Podcast Studio (v6.2.6)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
+
+## What's New in v6.2.6 — Resolve: picture in sync, native Multicam, grades as LUTs, subtitles that land on time
+- **Audio/video sync in Resolve fixed:** the Resolve timeline now runs at the cameras' own frame rate (read from the file header; *Timeline fps* in the Resolve card, default *Match cameras*). Before, 25p cameras went onto a 24p timeline and Resolve conformed them frame-for-frame — the picture played 4% slow and drifted away from the mic WAVs (about 1 s per 25 s). A toast warns when a camera still differs from the timeline rate.
+- **Native Resolve Multicam clip (.fcpxml):** every camera is an angle of one `<multicam>` (synced on the program clock) and V1 is your cut as `<mc-clip>` edits picking the angle — open Resolve's Multicam viewer and switch angles on the fly. The mic WAVs stay synced audio tracks under it. Untick *.fcpxml as a Multicam clip* for the flat stacked timeline. Validated against the FCPXML 1.10 DTD.
+- **.otio mic WAVs link:** `target_url` is now the plain absolute path. Resolve's OTIO reader does not decode `%20`, so `file:///Volumes/My%20Drive/.../Mic%201.wav` could not be opened.
+- **No camera scratch audio in Resolve:** camera assets are declared video-only (Resolve ignored `srcEnable="video"`).
+- **Take In/Out** trims the Resolve timeline exactly like the app's own renders.
+- **Grades to Resolve:** one 33³ `.cube` per graded camera (`<camera file> - Cam N grade.cube`, the exact grade.js math). In Resolve copy them into the LUT folder (Project Settings ▸ Color Management ▸ Open LUT Folder ▸ Update Lists), then Media Pool ▸ right-click the camera clip ▸ **3D LUT** — every cut and multicam angle of that camera gets the grade. (Resolve imports no grades from FCPXML/OTIO except a subset of Final Cut's colour board.)
+- **Captions:** Resolve imports neither OTIO/FCPXML markers nor FCPXML caption cards as subtitles, so the export adds `<name> - Resolve subtitles.srt`, timed on the exported timeline from **01:00:00:00** — right-click it in the Media Pool ▸ *Insert Selected Subtitles to Timeline Using Timecode*.
+- Tests: `node test-v626.js` (11) and `python3 test-e2e-v626.py` (6 checks; set `FCPXML_DTD=/path/FCPXMLv1_10.dtd` for full DTD validation).
 
 ## What's New in v6.2.5 — DaVinci Resolve import fixed (.otio loads, Canon cameras relink)
 - **.otio loads in Resolve again:** markers are written as the stock OpenTimelineIO `Marker.2` schema. The old `Marker.1` label made OTIO's upgrader look for a legacy `range` key, every marker range became empty and Resolve stopped with "failed to import OTIO timeline".

@@ -108,7 +108,7 @@ def run(url, real_dir=None):
             pg.route("http://127.0.0.1:8789/api/transcribe", transcribe)
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5", "v6.2.6")
             ok("v4.6 shell loaded")
             for f in ("whisper-worker.js", "mxf.js", "livemix.js"):
                 assert urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode() == 200, f
@@ -282,7 +282,7 @@ def run(url, real_dir=None):
             # ---------- Resolve export carries captions (+ .srt companion) ----------
             pg.click('button[data-step="export"]'); pg.wait_for_selector("#resolveExportCard", state="visible")
             note = pg.locator("#resolveCaptionNote").inner_text()
-            assert re.search(r"\d+ cues", note) and "markers" in note and "File" in note and "Subtitle" in note, note
+            assert re.search(r"\d+ cues", note) and ".srt" in note and "01:00:00:00" in note and "Subtitle" in note, note  # v6.2.6: Resolve ignores markers -> timeline-aligned .srt
             del downloads[:]
             pg.click("#exportFcpxmlBtn"); pg.wait_for_timeout(1200)
             names = sorted(d.suggested_filename for d in downloads)

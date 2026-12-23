@@ -104,7 +104,7 @@ def main():
             pg.on("pageerror", lambda e: errors.append("pageerror: %s" % e))
             pg.on("console", lambda m: errors.append("console.error: %s" % m.text) if m.type == "error" else None)
             pg.goto(url, wait_until="networkidle")
-            assert pg.locator("#verPill").text_content().strip() in ("v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5")
+            assert pg.locator("#verPill").text_content().strip() in ("v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5", "v6.2.6")
             # audio-only (no cameras yet): photos drawer starts open
             pg.evaluate("() => { const s = %s; }" % S)
             open0 = pg.evaluate("() => { document.getElementById('mediaPanel').dataset.autoMode = ''; return null; }")

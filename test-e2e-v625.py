@@ -100,7 +100,7 @@ def main():
             pg.route("http://localhost:8789/**", helper)
             pg.goto(url)
             pg.wait_for_function("() => !!%s" % S, timeout=30000)
-            assert pg.locator("#verPill").text_content().strip() == "v6.2.5", pg.locator("#verPill").text_content()
+            assert pg.locator("#verPill").text_content().strip() in ("v6.2.5", "v6.2.6"), pg.locator("#verPill").text_content()
             pg.evaluate("() => localStorage.setItem('podcast_studio_helper_token', 'e2e-token')")
             pg.evaluate("() => %s.checkHelperHealth(true)" % S)
             pg.wait_for_timeout(400)
@@ -146,9 +146,9 @@ def main():
                 a0 = starts[mr["name"]]
                 assert mr["available_range"]["start_time"] == {"OTIO_SCHEMA": "RationalTime.1", "rate": 25, "value": a0}, mr
                 assert a0 <= c["source_range"]["start_time"]["value"] < a0 + mr["available_range"]["duration"]["value"], c["source_range"]
-                assert mr["target_url"].startswith("file:///Volumes/T7%20Shield/Shoot/Video/"), mr["target_url"]
+                assert mr["target_url"].startswith("/Volumes/T7 Shield/Shoot/Video/"), mr["target_url"]  # v6.2.6: plain path (Resolve does not percent-decode)
             auds = [c for t in o["tracks"]["children"] if t["kind"] == "Audio" for c in t["children"] if c["OTIO_SCHEMA"] == "Clip.1"]
-            assert auds and all(c["media_reference"]["target_url"].startswith("file:///Volumes/T7%20Shield/Shoot/Audio/Track") for c in auds), [c["media_reference"]["target_url"] for c in auds]
+            assert auds and all(c["media_reference"]["target_url"].startswith("/Volumes/T7 Shield/Shoot/Audio/Track") for c in auds), [c["media_reference"]["target_url"] for c in auds]
             py = find_python_with_otio()
             if py:
                 fp = os.path.join(work, "x.otio"); open(fp, "w").write(otio_str)

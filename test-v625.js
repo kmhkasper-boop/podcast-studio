@@ -115,7 +115,7 @@ const mediaPaths = { cam_1: '/Volumes/T7 Shield/shoot/103/CANON_A.MP4', cam_2: '
 const ratSec = r => { const m = /^(-?\d+)(?:\/(\d+))?s$/.exec(r); assert.ok(m, 'bad rational ' + r); return Number(m[1]) / Number(m[2] || 1); };
 
 test('FCPXML: asset start = embedded timecode, own 25p format, name = file name, absolute media-rep, camera clips video-only', () => {
-  const xml = L.exportResolveFcpxml(stateFixture(), { includeCameraStack: true, mediaPaths });
+  const xml = L.exportResolveFcpxml(stateFixture(), { includeCameraStack: true, mediaPaths, fps: 24 });
   const assetA = /<asset id="(r\d+)" name="CANON_A.MP4" start="([^"]+)" duration="([^"]+)" hasVideo="1" format="(r\d+)"/.exec(xml);
   assert.ok(assetA, 'asset for CANON_A');
   assert.strictEqual(assetA[2], '125637/25s');
@@ -138,7 +138,7 @@ test('FCPXML: asset start = embedded timecode, own 25p format, name = file name,
 });
 test('FCPXML: V1 spine is contiguous on the 24 fps grid (no overlaps -> no "Trimming item" in Resolve) and well-formed XML', () => {
   const st = stateFixture();
-  const xml = L.exportResolveFcpxml(st, { includeCameraStack: true, mediaPaths });
+  const xml = L.exportResolveFcpxml(st, { includeCameraStack: true, mediaPaths, fps: 24 });
   const spine = xml.slice(xml.indexOf('<spine>'), xml.indexOf('</spine>'));
   const items = [...spine.matchAll(/^          <(asset-clip|gap) [^>]*offset="([^"]+)"[^>]*duration="([^"]+)"/gm)];
   let cur = 3600;
@@ -148,7 +148,7 @@ test('FCPXML: V1 spine is contiguous on the 24 fps grid (no overlaps -> no "Trim
     assert.ok(Math.abs(dur * 24 - Math.round(dur * 24)) < 1e-9, 'duration on the 24 fps grid');
     cur = off + dur;
   }
-  const P = L.buildResolvePlan(st, {});
+  const P = L.buildResolvePlan(st, { fps: 24 });
   assert.ok(Math.abs((cur - 3600) - P.totalFrames / 24) < 1e-9);
   const tmp = path.join(os.tmpdir(), 'ps625-' + process.pid + '.fcpxml');
   fs.writeFileSync(tmp, xml);
@@ -156,7 +156,7 @@ test('FCPXML: V1 spine is contiguous on the 24 fps grid (no overlaps -> no "Trim
   assert.ok(xml.includes('value="Hallo &amp; welkom"') && xml.includes('value="Tweede &lt;zin&gt;"'));
 });
 test('OTIO: stock schemas only (Marker.2, never the legacy Marker.1), TC-based ranges, file:// URLs, captions as clip markers', () => {
-  const otioStr = L.exportResolveOtio(stateFixture(), { includeCameraStack: true, mediaPaths });
+  const otioStr = L.exportResolveOtio(stateFixture(), { includeCameraStack: true, mediaPaths, fps: 24 });
   const schemas = new Set([...otioStr.matchAll(/"OTIO_SCHEMA": "([^"]+)"/g)].map(m => m[1]));
   const stock = ['Clip.1', 'ExternalReference.1', 'Gap.1', 'Marker.2', 'RationalTime.1', 'Stack.1', 'TimeRange.1', 'Timeline.1', 'Track.1'];
   assert.ok([...schemas].every(x => stock.includes(x)), 'non-stock schema: ' + [...schemas]);
@@ -164,7 +164,7 @@ test('OTIO: stock schemas only (Marker.2, never the legacy Marker.1), TC-based r
   const t = JSON.parse(otioStr);
   const v1 = t.tracks.children[0];
   const a = v1.children.find(c => c.OTIO_SCHEMA === 'Clip.1' && c.metadata.camId === 'cam_1');
-  assert.strictEqual(a.media_reference.target_url, 'file:///Volumes/T7%20Shield/shoot/103/CANON_A.MP4');
+  assert.strictEqual(a.media_reference.target_url, '/Volumes/T7 Shield/shoot/103/CANON_A.MP4');
   assert.strictEqual(a.media_reference.available_range.start_time.value, 125637);
   assert.strictEqual(a.media_reference.available_range.start_time.rate, 25);
   assert.ok(a.source_range.start_time.value >= 125637 && a.source_range.start_time.rate === 25);
@@ -181,14 +181,14 @@ test('OTIO: stock schemas only (Marker.2, never the legacy Marker.1), TC-based r
   }
   assert.ok(t.tracks.markers.some(m => m.name === 'Deel 2' && m.color === 'BLUE'));
   const total = v1.children.reduce((s, c) => s + c.source_range.duration.value, 0);
-  assert.strictEqual(total, L.buildResolvePlan(stateFixture(), {}).totalFrames);
+  assert.strictEqual(total, L.buildResolvePlan(stateFixture(), { fps: 24 }).totalFrames);
   for (const tr of t.tracks.children) assert.strictEqual(tr.children.reduce((s, c) => s + c.source_range.duration.value, 0), total, 'every track spans the program: ' + tr.name);
 });
 test('OTIO: parses with the real OpenTimelineIO library (same C++ core Resolve embeds) when it is installed', () => {
   const py = ['/tmp/otiovenv/bin/python', 'python3'].find(p => { try { cp.execFileSync(p, ['-c', 'import opentimelineio'], { stdio: 'ignore' }); return true; } catch { return false; } });
   if (!py) { console.log('    (opentimelineio not installed — skipped)'); return; }
   const tmp = path.join(os.tmpdir(), 'ps625-' + process.pid + '.otio');
-  fs.writeFileSync(tmp, L.exportResolveOtio(stateFixture(), { includeCameraStack: true, mediaPaths }));
+  fs.writeFileSync(tmp, L.exportResolveOtio(stateFixture(), { includeCameraStack: true, mediaPaths, fps: 24 }));
   try {
     const out = cp.execFileSync(py, ['-c', [
       'import sys, opentimelineio as otio',
@@ -196,7 +196,7 @@ test('OTIO: parses with the real OpenTimelineIO library (same C++ core Resolve e
       'print(len(t.tracks), t.duration().to_frames(24), sum(len(c.markers) for c in t.tracks[0] if isinstance(c, otio.schema.Clip)))'
     ].join('\n'), tmp]).toString().trim().split(' ');
     assert.strictEqual(Number(out[0]), 1 + 3 + 2);  // V1 + 3 camera-stack tracks + 2 mic tracks
-    assert.strictEqual(Number(out[1]), L.buildResolvePlan(stateFixture(), {}).totalFrames);
+    assert.strictEqual(Number(out[1]), L.buildResolvePlan(stateFixture(), { fps: 24 }).totalFrames);
     assert.strictEqual(Number(out[2]), 3);
   } finally { fs.unlinkSync(tmp); }
   // and the pre-6.2.5 shape (Marker.1 + marked_range) is exactly what OTIO rejects

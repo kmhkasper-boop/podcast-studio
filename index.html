@@ -43,7 +43,7 @@
     <div class="tb-right">
     <button id="presetsBtn" class="btn-ghost" title="Reusable Show Presets (logo, Clean Limiter, captions, cameras)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1.1 5.9L12 16.9l-5.3 2.8 1.1-5.9L3.5 9.7l5.9-.8z"/></svg>Presets</button>
     <button id="helperBtn" class="btn-ghost helper-pill" title="Optional Local Mac Helper (ffmpeg proxies, Dutch Whisper STT, 4K local folder render)"><span class="status-led" id="helperLed"></span>Mac Helper</button>
-    <span class="pill ver" id="verPill">v6.2.5</span>
+    <span class="pill ver" id="verPill">v6.2.6</span>
     <button id="helpBtn" class="btn-ghost" title="Quick-Start Guide &amp; Keyboard Shortcuts">? Help</button>
     </div>
   </header>
@@ -1007,8 +1007,11 @@
           <div class="card resolve-card" id="resolveExportCard">
             <h3>🎬 DaVinci Resolve Timeline</h3>
             <div class="form-row">
-              <label class="chk"><input type="checkbox" id="resolveStackChk" checked> Include synced camera stack (V2–V6) for Resolve fine-tuning</label>
-              <label class="chk"><input type="checkbox" id="resolveSrtChk" checked> Also download captions as .srt (real subtitles for Resolve)</label>
+              <label class="chk" title="The .fcpxml holds every camera as an angle of ONE Resolve Multicam clip: V1 is your cut as multicam edits, so you can re-pick angles in Resolve's Multicam viewer. Untick for a flat timeline with a stacked camera per track."><input type="checkbox" id="resolveMulticamChk" checked> <strong>.fcpxml as a Multicam clip</strong> (switch angles in Resolve’s Multicam viewer)</label>
+              <label class="chk"><input type="checkbox" id="resolveStackChk" checked> Include synced camera stack (V2–V6) in the flat timeline / .otio</label>
+              <label class="chk"><input type="checkbox" id="resolveSrtChk" checked> Also download captions as .srt (Resolve subtitle track, starts at 01:00:00:00)</label>
+              <label class="chk" title="One 33³ .cube per graded camera, named after the camera file. In Resolve: copy them into the LUT folder, then Media Pool ▸ right-click the camera clip ▸ 3D LUT."><input type="checkbox" id="resolveLutChk" checked> Also download camera grades as .cube LUTs (one per graded camera)</label>
+              <label class="chk" title="Resolve conforms clips with a different frame rate frame-for-frame (25p on a 24p timeline plays 4% slow and drifts off the audio). Match cameras keeps every camera at its real speed.">Timeline fps <select id="resolveFpsSel"><option value="auto" selected>Match cameras (recommended)</option><option value="23.976">23.976</option><option value="24">24</option><option value="25">25</option><option value="29.97">29.97</option><option value="30">30</option><option value="50">50</option><option value="59.94">59.94</option><option value="60">60</option></select></label>
             </div>
             <p class="muted tiny" id="resolveCaptionNote"></p>
             <div class="export-btns">
@@ -1016,7 +1019,7 @@
               <button id="exportFcpxmlBtn"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export Resolve .fcpxml</button>
               <button id="exportSplitWavsBtn" title="Downloads full-length unedited source mic WAVs for DaVinci Resolve relinking"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>Split Source Mic WAVs (for Resolve)</button>
             </div>
-            <p class="muted tiny">In DaVinci Resolve: <strong>File → Import → Timeline…</strong> and pick the <code>.otio</code> (recommended) or <code>.fcpxml</code>. In the import dialog leave <em>Automatically import source clips into media pool</em> ticked (or import your media folder into the Media Pool first). Clips relink by file name <em>and</em> the cameras' embedded start timecode (read from the file header, e.g. 01:23:45:12), with your cuts, sync offsets, mic WAVs, mute/duck markers and caption markers. Camera scratch audio is never included. With the Mac Helper running the files also carry the full path to every original.</p>
+            <p class="muted tiny" id="resolveHowTo"><strong>In DaVinci Resolve:</strong> 1) start a <em>new, empty</em> project and set <strong>File ▸ Project Settings ▸ Master Settings ▸ Timeline frame rate</strong> to the rate shown here (it locks once media is in the project). 2) <strong>File ▸ Import ▸ Timeline…</strong> and pick the <code>.fcpxml</code> (Multicam) or the <code>.otio</code> (flat); leave <em>Automatically import source clips into media pool</em> ticked. Cameras relink by file name + embedded start timecode, the mic WAVs by their full path (Mac Helper running). Camera scratch audio is never included. 3) <strong>Grades:</strong> Project Settings ▸ Color Management ▸ <em>Open LUT Folder</em>, drop the <code>.cube</code> files in, <em>Update Lists</em>, then Media Pool ▸ right-click each camera clip ▸ <strong>3D LUT</strong> ▸ its LUT — that grades every cut and every multicam angle of that camera at once. 4) <strong>Captions:</strong> right-click in the Media Pool ▸ <em>Import Subtitle…</em> ▸ the <code>.srt</code>, then right-click it ▸ <strong>Insert Selected Subtitles to Timeline Using Timecode</strong>.</p>
           </div>
           </div>
         </div>
