@@ -47,7 +47,7 @@ def main():
             pg.on("console", lambda m: errors.append(f"console.error: {m.text}") if m.type == "error" else None)
 
             pg.goto(url, wait_until="networkidle")
-            assert pg.locator("#verPill").text_content().strip() in ("v6.0", "v6.0.1", "v6.1", "v6.2")
+            assert pg.locator("#verPill").text_content().strip() in ("v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1")
 
             # Load multicam demo (3 cameras + multitrack audio)
             pg.evaluate("() => window.__podcastStudio.loadMulticamDemo()")
@@ -238,9 +238,9 @@ def main():
 
 
             # ===================== v6.0.1 polish checks =====================
-            assert pg.locator("#verPill").text_content().strip() in ("v6.0.1", "v6.1", "v6.2")
+            assert pg.locator("#verPill").text_content().strip() in ("v6.0.1", "v6.1", "v6.2", "v6.2.1")
             ver_json = pg.evaluate("async () => await (await fetch('version.json')).text()")
-            assert '"v6.0.1"' in ver_json or '"v6.1"' in ver_json or '"v6.2"' in ver_json
+            assert '"v6.0.1"' in ver_json or '"v6.1"' in ver_json or '"v6.2"' in ver_json or '"v6.2.1"' in ver_json
             pg.evaluate("() => window.__podcastStudio.setDurationForTest(120)")
             pg.click('button[data-step="cut"]')
             pg.wait_for_timeout(300)
@@ -306,8 +306,9 @@ def main():
             pg.set_viewport_size({"width": 1440, "height": 900})
             pg.click('button[data-step="words"]'); pg.wait_for_timeout(300)
             g = pg.evaluate("() => document.getElementById('panelTimeline').getBoundingClientRect().height / document.getElementById('studioGrid').getBoundingClientRect().height")
-            assert g >= 0.5, f"Words timeline share {g}"
-            ok("Guided Cut/Words give the timeline >=55%/>=50% of the workspace; Zoom + Height sliders are labelled; toolbar fits")
+            # v6.2.1: Lucas asked for a spacious transcript in Words & Graphics, so the transcript now gets ~64% (timeline >= 1/3)
+            assert g >= 0.33, f"Words timeline share {g}"
+            ok("Guided Cut/Words give the timeline >=55%/>=33% (v6.2.1 transcript priority) of the workspace; Zoom + Height sliders are labelled; toolbar fits")
 
             # 15. (item 3) Control borders >= 3:1, inactive step labels + disabled edit buttons legible
             pg.click('button[data-step="cut"]'); pg.wait_for_timeout(250)
@@ -356,11 +357,13 @@ def main():
             pg.click('button[data-step="words"]'); pg.wait_for_timeout(350)
             fl = pg.evaluate("""() => { const f = document.getElementById('trWordsFlow'); const cs = getComputedStyle(f);
                 const w = f.querySelector('.tr-word'); const wr = f.querySelector('.tr-word').getBoundingClientRect();
-                const rows = [...new Set([...f.querySelectorAll('.tr-word')].map(e => Math.round(e.getBoundingClientRect().top)))].sort((a, b) => a - b);
+                const scope = [...f.querySelectorAll('.tr-block')].sort((a, b) => b.querySelectorAll('.tr-word').length - a.querySelectorAll('.tr-word').length)[0] || f; const rows = [...new Set([...scope.querySelectorAll('.tr-word')].map(e => Math.round(e.getBoundingClientRect().top)))].sort((a, b) => a - b);
                 return { jc: cs.justifyContent, ta: cs.textAlign, lh: parseFloat(cs.lineHeight) / parseFloat(cs.fontSize), rowGap: rows.length > 1 ? rows[1] - rows[0] : 0, fs: parseFloat(cs.fontSize), left: wr.left - f.getBoundingClientRect().left };
             }""")
             assert fl["jc"] in ("flex-start", "start", "normal") and fl["ta"] in ("left", "start"), fl
-            assert 1.45 <= fl["lh"] <= 1.65 and fl["rowGap"] <= fl["fs"] * 1.9, fl
+            # v6.2.1: Premiere-style speaker blocks with comfortable 1.75 line-height (rows measured inside one block)
+            assert 1.45 <= fl["lh"] <= 1.85 and fl["rowGap"] <= fl["fs"] * 1.9, fl
+            pg.evaluate("() => { const r = document.getElementById('trSttRow'); if (r.hidden) document.getElementById('trSettingsBtn').click(); }")
             sttw = pg.evaluate("() => { const r = document.getElementById('trSttRow'); return [r.scrollWidth, r.clientWidth, getComputedStyle(r).flexWrap]; }")
             assert sttw[2] == "wrap" and sttw[0] <= sttw[1] + 1, sttw
             pg.evaluate("() => window.__podcastStudio.setPlayhead(3)"); pg.wait_for_timeout(300)

@@ -28,6 +28,11 @@ self.onmessage = async e => {
 """
 CORS = {"access-control-allow-origin": "*", "access-control-allow-headers": "*"}
 
+
+def show_stt(pg):
+    """v6.2.1: Whisper settings collapse behind the Settings button once a transcript exists."""
+    pg.evaluate("() => { const r = document.getElementById('trSttRow'); const b = document.getElementById('trSettingsBtn'); if (r && r.hidden && b) b.click(); }")
+
 def start_static_server(directory):
     class Q(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw): super().__init__(*a, directory=directory, **kw)
@@ -103,7 +108,7 @@ def run(url, real_dir=None):
             pg.route("http://127.0.0.1:8789/api/transcribe", transcribe)
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1")
             ok("v4.6 shell loaded")
             for f in ("whisper-worker.js", "mxf.js", "livemix.js"):
                 assert urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode() == 200, f
@@ -226,7 +231,7 @@ def run(url, real_dir=None):
             assert pg.locator("#trLangSel").is_visible() and pg.locator("#trModelSel").is_visible()
             langs = pg.eval_on_selector_all("#trLangSel option", "els => els.map(e => e.value)")
             assert langs == ["auto", "nl", "en", "de", "fr"], langs
-            pg.select_option("#trLangSel", "nl")
+            show_stt(pg); pg.select_option("#trLangSel", "nl")
             # case A: helper connected but WITHOUT Whisper (the old dead-end: pip hint) -> must still transcribe in the browser
             ps(pg, "checkHelperHealth(true)"); pg.wait_for_function("() => window.__podcastStudio.getState && true")
             pg.wait_for_timeout(300)
@@ -250,10 +255,10 @@ def run(url, real_dir=None):
             pg.wait_for_function("() => /^Done/.test(document.getElementById('trProgText').textContent) && /Mac Helper/.test(document.getElementById('trProgText').textContent)", timeout=20000)
             assert [w["text"] for w in ps(pg, "transcript()")["words"]] == ["Helper", "woorden"]
             # case C: 'Auto' language never goes to the helper; 'browser only' engine neither
-            pg.select_option("#trLangSel", "auto"); pg.click("#trTranscribeBtn")
+            show_stt(pg); pg.select_option("#trLangSel", "auto"); pg.click("#trTranscribeBtn")
             pg.wait_for_function("() => /^Done/.test(document.getElementById('trProgText').textContent) && /in-browser/.test(document.getElementById('trProgText').textContent)", timeout=20000)
             # case D: helper fails (pip hint) -> silent fall back to the browser engine
-            helper["mode"] = "pip"; pg.select_option("#trLangSel", "en")
+            helper["mode"] = "pip"; show_stt(pg); pg.select_option("#trLangSel", "en")
             hh = pg.evaluate("async () => { const r = await fetch('http://127.0.0.1:8789/api/health'); return r.json(); }")
             helper["mode"] = "works"; ps(pg, "checkHelperHealth(true)"); pg.wait_for_timeout(250); helper["mode"] = "pip"   # health says Whisper, transcribe then fails with the pip message
             pg.click("#trTranscribeBtn")
@@ -262,14 +267,14 @@ def run(url, real_dir=None):
             assert not re.search(r"pip3?\b|pip install", body, re.I)
             ok("Mac Helper with Whisper is used for nl/en/de/fr; 'Auto' language or a failing helper falls back to the in-browser engine without any pip message")
             # case E: cancel
-            pg.select_option("#trLangSel", "nl"); pg.select_option("#trModelSel", "onnx-community/whisper-small_timestamped"); pg.select_option("#trEngineSel", "browser")
+            show_stt(pg); pg.select_option("#trLangSel", "nl"); show_stt(pg); pg.select_option("#trModelSel", "onnx-community/whisper-small_timestamped"); show_stt(pg); pg.select_option("#trEngineSel", "browser")
             before = ps(pg, "transcript()")["words"]
             pg.click("#trTranscribeBtn")
             pg.wait_for_function("() => /Transcribing/.test(document.getElementById('trProgText').textContent)", timeout=10000)
             pg.click("#trCancelBtn")
             pg.wait_for_function("() => /cancelled/i.test(document.getElementById('trProgText').textContent)", timeout=5000)
             assert not pg.locator("#trTranscribeBtn").is_disabled() and ps(pg, "transcript()")["words"] == before
-            pg.select_option("#trModelSel", "onnx-community/whisper-base_timestamped")
+            show_stt(pg); pg.select_option("#trModelSel", "onnx-community/whisper-base_timestamped")
             pg.click("#trTranscribeBtn"); pg.wait_for_function("() => /^Done/.test(document.getElementById('trProgText').textContent)", timeout=20000)
             ok("Cancel stops the job at once, keeps the existing transcript, and Transcribe works again right after")
             pg.click('button[data-step="words"]')
@@ -349,7 +354,7 @@ def run(url, real_dir=None):
                 pr.goto(url, wait_until="networkidle"); pr.wait_for_selector("#folderDropZone")
                 pr.set_input_files("#folderFileInput", real_dir)
                 pr.wait_for_function("() => window.__podcastStudio.getState().tracks.length > 0", timeout=60000)
-                pr.click('button[data-step="words"]'); pr.select_option("#trLangSel", "nl")
+                pr.click('button[data-step="words"]'); show_stt(pr); pr.select_option("#trLangSel", "nl")
                 pr.click("#trTranscribeBtn")
                 pr.wait_for_function("() => /^(Done|Transcription failed|No speech)/.test(document.getElementById('trProgText').textContent)", timeout=600000)
                 txt = pr.locator("#trProgText").inner_text(); assert txt.startswith("Done"), txt

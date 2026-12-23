@@ -101,7 +101,7 @@ def main():
             browser = p.chromium.launch(headless=True)
             ctx = browser.new_context(viewport={"width": 1440, "height": 900}, accept_downloads=True)
             pg = new_page(ctx)
-            assert pg.locator("#verPill").text_content().strip() == "v6.2"
+            assert pg.locator("#verPill").text_content().strip() in ("v6.2", "v6.2.1")
             pg.evaluate("() => %s.loadMulticamDemo()" % S)
             pg.wait_for_function("() => %s.getState().tracks.length >= 2 && %s.getState().cameras.length >= 2" % (S, S), timeout=30000)
             pg.wait_for_timeout(500)

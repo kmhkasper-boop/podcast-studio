@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Helper v4.3.1 tests: streamed multipart uploads + /api/render (audio-only, photos/inserts, multicam switching,
+take-trim offsets, >2 GiB upload without RAM spike, clean JSON errors)."""
+import http.client, json, os, subprocess, sys, tempfile, time, importlib.util, uuid
+from pathlib import Path
+HELPER = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent / 'server.py')
+PORT = int(os.environ.get('HELPER_TEST_PORT', 8797))
+BIG = os.environ.get('HELPER_TEST_BIG', '1') == '1'
+results = []
+def check(c, m):
+    results.append(bool(c)); print(('PASS ' if c else 'FAIL ') + m, flush=True)
+
+spec = importlib.util.spec_from_file_location('srv', HELPER); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
+check(srv.VERSION == '4.3.1', 'VERSION is 4.3.1')
+pp = srv.plan_program_pieces([
+    {'cam': 'cam_0', 'camStart': 1.0, 'outStart': 0, 'outEnd': 2},
+    {'cam': 'cam_0', 'camStart': 3.0, 'outStart': 2, 'outEnd': 4},      # contiguous -> merged
+    {'cam': 'cam_1', 'camStart': 0.0, 'outStart': 5, 'outEnd': 6},      # gap 4..5 -> black
+    {'cam': 'cam_9', 'camStart': 0.0, 'outStart': 6, 'outEnd': 7},      # unknown camera -> ignored (black)
+], {'cam_0', 'cam_1'}, 25, 8.0)
+check(pp == [(0, 100, 'cam_0', 1.0), (100, 125, None, 0.0), (125, 150, 'cam_1', 0.0), (150, 200, None, 0.0)], 'plan_program_pieces merges, fills gaps, covers every frame: %r' % (pp,))
+check(sum(b - a for a, b, _, _ in pp) == 200, 'pieces sum to exactly round(dur*fps) frames')
+check(srv._cd_param('form-data; name="cam_0"; filename="A001 \\"x\\".mov"', 'name') == 'cam_0', '_cd_param name does not match filename=')
+
+base = Path(tempfile.mkdtemp(prefix='helper431-'))
+def ff(*a): subprocess.run(['ffmpeg', '-v', 'error', '-y', *a], check=True)
+cams = {}
+for k, (col, fps) in {'cam_0': ('red', 30), 'cam_1': ('lime', 25), 'cam_2': ('blue', 24)}.items():
+    p = base / f'{k}.mp4'; ff('-f', 'lavfi', '-i', f'color=c={col}:s=640x360:r={fps}:d=30', '-f', 'lavfi', '-i', 'sine=f=440:d=30', '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-shortest', str(p)); cams[k] = p
+wav = base / 'master.wav'; ff('-f', 'lavfi', '-i', 'sine=f=330:d=20:sample_rate=48000', '-ac', '2', '-c:a', 'pcm_s16le', str(wav))
+photo = base / 'p1.jpg'; ff('-f', 'lavfi', '-i', 'color=c=yellow:s=400x400', '-frames:v', '1', str(photo))
+ins = base / 'i1.jpg'; ff('-f', 'lavfi', '-i', 'color=c=magenta:s=640x360', '-frames:v', '1', str(ins))
+
+env = dict(os.environ, HOME=str(base / 'home'), PODCAST_HELPER_TOKEN_FILE=str(base / 'tok'), PODCAST_HELPER_ALLOWED_ROOTS=str(base))
+(base / 'home').mkdir()
+proc = subprocess.Popen([sys.executable, str(HELPER), '--port', str(PORT)], env=env, stdout=subprocess.DEVNULL, stderr=open(base / 'helper.log', 'w'))
+GH = 'https://kmhkasper-boop.github.io'
+PRE = set(Path(tempfile.gettempdir()).glob('ps-render-*'))
+
+def mp_post(path, fields, files, timeout=900):
+    """Stream a multipart body like the browser does (never builds it in RAM)."""
+    b = '----WebKitFormBoundary' + uuid.uuid4().hex[:16]
+    parts = []
+    for k, v in fields.items():
+        parts.append((f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n'.encode(), v.encode(), None))
+    for k, (fn, p) in files.items():
+        parts.append((f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{fn}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode(), None, p))
+    tail = f'\r\n--{b}--\r\n'.encode()
+    total = 0
+    for i, (h, data, p) in enumerate(parts):
+        total += (2 if i else 0) + len(h) + (len(data) if data is not None else os.path.getsize(p))
+    total += len(tail)
+    def gen():
+        for i, (h, data, p) in enumerate(parts):
+            if i: yield b'\r\n'
+            yield h
+            if data is not None: yield data
+            else:
+                with open(p, 'rb') as f:
+                    while True:
+                        c = f.read(4 << 20)
+                        if not c: break
+                        yield c
+        yield tail
+    c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=timeout)
+    c.putrequest('POST', path)
+    for k, v in {'Origin': GH, 'Content-Type': f'multipart/form-data; boundary={b}', 'Content-Length': str(total)}.items(): c.putheader(k, v)
+    c.endheaders()
+    for chunk in gen(): c.send(chunk)
+    r = c.getresponse(); data = r.read(); ct = r.getheader('Content-Type', ''); c.close()
+    return r.status, ct, data
+
+def get(path):
+    c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=10); c.request('GET', path, headers={'Origin': GH}); r = c.getresponse(); d = r.read(); c.close(); return r.status, d
+
+def rgb_at(p, t):
+    out = subprocess.run(['ffmpeg', '-v', 'error', '-ss', f'{t:.3f}', '-i', str(p), '-frames:v', '1', '-vf', 'scale=1:1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True, check=True).stdout
+    return tuple(out[:3])
+def color_name(rgb):
+    r, g, b = rgb
+    if max(rgb) < 40: return 'black'
+    if r > 180 and g < 80 and b < 80: return 'red'
+    if g > 180 and r < 80 and b < 80: return 'green'
+    if b > 180 and r < 80 and g < 80: return 'blue'
+    if r > 180 and g > 180 and b < 90: return 'yellow'
+    if r > 180 and b > 180 and g < 90: return 'magenta'
+    return 'other%r' % (rgb,)
+def probe(p):
+    o = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height,avg_frame_rate', '-of', 'json', str(p)]))
+    return float(o['format']['duration']), o['streams']
+
+try:
+    for i in range(80):
+        try: s, d = get('/api/health'); break
+        except Exception: time.sleep(0.1)
+    check(s == 200 and json.loads(d)['version'] == '4.3.1', 'health reports 4.3.1')
+
+    # 1. audio-only, no photos/inserts
+    plan = {'resolution': 720, 'fps': 25, 'ceilingDb': -1.0, 'highPass80': False, 'makeupDb': 0, 'duration': 20.0, 'videoPieces': [], 'overlays': []}
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(plan)}, {'audio': ('master.wav', wav)})
+    out = base / 'a.mp4'; out.write_bytes(d) if s == 200 else None
+    check(s == 200 and ct == 'video/mp4', f'1. audio-only render -> {s} {ct} {d[:200] if s != 200 else ""}')
+    if s == 200:
+        dur, st = probe(out)
+        check(abs(dur - 20.0) < 0.15 and {x['codec_type'] for x in st} == {'video', 'audio'}, f'1. audio-only MP4 {dur:.2f}s with video+audio')
+
+    # 2. audio-only with a speaker photo + picture insert
+    plan2 = dict(plan, overlays=[
+        {'kind': 'photo', 'ref': 'p1', 'layout': 'full', 'outStart': 0, 'outEnd': 20, 'fadeSec': 0, 'mediaStart': 0},
+        {'kind': 'image', 'ref': 'i1', 'layout': 'full', 'outStart': 10, 'outEnd': 14, 'fadeSec': 0, 'mediaStart': 0}])
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(plan2)}, {'audio': ('master.wav', wav), 'media_p1': ('p1.jpg', photo), 'media_i1': ('i1.jpg', ins)})
+    check(s == 200, f'2. audio-only + photo + insert -> {s} {d[:300] if s != 200 else ""}')
+    if s == 200:
+        out = base / 'b.mp4'; out.write_bytes(d)
+        c5, c12 = color_name(rgb_at(out, 5)), color_name(rgb_at(out, 12))
+        check(c5 == 'yellow' and c12 == 'magenta', f'2. speaker photo at 5s ({c5}) and insert at 12s ({c12})')
+
+    # 3. multicam: 3 cameras, switches, take-trim style offsets, negative camStart (camera starts late)
+    pieces = [
+        {'cam': 'cam_0', 'camStart': 2.0, 'outStart': 0, 'outEnd': 4},
+        {'cam': 'cam_1', 'camStart': 6.0, 'outStart': 4, 'outEnd': 9},
+        {'cam': 'cam_2', 'camStart': -1.0, 'outStart': 9, 'outEnd': 12},
+        {'cam': 'cam_0', 'camStart': 15.0, 'outStart': 12, 'outEnd': 20}]
+    plan3 = dict(plan, resolution=1080, videoPieces=pieces, takeTrimIn=2.0, takeTrimOut=22.0, srt='1\n00:00:01,000 --> 00:00:03,000\nHallo daar\n')
+    t0 = time.time()
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(plan3)}, {'audio': ('master.wav', wav), 'cam_0': ('A.mp4', cams['cam_0']), 'cam_1': ('B.mp4', cams['cam_1']), 'cam_2': ('C.MOV', cams['cam_2'])})
+    check(s == 200, f'3. multicam render -> {s} in {time.time()-t0:.1f}s {d[:300] if s != 200 else ""}')
+    if s == 200:
+        out = base / 'c.mp4'; out.write_bytes(d)
+        dur, st = probe(out)
+        v = [x for x in st if x['codec_type'] == 'video'][0]
+        check(abs(dur - 20.0) < 0.15 and v['width'] == 1920 and v['height'] == 1080, f'3. multicam MP4 1920x1080 {dur:.2f}s')
+        got = {t: color_name(rgb_at(out, t)) for t in (2.0, 6.5, 9.4, 10.5, 16.0, 19.8)}
+        want = {2.0: 'red', 6.5: 'green', 9.4: 'black', 10.5: 'blue', 16.0: 'red', 19.8: 'red'}
+        check(got == want, f'3. program follows camera switches: {got}')
+
+    # 4. errors are clean JSON, never a bare 500
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(plan)}, {})
+    check(s == 400 and 'json' in ct and 'audio' in json.loads(d)['error'], f'4. missing audio -> 400 JSON: {d[:120]}')
+    s, ct, d = mp_post('/api/render', {'plan': '{not json'}, {'audio': ('master.wav', wav)})
+    check(s == 400 and 'JSON' in json.loads(d)['error'], f'4. bad plan -> 400 JSON: {d[:120]}')
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(dict(plan, videoPieces=pieces))}, {'audio': ('master.wav', wav)})
+    check(s == 400 and 'camera' in json.loads(d)['error'], f'4. pieces without camera files -> 400 JSON: {d[:120]}')
+    s, d = get('/api/health')
+    check(s == 200, '4. connection/server healthy after error responses')
+
+    # 5. > 2 GiB upload (the case that crashed v4.3.0 on macOS): streamed, low memory, HTTP 200
+    if BIG:
+        pad = base / 'big.mov'
+        with open(pad, 'wb') as f: f.truncate((2 << 30) + (150 << 20))
+        t0 = time.time()
+        s, ct, d = mp_post('/api/render', {'plan': json.dumps(plan)}, {'audio': ('master.wav', wav), 'unused_big': ('big.mov', pad)})
+        hwm = 0
+        for line in open(f'/proc/{proc.pid}/status'):
+            if line.startswith('VmHWM'): hwm = int(line.split()[1]) // 1024
+        check(s == 200 and ct == 'video/mp4', f'5. 2.15 GiB upload -> {s} in {time.time()-t0:.1f}s')
+        check(hwm < 400, f'5. helper peak RSS {hwm} MB (< 400 MB, upload streamed to disk)')
+        pad.unlink()
+    time.sleep(1.5)
+    leftovers = [p for p in Path(tempfile.gettempdir()).glob('ps-render-*') if p not in PRE]
+    check(not leftovers, f'temp render folders cleaned up ({len(leftovers)} left)')
+finally:
+    proc.terminate(); proc.wait(5)
+
+log = (base / 'helper.log').read_text()
+check('Traceback' not in log, 'no Python tracebacks in the helper log')
+print(f'\n{sum(results)}/{len(results)} passed')
+sys.exit(0 if all(results) else 1)

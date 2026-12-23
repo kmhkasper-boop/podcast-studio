@@ -50,11 +50,11 @@ def run(url):
         ps = lambda e: pg.evaluate("() => window.__podcastStudio." + e)
         pg.goto(url, wait_until="networkidle", timeout=30000)
         pg.wait_for_selector("#folderDropZone")
-        assert pg.locator("#verPill").inner_text().strip() in ("v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2")
+        assert pg.locator("#verPill").inner_text().strip() in ("v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1")
         assert pg.evaluate("async () => (await fetch('transcript-pdf.js')).status") == 200
         assert "transcript-pdf.js" in pg.evaluate("async () => await (await fetch('sw.js')).text()")
         assert "podcast-studio-v" in pg.evaluate("async () => await (await fetch('sw.js')).text()")
-        assert re.search(r'"v6.(0.1|1|2)"', pg.evaluate("async () => await (await fetch('version.json')).text()"))
+        assert re.search(r'"v6.(0.1|1|2|2.1)"', pg.evaluate("async () => await (await fetch('version.json')).text()"))
         ok("v5.1 shell loaded; transcript-pdf.js is served and precached by the service worker")
 
         # ---- 1. multicam demo: Host / Guest mic stems + Dutch transcript, cut the blooper ----

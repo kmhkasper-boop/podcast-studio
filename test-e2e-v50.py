@@ -10,6 +10,11 @@ SHOT_GRADE = os.environ.get("PS_SHOT_GRADE", "/workspace/ps-v50-grading.png")
 SHOT_GFX = os.environ.get("PS_SHOT_GFX", "/workspace/ps-v50-graphics.png")
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
+
+def show_stt(pg):
+    """v6.2.1: Whisper settings collapse behind the Settings button once a transcript exists."""
+    pg.evaluate("() => { const r = document.getElementById('trSttRow'); const b = document.getElementById('trSettingsBtn'); if (r && r.hidden && b) b.click(); }")
+
 def ok(msg): print("  [PASS] " + msg)
 
 def start_static_server(directory):
@@ -62,11 +67,11 @@ def run(url):
         pg.add_init_script("window.__psSttWorkerUrl = URL.createObjectURL(new Blob([%s], {type:'text/javascript'}))" % json.dumps(stub("warm")))
         pg.goto(url, wait_until="networkidle", timeout=30000)
         pg.wait_for_selector("#folderDropZone")
-        assert pg.locator("#verPill").inner_text().strip() in ("v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2")
+        assert pg.locator("#verPill").inner_text().strip() in ("v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1")
         for f in ("grade.js", "graphics.js", "whisper-worker.js"):
             r = pg.evaluate("async (f) => (await fetch(f)).status", f); assert r == 200, f
         assert re.search(r"v(5\.[01]|6\.[012])", pg.evaluate("async () => await (await fetch('sw.js')).text()"))
-        assert re.search(r'"v(5\.[01]|6\.0(\.1)?|6\.[12])"', pg.evaluate("async () => await (await fetch('version.json')).text()"))
+        assert re.search(r'"v(5\.[01]|6\.0(\.1)?|6\.[12](\.1)?)"', pg.evaluate("async () => await (await fetch('version.json')).text()"))
         ok("v5.0 shell loaded; grade.js, graphics.js and whisper-worker.js are served and listed in the service worker")
         pg.set_input_files("#folderFileInput", dump)
         pg.wait_for_function("() => { const s = window.__podcastStudio.getState(); return s.takes.length === 6 && s.activeTakeId === 'take_1' && s.tracks.length > 0 && s.cameras.length === 3; }", timeout=90000)
@@ -151,7 +156,7 @@ def run(url):
         ok("J/K/L shuttle (L x2: %sx -> %sx, K pauses), Home returns to the start" % (r1, r2))
 
         # ============================ 3. WHISPER ============================
-        pg.click('button[data-step="words"]'); pg.select_option("#trLangSel", "nl")
+        pg.click('button[data-step="words"]'); show_stt(pg); pg.select_option("#trLangSel", "nl")
         def transcribe(expect=r"^Done", timeout=25000):
             pg.click("#trTranscribeBtn")
             pg.wait_for_function("(re) => new RegExp(re).test(document.getElementById('trProgText').textContent)", arg=expect, timeout=timeout)
@@ -161,16 +166,16 @@ def run(url):
         assert i1["workersCreated"] == 1 and i2["workersCreated"] == 1 and i2["loadsReused"] >= 1 and i2["terminations"] == 0, (i1, i2)
         assert len(ps("transcript()")["words"]) >= 3
         ok("Take 2 transcribes without 'Loading Whisper' hanging: one warm worker for both takes (workers=%d, model loads sent=%d, reused=%d)" % (i2["workersCreated"], i2["loadsSent"], i2["loadsReused"]))
-        pg.select_option("#trModelSel", "onnx-community/whisper-small_timestamped"); pg.wait_for_timeout(200)
+        show_stt(pg); pg.select_option("#trModelSel", "onnx-community/whisper-small_timestamped"); pg.wait_for_timeout(200)
         assert ps("sttInfo()")["alive"] is False or ps("sttInfo()")["terminations"] >= 1
-        pg.select_option("#trModelSel", "onnx-community/whisper-base_timestamped")
+        show_stt(pg); pg.select_option("#trModelSel", "onnx-community/whisper-base_timestamped")
         pg.evaluate(SET_STUB, stub("stall1")); pg.evaluate("() => { window.__psSttWatchdogMs = 1500; }")
         ps("sttInfo()"); pg.wait_for_timeout(100)
         transcribe(timeout=30000); i3 = ps("sttInfo()")
         assert i3["watchdogRetries"] == 1, i3
         ok("A stalled model load is caught by the watchdog, the worker is restarted and the retry succeeds on its own (watchdog retries=%d)" % i3["watchdogRetries"])
         pg.evaluate(SET_STUB, stub("stall")); pg.evaluate("() => { window.__psSttWorkerUrl && 0; }")
-        pg.select_option("#trModelSel", "onnx-community/whisper-small_timestamped"); pg.wait_for_timeout(150)
+        show_stt(pg); pg.select_option("#trModelSel", "onnx-community/whisper-small_timestamped"); pg.wait_for_timeout(150)
         pg.click("#trTranscribeBtn")
         pg.wait_for_selector("#trRetryBtn:not([hidden])", timeout=20000)
         txt = pg.inner_text("#trProgText"); assert re.search(r"stall|did not|Retry", txt, re.I), txt
@@ -178,7 +183,7 @@ def run(url):
         pg.evaluate(SET_STUB, stub("warm")); pg.click("#trRetryBtn")
         pg.wait_for_function("() => /^Done/.test(document.getElementById('trProgText').textContent)", timeout=25000)
         ok("Two stalled loads in a row -> clear message + Retry button; Retry (fresh worker) completes: '%s'" % pg.inner_text("#trProgText")[:70])
-        pg.select_option("#trModelSel", "onnx-community/whisper-base_timestamped")
+        show_stt(pg); pg.select_option("#trModelSel", "onnx-community/whisper-base_timestamped")
         ps("activateTake('take_1')"); pg.wait_for_function("() => window.__podcastStudio.getState().activeTakeId === 'take_1'", timeout=30000)
         pg.click('button[data-step="words"]') if pg.locator("#trLangSel").is_visible() else None
 

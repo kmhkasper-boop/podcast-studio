@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Podcast Studio / Storyboard Studio — Optional Local Helper v4.1.0 (127.0.0.1:8789)
+"""Podcast Studio / Storyboard Studio — Optional Local Helper v4.3.1 (127.0.0.1:8789)
 Pure Python stdlib + ffmpeg/ffprobe subprocesses + optional local Whisper (mlx-whisper / faster-whisper / whisper CLI).
 Provides:
   GET  /api/health               - Health (unauthenticated, never returns the token)
@@ -20,12 +20,11 @@ Security (v4.1.0):
   * every local path is resolved with realpath and must stay inside $HOME (minus sensitive dot-dirs) or /Volumes
 """
 import argparse, base64, binascii, re, hmac, json, math, os, platform, secrets, shutil, stat, subprocess, sys, tempfile, threading, time, traceback, uuid
-from email.parser import BytesParser
-from email.policy import default as email_policy
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.3.0"
+VERSION = "4.3.1"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -44,28 +43,150 @@ def has_tool(name):
 def db_to_lin(db):
     return max(0.01, min(1.0, math.pow(10.0, float(db) / 20.0)))
 
-def parse_multipart(handler):
-    """Python 3.13+ compatible multipart/form-data parser using stdlib email.parser (no deprecated cgi module)."""
+MULTIPART_CHUNK = 1 << 20  # 1 MiB socket reads
+
+
+def _multipart_boundary(ctype):
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', ctype or "")
+    if not m:
+        raise HttpError(400, "Upload has no multipart boundary")
+    return (m.group(1) or m.group(2)).encode("latin-1")
+
+
+def _cd_param(cd, key):
+    m = re.search(r'(?:^|;)\s*' + key + r'="((?:[^"\\]|\\.)*)"', cd, re.I) or re.search(r'(?:^|;)\s*' + key + r'=([^;\s]+)', cd, re.I)
+    return m.group(1) if m else None
+
+
+def parse_multipart_to_dir(handler, tmpdir, max_field_bytes=16 << 20):
+    """v4.3.1: stream a multipart/form-data upload straight from the socket into tmpdir.
+
+    Returns (fields{name: str}, files{name: (filename, path)}).
+
+    v4.3.0 did handler.rfile.read(Content-Length) in ONE call. For a multicam Native Render the body is the master
+    WAV + the original camera file(s), easily > 2 GiB, and macOS refuses a single recv() larger than INT_MAX with
+    OSError [Errno 22] Invalid argument -> HTTP 500 (the unread body then showed up as garbage 'requests' in the
+    log). It also held the whole upload in RAM twice. Now: 1 MiB reads, each part written to its own file."""
     ctype = handler.headers.get("Content-Type", "")
-    if not ctype.startswith("multipart/form-data"):
-        raise ValueError("Expected multipart/form-data")
-    clen = int(handler.headers.get("Content-Length", "0"))
-    raw = handler.rfile.read(clen)
-    header_bytes = f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
-    msg = BytesParser(policy=email_policy).parsebytes(header_bytes + raw)
-    fields = {}
-    files = {}
-    for part in msg.iter_parts():
-        name = part.get_param("name", header="content-disposition")
-        filename = part.get_filename()
-        payload = part.get_payload(decode=True) or b""
-        if not name:
-            continue
-        if filename is not None:
-            files[name] = (filename, payload)
-        else:
-            fields[name] = payload.decode("utf-8", errors="replace")
+    if not ctype.lower().startswith("multipart/form-data"):
+        raise HttpError(415, "Expected multipart/form-data")
+    boundary = _multipart_boundary(ctype)
+    if handler.headers.get("Transfer-Encoding", "").lower() == "chunked":
+        handler._body_read = True
+        handler.close_connection = True
+        raise HttpError(411, "Chunked uploads are not supported (send Content-Length)")
+    try:
+        clen = int(handler.headers.get("Content-Length", "0") or "0")
+    except ValueError:
+        clen = -1
+    if clen <= 0:
+        handler._body_read = True
+        handler.close_connection = True
+        raise HttpError(411, "Upload is missing Content-Length")
+    try:
+        free = shutil.disk_usage(tmpdir).free
+    except OSError:
+        free = None
+    if free is not None and free < clen + (512 << 20):
+        handler.close_connection = True
+        handler._body_read = True
+        raise HttpError(507, "Not enough free disk space for this render upload (%.1f GB upload, %.1f GB free)" % (clen / 1e9, free / 1e9))
+
+    st = {"remaining": clen, "buf": b"\r\n"}  # leading CRLF so the first boundary matches the same delimiter
+    def fill():
+        if st["remaining"] <= 0:
+            return False
+        chunk = handler.rfile.read(min(st["remaining"], MULTIPART_CHUNK))
+        if not chunk:
+            st["remaining"] = 0
+            return False
+        st["remaining"] -= len(chunk)
+        st["buf"] += chunk
+        return True
+    def fail(msg):
+        handler.close_connection = True
+        handler._body_read = True
+        raise HttpError(400, msg)
+
+    delim = b"\r\n--" + boundary
+    keep = len(delim) + 4
+    # preamble
+    while True:
+        i = st["buf"].find(delim)
+        if i >= 0:
+            st["buf"] = st["buf"][i + len(delim):]
+            break
+        st["buf"] = st["buf"][-keep:]
+        if not fill():
+            fail("Malformed upload (boundary not found)")
+    fields, files = {}, {}
+    n = 0
+    while True:
+        while len(st["buf"]) < 2 and fill():
+            pass
+        if st["buf"][:2] == b"--":
+            break  # closing boundary
+        while True:
+            h = st["buf"].find(b"\r\n\r\n")
+            if h >= 0:
+                break
+            if len(st["buf"]) > 65536 or not fill():
+                fail("Malformed upload (part headers)")
+        head = st["buf"][:h].decode("utf-8", "replace")
+        st["buf"] = st["buf"][h + 4:]
+        cd = ""
+        for line in head.split("\r\n"):
+            k, _, v = line.partition(":")
+            if k.strip().lower() == "content-disposition":
+                cd = v.strip()
+        name = _cd_param(cd, "name")
+        filename = _cd_param(cd, "filename")
+        out = None
+        field = None
+        if name and filename is not None:
+            n += 1
+            ext = os.path.splitext(filename)[1]
+            if not re.fullmatch(r"\.[A-Za-z0-9]{1,8}", ext or ""):
+                ext = ".bin"
+            fp = os.path.join(tmpdir, "upload-%d%s" % (n, ext))
+            out = open(fp, "wb")
+        elif name:
+            field = bytearray()
+        try:
+            while True:
+                i = st["buf"].find(delim)
+                if i >= 0:
+                    data, st["buf"] = st["buf"][:i], st["buf"][i + len(delim):]
+                else:
+                    cut = max(0, len(st["buf"]) - keep)
+                    data, st["buf"] = st["buf"][:cut], st["buf"][cut:]
+                if data:
+                    if out is not None:
+                        out.write(data)
+                    elif field is not None:
+                        field += data
+                        if len(field) > max_field_bytes:
+                            fail("Form field %r is too large" % name)
+                if i >= 0:
+                    break
+                if not fill():
+                    fail("Upload ended early (%d of %d bytes received)" % (clen - st["remaining"], clen))
+        finally:
+            if out is not None:
+                out.close()
+        if out is not None:
+            files[name] = (filename, fp)
+        elif field is not None:
+            fields[name] = bytes(field).decode("utf-8", "replace")
+    # discard the epilogue so the connection stays clean
+    while st["remaining"] > 0:
+        junk = handler.rfile.read(min(st["remaining"], MULTIPART_CHUNK))
+        if not junk:
+            break
+        st["remaining"] -= len(junk)
+    handler._body_read = True
     return fields, files
+
 
 def run_local_whisper(audio_path, language="nl"):
     try:
@@ -538,6 +659,145 @@ def run_storyboard_job(job_id, folder, width, force):
             job["currentFile"] = None
 
 
+# ---------------------------------------------------------------- v4.3.1 native render helpers
+
+_ENCODER_CACHE = {}
+
+
+def video_encoder_args(kind, W, H):
+    if kind == "videotoolbox":
+        mbps = 40 if H >= 2160 else (14 if H >= 1080 else 8)
+        return ["-c:v", "h264_videotoolbox", "-b:v", f"{mbps}M", "-maxrate", f"{int(mbps * 1.5)}M", "-bufsize", f"{mbps * 2}M", "-pix_fmt", "yuv420p", "-profile:v", "high"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-profile:v", "high"]
+
+
+def pick_video_encoder(W, H):
+    """Apple Silicon hardware H.264 when it really works on this Mac, else libx264 (tested once per size)."""
+    key = (W, H)
+    if key in _ENCODER_CACHE:
+        return _ENCODER_CACHE[key]
+    kind = "libx264"
+    if has_videotoolbox():
+        try:
+            r = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c=black:s={W}x{H}:r=25:d=0.2",
+                                *video_encoder_args("videotoolbox", W, H), "-f", "null", "-"], capture_output=True, timeout=30)
+            if r.returncode == 0:
+                kind = "videotoolbox"
+        except Exception:
+            pass
+    _ENCODER_CACHE[key] = kind
+    return kind
+
+
+def run_ffmpeg_with_fallback(build_cmd, enc, W, H, what):
+    """Run ffmpeg with the chosen encoder; if the hardware encoder fails, retry once with libx264.
+    Raises HttpError(500) with the tail of ffmpeg's stderr (never an anonymous 500)."""
+    order = [enc] + (["libx264"] if enc != "libx264" else [])
+    err = ""
+    for kind in order:
+        r = subprocess.run(build_cmd(video_encoder_args(kind, W, H)), capture_output=True, text=True)
+        if r.returncode == 0:
+            return kind
+        err = (r.stderr or "").strip()
+        sys.stderr.write(f"[helper] {what} ffmpeg ({kind}) failed: {err[-1200:]}\n")
+    raise HttpError(500, f"{what}: ffmpeg failed: {err[-300:] or 'unknown error'}")
+
+
+def _fps_expr(fps):
+    if isinstance(fps, float):
+        for num, den in ((24000, 1001), (30000, 1001), (60000, 1001)):
+            if abs(fps - num / den) < 0.01:
+                return f"{num}/{den}"
+    return str(fps)
+
+
+def plan_program_pieces(pieces, cam_keys, fps, dur):
+    """Normalise [{cam, camStart, outStart, outEnd}] onto the output frame grid.
+    Returns [(startFrame, endFrame, camKey or None, camStartSec)] covering 0..round(dur*fps) with no gaps."""
+    fpsf = float(fps)
+    total = max(1, int(round(dur * fpsf)))
+    norm = []
+    for p in pieces:
+        try:
+            cam = str(p.get("cam"))
+            a = int(round(float(p.get("outStart")) * fpsf))
+            b = int(round(float(p.get("outEnd")) * fpsf))
+            cs = float(p.get("camStart") or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        a, b = max(0, min(total, a)), max(0, min(total, b))
+        if b > a and cam in cam_keys:
+            norm.append([a, b, cam, cs])
+    norm.sort(key=lambda x: x[0])
+    out, cursor = [], 0
+    for a, b, cam, cs in norm:
+        if a < cursor:  # overlap: trim the start of this piece
+            cs += (cursor - a) / fpsf
+            a = cursor
+        if b <= a:
+            continue
+        if a > cursor:
+            out.append([cursor, a, None, 0.0])
+        prev = out[-1] if out else None
+        if prev and prev[2] == cam and abs(prev[3] + (prev[1] - prev[0]) / fpsf - cs) < 1.5 / fpsf:
+            prev[1] = b  # contiguous continuation of the same camera
+        else:
+            out.append([a, b, cam, cs])
+        cursor = b
+    if cursor < total:
+        out.append([cursor, total, None, 0.0])
+    return [tuple(x) for x in out]
+
+
+def render_program_pieces(pieces, cam_paths, tmpdir, W, H, fps, dur, enc):
+    plan = plan_program_pieces(pieces, set(cam_paths), fps, dur)
+    fx = _fps_expr(fps)
+    fmt = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={fx},format=yuv420p,setsar=1"
+
+    def job(i, piece, kind):
+        a, b, cam, cs = piece
+        out = os.path.join(tmpdir, "piece-%05d.mp4" % i)
+        frames = b - a
+        if cam is None:
+            src = ["-f", "lavfi", "-i", f"color=c=black:s={W}x{H}:r={fx}"]
+            vf = "format=yuv420p,setsar=1"
+        else:
+            src = (["-ss", f"{cs:.3f}"] if cs > 0.0005 else []) + ["-i", cam_paths[cam]]
+            vf = fmt + (f",tpad=start_duration={-cs:.3f}:color=black" if cs < -0.0005 else "") + ",tpad=stop=-1:color=black"
+        cmd = ["ffmpeg", "-y", "-v", "error", *src, "-an", "-sn", "-dn", "-vf", vf, "-frames:v", str(frames),
+               *video_encoder_args(kind, W, H), "-video_track_timescale", "90000", out]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or "").strip()[-600:] or "ffmpeg exit %d" % r.returncode)
+        return out
+
+    workers = max(1, min(4, (os.cpu_count() or 2) // 2))
+    for kind in ([enc] + (["libx264"] if enc != "libx264" else [])):
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                outs = list(ex.map(lambda ip: job(ip[0], ip[1], kind), enumerate(plan)))
+            break
+        except RuntimeError as e:
+            sys.stderr.write(f"[helper] camera piece render ({kind}) failed: {e}\n")
+            last = str(e)
+    else:
+        raise HttpError(500, "Camera switch render failed: " + last[-300:])
+    lst = os.path.join(tmpdir, "pieces.txt")
+    with open(lst, "w") as f:
+        for p in outs:
+            f.write("file '%s'\n" % p.replace("'", "'\\''"))
+    prog = os.path.join(tmpdir, "program.mp4")
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", prog], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise HttpError(500, "Joining camera pieces failed: " + (r.stderr or "").strip()[-300:])
+    for p in outs:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return prog
+
+
 class HelperHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "PodcastStudioHelper/" + VERSION
@@ -738,22 +998,20 @@ class HelperHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": f"ffmpeg failed (exit {e.returncode})"})
         except Exception as e:
             traceback.print_exc()
-            self._send_json(500, {"ok": False, "error": str(e)})
+            if not getattr(self, "_body_read", False):
+                self.close_connection = True  # never parse a half-read upload as the next request
+            self._send_json(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
 
     def _handle_proxy(self):
         if not has_tool("ffmpeg"):
             return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
-        _, files = parse_multipart(self)
-        if "file" not in files:
-            return self._send_json(400, {"ok": False, "error": "Missing file field"})
-        fname, payload = files["file"]
         tmpdir = tempfile.mkdtemp(prefix="ps-proxy-")
         try:
-            in_ext = os.path.splitext(fname or "clip.mp4")[1] or ".mp4"
-            in_path = os.path.join(tmpdir, "in" + in_ext)
+            _, files = parse_multipart_to_dir(self, tmpdir)
+            if "file" not in files:
+                return self._send_json(400, {"ok": False, "error": "Missing file field"})
+            fname, in_path = files["file"]
             out_path = os.path.join(tmpdir, "proxy-720p.mp4")
-            with open(in_path, "wb") as f:
-                f.write(payload)
             cmd = [
                 "ffmpeg", "-y", "-v", "error", "-i", in_path,
                 "-vf", "scale=-2:720", "-r", "30",
@@ -767,17 +1025,13 @@ class HelperHandler(BaseHTTPRequestHandler):
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     def _handle_transcribe(self):
-        fields, files = parse_multipart(self)
-        if "file" not in files:
-            return self._send_json(400, {"ok": False, "error": "Missing audio file field"})
-        fname, payload = files["file"]
-        language = fields.get("language", "nl") or "nl"
         tmpdir = tempfile.mkdtemp(prefix="ps-transcribe-")
         try:
-            ext = os.path.splitext(fname or "audio.wav")[1] or ".wav"
-            in_path = os.path.join(tmpdir, "audio" + ext)
-            with open(in_path, "wb") as f:
-                f.write(payload)
+            fields, files = parse_multipart_to_dir(self, tmpdir)
+            if "file" not in files:
+                return self._send_json(400, {"ok": False, "error": "Missing audio file field"})
+            fname, in_path = files["file"]
+            language = fields.get("language", "nl") or "nl"
             res = run_local_whisper(in_path, language=language)
             self._send_json(200 if res.get("ok") else 501, res)
         finally:
@@ -786,15 +1040,18 @@ class HelperHandler(BaseHTTPRequestHandler):
     def _handle_render(self):
         if not has_tool("ffmpeg"):
             return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
-        fields, files = parse_multipart(self)
-        if "audio" not in files:
-            return self._send_json(400, {"ok": False, "error": "Missing audio field"})
-        plan = json.loads(fields.get("plan", "{}"))
         tmpdir = tempfile.mkdtemp(prefix="ps-render-")
         try:
-            aud_path = os.path.join(tmpdir, "master.wav")
-            with open(aud_path, "wb") as f:
-                f.write(files["audio"][1])
+            fields, files = parse_multipart_to_dir(self, tmpdir)
+            if "audio" not in files:
+                raise HttpError(400, "Render upload has no master audio (audio field missing)")
+            try:
+                plan = json.loads(fields.get("plan") or "{}")
+            except ValueError:
+                raise HttpError(400, "Render plan is not valid JSON")
+            if not isinstance(plan, dict):
+                raise HttpError(400, "Render plan must be a JSON object")
+            aud_path = files["audio"][1]
 
             res_h = int(plan.get("resolution", 1080))
             if res_h >= 2160:
@@ -803,7 +1060,12 @@ class HelperHandler(BaseHTTPRequestHandler):
                 W, H = 1920, 1080
             else:
                 W, H = 1280, 720
-            fps = int(plan.get("fps", 24))
+            try:
+                fps = float(plan.get("fps") or 24)
+            except (TypeError, ValueError):
+                fps = 24.0
+            fps = fps if 1 <= fps <= 120 else 24.0
+            fps = int(round(fps)) if abs(fps - round(fps)) < 0.01 else round(fps, 3)
             ceiling_db = float(plan.get("ceilingDb", -1.0))
             highpass80 = plan.get("highPass80", True) is not False
             makeup_db = float(plan.get("makeupDb", 0.0))
@@ -825,17 +1087,9 @@ class HelperHandler(BaseHTTPRequestHandler):
                 with open(srt_path, "w", encoding="utf-8") as f:
                     f.write(srt_text)
 
-            logo_path = None
-            if "logo" in files:
-                logo_path = os.path.join(tmpdir, "logo.png")
-                with open(logo_path, "wb") as f:
-                    f.write(files["logo"][1])
-
-            vid_path = None
-            if "video" in files:
-                vid_path = os.path.join(tmpdir, "video.mp4")
-                with open(vid_path, "wb") as f:
-                    f.write(files["video"][1])
+            logo_path = files["logo"][1] if "logo" in files else None
+            vid_path = files["video"][1] if "video" in files else None
+            enc = pick_video_encoder(W, H)
 
             out_path = os.path.join(tmpdir, "podcast-native.mp4")
             inputs = []
@@ -852,6 +1106,15 @@ class HelperHandler(BaseHTTPRequestHandler):
                 ], text=True).strip()
                 dur = float(dur_str or "1.0")
             dur = max(0.5, dur)
+            # v4.3.1: multicam program = the switched camera pieces (cameraCuts x ripple-cut segments), one
+            # small ffmpeg job per piece on the output frame grid, then concatenated losslessly.
+            pieces = plan.get("videoPieces") or []
+            cam_paths = {k: v[1] for k, v in files.items() if k.startswith("cam_")}
+            if pieces and cam_paths:
+                vid_path = render_program_pieces(pieces, cam_paths, tmpdir, W, H, fps, dur, enc)
+                plan["videoStartSec"] = 0
+            elif pieces:
+                raise HttpError(400, "Render plan lists camera pieces but no camera files were uploaded")
             if vid_path:
                 # v6.2: videoStartSec = camera time shown at output 0 (take In point + sync offset)
                 try:
@@ -877,12 +1140,7 @@ class HelperHandler(BaseHTTPRequestHandler):
             media_paths = {}
             for key, val in files.items():
                 if key.startswith("media_"):
-                    ref = key[6:]
-                    ext = os.path.splitext(val[0] or "")[1] or ".bin"
-                    mp = os.path.join(tmpdir, "media_" + re.sub(r"[^A-Za-z0-9_-]", "_", ref) + ext)
-                    with open(mp, "wb") as f:
-                        f.write(val[1])
-                    media_paths[ref] = mp
+                    media_paths[key[6:]] = val[1]
             ov_parts, cur_v, next_idx = build_overlay_filters(overlays, media_paths, inputs, cur_v, next_idx, W, H, fps, dur)
             v_filter_parts += ov_parts
 
@@ -901,18 +1159,19 @@ class HelperHandler(BaseHTTPRequestHandler):
                 cur_v = "[vout]"
 
             v_filter = ";".join(v_filter_parts)
-            cmd = [
-                "ffmpeg", "-y", "-v", "error",
-                *inputs,
-                "-filter_complex", v_filter,
-                "-map", cur_v, "-map", f"{aud_idx}:a",
-                "-af", af_chain,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-                "-t", f"{dur:.3f}", "-shortest", "-movflags", "+faststart",
-                out_path,
-            ]
-            subprocess.check_call(cmd)
+            def final_cmd(venc):
+                return [
+                    "ffmpeg", "-y", "-v", "error",
+                    *inputs,
+                    "-filter_complex", v_filter,
+                    "-map", cur_v, "-map", f"{aud_idx}:a",
+                    "-af", af_chain,
+                    *venc,
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                    "-t", f"{dur:.3f}", "-shortest", "-movflags", "+faststart",
+                    out_path,
+                ]
+            run_ffmpeg_with_fallback(final_cmd, enc, W, H, "Native render")
             self._send_file(out_path, "video/mp4", "podcast-native.mp4")
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)

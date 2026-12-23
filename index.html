@@ -43,7 +43,7 @@
     <div class="tb-right">
     <button id="presetsBtn" class="btn-ghost" title="Reusable Show Presets (logo, Clean Limiter, captions, cameras)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1.1 5.9L12 16.9l-5.3 2.8 1.1-5.9L3.5 9.7l5.9-.8z"/></svg>Presets</button>
     <button id="helperBtn" class="btn-ghost helper-pill" title="Optional Local Mac Helper (ffmpeg proxies, Dutch Whisper STT, 4K local folder render)"><span class="status-led" id="helperLed"></span>Mac Helper</button>
-    <span class="pill ver" id="verPill">v6.2</span>
+    <span class="pill ver" id="verPill">v6.2.1</span>
     <button id="helpBtn" class="btn-ghost" title="Quick-Start Guide &amp; Keyboard Shortcuts">? Help</button>
     </div>
   </header>
@@ -471,35 +471,14 @@
             <button class="btn-ghost btn-xs panel-swap-btn" data-swap-panel="words" title="Swap panel slot">⇄</button>
           </div>
           <div class="panel-body panel-body-words">
-      <details id="mediaPanel" class="media-panel" open>
-        <summary><strong>🖼 Pictures &amp; Video Inserts</strong> <span class="muted">speaker photos for audio-only · B-roll on B1</span></summary>
-        <div class="media-sec">
-          <div class="media-sec-head">
-            <strong>Speaker Photos</strong> <span id="photoCountLbl" class="muted"></span>
-            <span class="spacer"></span>
-            <button id="photoAutoBtn" class="btn-ghost btn-xs" title="Switch the picture to whoever speaks (uses the mic tracks)" disabled>⟳ Auto-Switch Pictures</button>
-            <button id="addPhotosBtn" class="btn-secondary btn-xs">+ Photos</button>
-          </div>
-          <div id="speakerPhotoList" class="media-list"></div>
-        </div>
-        <div class="media-sec">
-          <div class="media-sec-head">
-            <strong>Picture / Video Inserts</strong> <span id="insertCountLbl" class="muted"></span>
-            <span class="spacer"></span>
-            <button id="addInsertBtn" class="btn-secondary btn-xs">+ Insert at Playhead</button>
-          </div>
-          <div id="insertList" class="media-list"></div>
-        </div>
-      </details>
-      <div id="transcriptPanel" class="transcript-panel" hidden>
+      <div id="transcriptPanel" class="transcript-panel tx-pro" hidden>
         <div class="tr-head">
-          <strong>📝 Transcript &amp; Dutch Captions</strong>
-          <input id="trSearchInput" type="text" placeholder="Search words…" style="width:150px">
+          <strong class="tr-title">📝 Transcript</strong>
           <button id="trTranscribeBtn" class="accent2" title="Auto-Transcribe: runs Whisper locally in your browser (no install) and fills the transcript + C1 captions"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>Transcribe</button>
           <button id="trImportBtn" title="Import .srt, .vtt, or Whisper .json transcript"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 8.7v9.3a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18z"/></svg>Import</button>
           <input id="trImportInput" type="file" accept=".srt,.vtt,.json" hidden>
-          <button id="trPdfBtn" title="Download the transcript as a readable dialogue PDF (speaker turns, no timecodes, cut parts left out)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>📄 Transcript PDF</button>
-          <button id="trCutBtn" class="danger" title="Ripple-cut selected words across all audio tracks &amp; cameras" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="6" cy="6.5" r="2.5"/><circle cx="6" cy="17.5" r="2.5"/><path d="M8.1 8.1 20 19M8.1 15.9 20 5"/></svg>Cut Selected Text</button>
+          <button id="trPdfBtn" title="Download the transcript as a readable dialogue PDF (speaker turns, no timecodes, cut parts left out)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>PDF</button>
+          <button id="trSettingsBtn" class="btn-ghost btn-xs tr-settings-btn" aria-expanded="false" aria-controls="trSttRow" title="Whisper settings: language, model, speed, engine">⚙ Settings</button>
           <div class="spacer"></div>
           <label class="inline-ctrl"><span class="muted">Style</span>
             <select id="capStyleSel" aria-label="Caption style">
@@ -541,16 +520,57 @@
             </select>
           </label>
           <span id="trEngineNote" class="muted tr-engine-note"></span>
-          <div id="trProgWrap" class="tr-prog" hidden>
+        </div>
+        <div id="trProgWrap" class="tr-prog" hidden>
             <progress id="trProgBar" max="1" value="0"></progress>
             <span id="trProgText" class="muted" role="status" aria-live="polite"></span>
             <button id="trCancelBtn" class="danger" hidden>Cancel</button>
             <button id="trRetryBtn" class="primary" hidden>Retry</button>
           </div>
+        <div class="tr-findbar" role="search">
+          <span class="tr-find-field">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5.5 5.5"/></svg>
+            <input id="trSearchInput" type="search" placeholder="Find in transcript" aria-label="Find in transcript" autocomplete="off">
+            <span id="trFindCount" class="tr-find-count" aria-live="polite"></span>
+            <button id="trFindPrev" class="btn-ghost btn-xs tr-find-nav" title="Previous match (Shift+Enter)" aria-label="Previous match" disabled>▲</button>
+            <button id="trFindNext" class="btn-ghost btn-xs tr-find-nav" title="Next match (Enter)" aria-label="Next match" disabled>▼</button>
+          </span>
+          <button id="trReplaceToggle" class="btn-ghost btn-xs" aria-expanded="false" aria-controls="trReplaceField" title="Find &amp; Replace (fix a misspelled name in the whole episode)">⇄ Replace</button>
+          <button id="trFillersBtn" class="btn-ghost btn-xs tr-fillers-btn" aria-expanded="false" aria-controls="trFillersBar" title="Show detected fillers / bloopers" hidden>✂ Fillers</button>
+          <span class="spacer"></span>
+          <span id="trSelInfo" class="muted tr-sel-info"></span>
+          <button id="trEditWordBtn" class="btn-xs" title="Edit the selected word inline (or double-click it, Enter, F2)" disabled>✎ Edit Word</button>
+          <button id="trCutBtn" class="danger btn-xs" title="Cut Selection: ripple-cut the selected words across all audio tracks &amp; cameras (Delete)" disabled>✂ Cut</button>
+          <button id="trRestoreBtn" class="btn-xs" title="Restore: bring back cut words in the selection" disabled>↺ Restore</button>
+          <span id="trReplaceField" class="tr-find-field tr-replace-field" hidden>
+            <input id="trReplaceInput" type="text" placeholder="Replace with…" aria-label="Replace with" autocomplete="off">
+            <button id="trReplaceBtn" class="btn-xs" title="Replace the current match (Enter)" disabled>Replace</button>
+            <button id="trReplaceAllBtn" class="btn-xs" title="Replace every match in the episode (Undo brings them back)" disabled>Replace All</button>
+          </span>
         </div>
         <div id="trFillersBar" class="tr-fillers" hidden></div>
-        <div id="trWordsFlow" class="tr-words-flow"></div>
+        <div id="trWordsFlow" class="tr-words-flow tr-doc" tabindex="0" role="textbox" aria-multiline="true" aria-readonly="true" aria-label="Transcript — click a word to seek, double-click to edit"></div>
       </div>
+      <details id="mediaPanel" class="media-panel">
+        <summary><strong>🖼 Pictures &amp; Video Inserts</strong> <span class="muted">speaker photos (audio-only) · B-roll inserts on B1</span> <span id="mediaPanelCount" class="media-count"></span></summary>
+        <div class="media-sec">
+          <div class="media-sec-head">
+            <strong>Speaker Photos</strong> <span id="photoCountLbl" class="muted"></span>
+            <span class="spacer"></span>
+            <button id="photoAutoBtn" class="btn-ghost btn-xs" title="Switch the picture to whoever speaks (uses the mic tracks)" disabled>⟳ Auto-Switch Pictures</button>
+            <button id="addPhotosBtn" class="btn-secondary btn-xs">+ Photos</button>
+          </div>
+          <div id="speakerPhotoList" class="media-list"></div>
+        </div>
+        <div class="media-sec">
+          <div class="media-sec-head">
+            <strong>Picture / Video Inserts</strong> <span id="insertCountLbl" class="muted"></span>
+            <span class="spacer"></span>
+            <button id="addInsertBtn" class="btn-secondary btn-xs">+ Insert at Playhead</button>
+          </div>
+          <div id="insertList" class="media-list"></div>
+        </div>
+      </details>
 
       <div id="graphicsPanel" class="gfx-panel" hidden>
         <div class="gfx-head">
@@ -973,11 +993,11 @@
             </div>
 
             <div class="export-btns">
-              <button id="exportMp4Btn" class="primary big-btn"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7.5 4.5v15M16.5 4.5v15M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/></svg>Export MP4</button>
+              <button id="exportMp4Btn" class="primary big-btn" title="Browser Export: renders the MP4 right here in Chrome (includes colour grades and graphics). Works without the Mac Helper; slower for long or 4K episodes."><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7.5 4.5v15M16.5 4.5v15M3 9.5h4.5M3 14.5h4.5M16.5 9.5H21M16.5 14.5H21"/></svg>Export MP4</button>
               <button id="exportWavBtn" class="big-btn"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18V5.5l11-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>Export WAV</button>
             </div>
             <div class="export-sub-btns">
-              <button id="exportHelperBtn" class="accent2" disabled title="Requires Local Helper (fast native ffmpeg 4K/1080p render)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12z"/></svg>Native Render (Helper)</button>
+              <button id="exportHelperBtn" class="accent2 helper-render-btn" disabled title="Native Render (Mac Helper): renders the MP4 on your Mac with native FFmpeg and the Apple Silicon video encoder instead of inside this browser tab. Much faster and no browser memory limits, so best for long episodes and 4K. Includes camera switches, take In/Out, Clean Limiter, burned-in captions, speaker photos, inserts and logo. Colour grades and graphics (lower thirds, text, QR) are only in Export MP4 (browser). Needs the Podcast Studio Mac Helper running."><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12z"/></svg><span class="hrb-text"><span class="hrb-title">Native Render (Mac Helper)</span><span class="hrb-sub">Fast native FFmpeg + Apple Silicon render via Mac Helper — best for long or 4K exports</span></span></button>
               <button id="exportSrtBtn" title="Download Dutch .srt subtitle file (re-timed to your cuts)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .srt</button>
               <button id="exportVttBtn" title="Download WebVTT .vtt subtitle file"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .vtt</button>
               <button id="exportAssBtn" title="Download styled Advanced SubStation Alpha (.ass) subtitles"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .ass</button>

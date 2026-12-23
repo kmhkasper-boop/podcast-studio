@@ -45,7 +45,7 @@ def main():
             pg.on("console", lambda m: errors.append(f"console.error: {m.text}") if m.type == "error" else None)
 
             pg.goto(url, wait_until="networkidle")
-            assert pg.locator("#verPill").text_content().strip() in ("v6.1", "v6.2"), "Expected v6.1+ badge"
+            assert pg.locator("#verPill").text_content().strip() in ("v6.1", "v6.2", "v6.2.1"), "Expected v6.1+ badge"
 
             # Load multicam demo (cameras + multitrack audio)
             pg.evaluate("() => window.__podcastStudio.loadMulticamDemo()")

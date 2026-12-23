@@ -444,7 +444,7 @@
     sync:  { preset: 'guided', slots: { A: 'mixer',   B: 'monitor',   C: 'timeline', D: 'inspector' }, splitTop: 0.44, splitLeft: 0.62, collapsed: { A: false, B: false, D: false } },
     cut:   { preset: 'guided', slots: { A: 'monitor', B: 'multiview', C: 'timeline', D: 'inspector' }, splitTop: 0.37, splitLeft: 0.54, collapsed: { A: false, B: false, D: true  } },
     grade: { preset: 'guided', slots: { A: 'monitor', B: 'grade',     C: null,       D: null        }, splitTop: 0.92, splitLeft: 0.32, collapsed: { A: false, B: false, D: true  } },
-    words: { preset: 'guided', slots: { A: 'words',   B: 'monitor',   C: 'timeline', D: 'inspector' }, splitTop: 0.46, splitLeft: 0.50, collapsed: { A: false, B: false, D: true  } },
+    words: { preset: 'guided', slots: { A: 'words',   B: 'monitor',   C: 'timeline', D: 'inspector' }, splitTop: 0.64, splitLeft: 0.50, collapsed: { A: false, B: false, D: true  } },
   };
 
   const LAYOUT_PRESETS = {
@@ -466,7 +466,7 @@
       return { preset: 'monitor', slots: { A: 'monitor', B: 'multiview', C: 'timeline', D: 'inspector' }, splitTop: 0.50, splitLeft: 0.62, collapsed: { A: false, B: false, D: true } };
     }
     if (presetId === 'transcript') {
-      return { preset: 'transcript', slots: { A: 'words', B: 'monitor', C: 'timeline', D: 'inspector' }, splitTop: 0.50, splitLeft: 0.42, collapsed: { A: false, B: false, D: true } };
+      return { preset: 'transcript', slots: { A: 'words', B: 'monitor', C: 'timeline', D: 'inspector' }, splitTop: 0.66, splitLeft: 0.42, collapsed: { A: false, B: false, D: true } };
     }
     if (presetId === 'mixer') {
       return { preset: 'mixer', slots: { A: 'mixer', B: 'monitor', C: 'timeline', D: 'inspector' }, splitTop: 0.54, splitLeft: 0.62, collapsed: { A: false, B: false, D: false } };
@@ -503,6 +503,8 @@
       if (!raw) return def;
       const parsed = JSON.parse(raw);
       if (!parsed || parsed.layoutVersion !== LAYOUT_VERSION || !parsed.slots) return def;
+      // v6.2.1: the Words step got a taller transcript by default — older saved Words layouts fall back once
+      if (stepId === 'words' && !parsed.wordsV621) return def;
       return {
         preset: parsed.preset || 'guided',
         slots: Object.assign({}, def.slots, parsed.slots),
@@ -519,7 +521,7 @@
     const st = storage || (typeof localStorage !== 'undefined' ? localStorage : null);
     if (!st || !layout) return false;
     try {
-      st.setItem(layoutStorageKey(stepId), JSON.stringify(Object.assign({ layoutVersion: LAYOUT_VERSION }, layout)));
+      st.setItem(layoutStorageKey(stepId), JSON.stringify(Object.assign({ layoutVersion: LAYOUT_VERSION }, stepId === 'words' ? { wordsV621: true } : {}, layout)));
       return true;
     } catch (_) {
       return false;

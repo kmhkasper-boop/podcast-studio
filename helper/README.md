@@ -1,4 +1,4 @@
-# Podcast Studio Helper (v4.3.0 — Optional Local Companion)
+# Podcast Studio Helper (v4.3.1 — Optional Local Companion)
 
 Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
@@ -42,6 +42,17 @@ Restart Podcast Studio Helper after installing and click **Transcribe Dutch** in
 python3 server.py --port 8789
 ```
 
+
+## v4.3.1 — Native Render fix (Podcast Studio v6.2.1)
+- **Fixed HTTP 500 on Native Render (Helper).** The upload (master WAV + original camera files) was read from the
+  socket in one single call; for multi-GB camera files macOS refuses that read (OSError: [Errno 22] Invalid argument).
+  Uploads are now streamed to a temp folder in 1 MiB chunks (no RAM spike, no size limit beyond free disk space).
+- **Multicam Native Render now follows your camera switches** (every camera cut, take In/Out and ripple cut), instead of
+  rendering camera 1 only. Each shot is rendered on the output frame grid and joined losslessly.
+- Uses the Apple Silicon hardware H.264 encoder (h264_videotoolbox) when it works on this Mac, with automatic libx264 fallback.
+- Every failure now returns a clear JSON error message (shown in Podcast Studio) instead of a bare 500.
+- Updating: double-click **install.command** (if macOS blocks it: right-click → Open). It replaces the old helper and
+  restarts it; check http://127.0.0.1:8789/api/health shows "version": "4.3.1".
 
 ## v4.3.0 — Podcast Studio v6.2 renders
 

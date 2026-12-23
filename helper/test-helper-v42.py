@@ -10,7 +10,7 @@ def check(c, m):
 
 # ---- unit tests on the module
 spec = importlib.util.spec_from_file_location('srv', HELPER); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
-check(srv.VERSION == '4.2.0', 'VERSION is 4.2.0')
+check(srv.VERSION >= '4.2.0', 'VERSION is 4.2.0+')
 check(srv.parse_caption_fps(24) == ('24', 24.0), 'fps 24 -> "24"')
 check(srv.parse_caption_fps(23.976)[0] == '24000/1001', '23.976 -> 24000/1001')
 check(srv.parse_caption_fps('29.97')[0] == '30000/1001', '29.97 -> 30000/1001')
@@ -72,7 +72,7 @@ def probe(p):
     return o['streams'][0]
 try:
     s, j = req('GET', '/api/health', {'Origin': GH})
-    check(s == 200 and j['version'] == '4.2.0', 'health version 4.2.0')
+    check(s == 200 and j['version'] >= '4.2.0', 'health version 4.2.0+')
     check(j.get('capabilities', {}).get('captions_prores4444') is True and j.get('captionsProres4444') is True, 'health exposes captions_prores4444')
     check(TOK not in json.dumps(j), 'health never returns token')
     order = ['k0'] * 30 + ['k1'] * 20 + ['k2'] * 22
