@@ -7199,12 +7199,12 @@
     const caps = (state.helper && state.helper.connected && state.helper.info && state.helper.info.capabilities) || {};
     if (caps.locate_media) {
       const files = [];
-      const keyFor = {};
+      const keyFor = {}, relFor = {};
       for (const cam of state.cameras) {
         const blob = cam.originalBlob || cam.blob;
         const size = Number(cam.size || (blob && blob.size)) || 0;
         const name = (blob && blob.name) || cam.filename;
-        if (/^cam_\d{1,3}$/.test(cam.id) && size > 0 && name) { files.push({ key: cam.id, name, size }); keyFor[cam.id] = cam.id; }
+        if (/^cam_\d{1,3}$/.test(cam.id) && size > 0 && name) { files.push({ key: cam.id, name, size }); keyFor[cam.id] = cam.id; relFor[cam.id] = cam.relativePath || ''; }
       }
       let a = 0;
       for (const t of state.tracks) {
@@ -7212,12 +7212,15 @@
         const key = 'aud_' + (++a);
         files.push({ key, name: t.sourceFile, size: Number(t.sourceSize) });
         keyFor[key] = 'audio:' + t.sourceFile;
+        relFor[key] = t.relativePath || '';
       }
       if (files.length) {
         try {
           const lr = await fetch(state.helper.url + '/api/locate-media', { method: 'POST', headers: helperHeaders(true), body: JSON.stringify({ files }) });
           const lj = await lr.json();
-          if (lr.ok && lj && lj.ok && lj.found) for (const [k, pth] of Object.entries(lj.found)) if (keyFor[k] && typeof pth === 'string') mediaPaths[keyFor[k]] = pth;
+          // same name + size can exist in several take folders: only trust a hit whose tail matches the imported folder path
+          const relOk = (k, pth) => { const rel = relFor[k]; return !rel || pth.endsWith('/' + rel) || !rel.includes('/'); };
+          if (lr.ok && lj && lj.ok && lj.found) for (const [k, pth] of Object.entries(lj.found)) if (keyFor[k] && typeof pth === 'string' && relOk(k, pth)) mediaPaths[keyFor[k]] = pth;
         } catch (e) { console.warn('locate-media for Resolve export failed', e); }
       }
     }
