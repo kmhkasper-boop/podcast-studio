@@ -4935,8 +4935,8 @@
         state.helper.info = info;
         // v6.2.1: Native Render needs helper >= 4.3.1 (streamed uploads; older helpers answered 500 on big camera files)
         const hv = String(info.version || '0').split('.').map(n => parseInt(n, 10) || 0);
-        state.helper.outdated = (hv[0] * 10000 + (hv[1] || 0) * 100 + (hv[2] || 0)) < 40303;
-        if (state.helper.outdated && !silent) setTimeout(() => toast('Mac Helper v' + info.version + ' is outdated — reinstall the latest Mac Helper (v4.3.3) for Native Render'), 1600);
+        state.helper.outdated = (hv[0] * 10000 + (hv[1] || 0) * 100 + (hv[2] || 0)) < 40304;
+        if (state.helper.outdated && !silent) setTimeout(() => toast('Mac Helper v' + info.version + ' is outdated — reinstall the latest Mac Helper (v4.3.4) for Native Render (fixes audio/video drift in multicam)'), 1600);
         try { localStorage.setItem('ps_helper_enabled', '1'); } catch {}
         updateHelperUI();
         if (!silent) toast('Connected to Local Helper v' + info.version);
@@ -5362,7 +5362,7 @@
         let detail = '';
         try { const j = await r.json(); detail = j && j.error ? String(j.error) : ''; } catch {}
         if (r.status === 500 && !detail) detail = 'the Mac Helper may be an old version — reinstall the latest Mac Helper';
-        if (state.helper.outdated) detail += (detail ? ' — ' : '') + 'your Mac Helper v' + state.helper.info.version + ' is outdated: reinstall Mac Helper v4.3.3';
+        if (state.helper.outdated) detail += (detail ? ' — ' : '') + 'your Mac Helper v' + state.helper.info.version + ' is outdated: reinstall Mac Helper v4.3.4 (fixes audio/video drift in multicam)';
         throw new Error('error ' + r.status + (detail ? ': ' + detail : ''));
       }
       const blob = await r.blob();

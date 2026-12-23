@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.3.3"
+VERSION = "4.3.4"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -1004,10 +1004,20 @@ def _fps_expr(fps):
     return str(fps)
 
 
+def _fps_exact(fps):
+    """Exact frame rate as a float, e.g. 29.97 -> 30000/1001 (so the global frame grid never drifts 0.1%)."""
+    fx = _fps_expr(fps)
+    if "/" in fx:
+        n, d = fx.split("/", 1)
+        return float(n) / float(d)
+    return float(fx)
+
+
 def plan_program_pieces(pieces, cam_keys, fps, dur):
     """Normalise [{cam, camStart, outStart, outEnd}] onto the output frame grid.
-    Returns [(startFrame, endFrame, camKey or None, camStartSec)] covering 0..round(dur*fps) with no gaps."""
-    fpsf = float(fps)
+    Returns [(startFrame, endFrame, camKey or None, camStartSec)] covering 0..round(dur*fps) with no gaps.
+    Every boundary is snapped once on the GLOBAL grid (round(outStart*fps)), so rounding never accumulates."""
+    fpsf = _fps_exact(fps)
     total = max(1, int(round(dur * fpsf)))
     norm = []
     for p in pieces:
@@ -1042,6 +1052,15 @@ def plan_program_pieces(pieces, cam_keys, fps, dur):
     return [tuple(x) for x in out]
 
 
+def count_video_frames(path):
+    try:
+        out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                                       "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path], text=True, timeout=120)
+        return int(out.strip().split(",")[0])
+    except Exception:
+        return None
+
+
 def render_program_pieces(pieces, cam_paths, tmpdir, W, H, fps, dur, enc):
     plan = plan_program_pieces(pieces, set(cam_paths), fps, dur)
     fx = _fps_expr(fps)
@@ -1057,8 +1076,11 @@ def render_program_pieces(pieces, cam_paths, tmpdir, W, H, fps, dur, enc):
         else:
             src = (["-ss", f"{cs:.3f}"] if cs > 0.0005 else []) + ["-i", cam_paths[cam]]
             vf = fmt + (f",tpad=start_duration={-cs:.3f}:color=black" if cs < -0.0005 else "") + ",tpad=stop=-1:color=black"
-        cmd = ["ffmpeg", "-y", "-v", "error", *src, "-an", "-sn", "-dn", "-vf", vf, "-frames:v", str(frames),
-               *video_encoder_args(kind, W, H), "-video_track_timescale", "90000", out]
+        # v4.3.4: video ONLY. Camera files (Canon MVI_*.MP4) carry a timecode track; ffmpeg copied it into each piece as a
+        # tmcd stream and the concat demuxer then advanced every following piece by ~2 frames -> progressive A/V drift.
+        cmd = ["ffmpeg", "-y", "-v", "error", *src, "-map", "0:v:0", "-an", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
+               "-vf", vf, "-frames:v", str(frames), *video_encoder_args(kind, W, H), "-write_tmcd", "0",
+               "-video_track_timescale", "90000", out]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError((r.stderr or "").strip()[-600:] or "ffmpeg exit %d" % r.returncode)
@@ -1076,13 +1098,20 @@ def render_program_pieces(pieces, cam_paths, tmpdir, W, H, fps, dur, enc):
     else:
         raise HttpError(500, "Camera switch render failed: " + last[-300:])
     lst = os.path.join(tmpdir, "pieces.txt")
+    fpsf = _fps_exact(fps)
     with open(lst, "w") as f:
-        for p in outs:
+        for p, (a, b, _c, _s) in zip(outs, plan):
             f.write("file '%s'\n" % p.replace("'", "'\\''"))
+            f.write("duration %.9f\n" % ((b - a) / fpsf))  # v4.3.4: exact piece length, never the container's guess
     prog = os.path.join(tmpdir, "program.mp4")
-    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", prog], capture_output=True, text=True)
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-map", "0:v:0", "-c", "copy",
+                        "-write_tmcd", "0", prog], capture_output=True, text=True)
     if r.returncode != 0:
         raise HttpError(500, "Joining camera pieces failed: " + (r.stderr or "").strip()[-300:])
+    want = plan[-1][1] if plan else 0
+    got = count_video_frames(prog)
+    if got is not None and got != want:
+        sys.stderr.write(f"[helper] program has {got} frames, plan says {want} (re-timed on the frame grid in the final pass)\n")
     for p in outs:
         try:
             os.remove(p)
@@ -1430,9 +1459,11 @@ class HelperHandler(BaseHTTPRequestHandler):
             for k, pth in (plan.get("camPaths") or {}).items() if isinstance(plan.get("camPaths"), dict) else []:
                 if re.fullmatch(r"cam_\d{1,3}", str(k)) and k not in cam_paths:
                     cam_paths[k] = check_media_input(pth, k)
+            program_grid = False
             if pieces and cam_paths:
                 vid_path = render_program_pieces(pieces, cam_paths, tmpdir, W, H, fps, dur, enc)
                 plan["videoStartSec"] = 0
+                program_grid = True
             elif pieces:
                 raise HttpError(400, "Render plan lists camera pieces but no camera files were uploaded")
             if vid_path:
@@ -1444,10 +1475,14 @@ class HelperHandler(BaseHTTPRequestHandler):
                 pre = ["-ss", f"{vstart:.3f}"] if vstart > 0.0005 else []
                 inputs += [*pre, "-i", vid_path, "-i", aud_path]
                 pad = f",tpad=start_duration={-vstart:.3f}:color=black" if vstart < -0.0005 else ""
-                base_v = f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={fps},format=yuv420p,setsar=1{pad}"
+                fx = _fps_expr(fps)
+                # v4.3.4: the switched program is already exactly one frame per output frame: frame N -> N/fps, always
+                # (immune to any container timestamp quirk, so zero cumulative drift whatever the number of camera cuts).
+                regrid = f"setpts=N/({fx})/TB," if program_grid else ""
+                base_v = f"[0:v]{regrid}scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={fx},format=yuv420p,setsar=1{pad}"
                 aud_idx = 1
             else:
-                inputs += ["-f", "lavfi", "-i", f"color=c=#181826:s={W}x{H}:r={fps}:d={dur:.3f}", "-i", aud_path]
+                inputs += ["-f", "lavfi", "-i", f"color=c=#181826:s={W}x{H}:r={_fps_expr(fps)}:d={dur:.3f}", "-i", aud_path]
                 base_v = "[0:v]format=yuv420p,setsar=1"
                 aud_idx = 1
 

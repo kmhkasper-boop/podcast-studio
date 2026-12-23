@@ -50,7 +50,7 @@ def run(url):
         ps = lambda e: pg.evaluate("() => window.__podcastStudio." + e)
         pg.goto(url, wait_until="networkidle", timeout=30000)
         pg.wait_for_selector("#folderDropZone")
-        assert pg.locator("#verPill").inner_text().strip() in ("v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3")
+        assert pg.locator("#verPill").inner_text().strip() in ("v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4")
         assert pg.evaluate("async () => (await fetch('transcript-pdf.js')).status") == 200
         assert "transcript-pdf.js" in pg.evaluate("async () => await (await fetch('sw.js')).text()")
         assert "podcast-studio-v" in pg.evaluate("async () => await (await fetch('sw.js')).text()")

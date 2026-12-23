@@ -67,7 +67,7 @@ def run(url):
         pg.add_init_script("window.__psSttWorkerUrl = URL.createObjectURL(new Blob([%s], {type:'text/javascript'}))" % json.dumps(stub("warm")))
         pg.goto(url, wait_until="networkidle", timeout=30000)
         pg.wait_for_selector("#folderDropZone")
-        assert pg.locator("#verPill").inner_text().strip() in ("v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3")
+        assert pg.locator("#verPill").inner_text().strip() in ("v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4")
         for f in ("grade.js", "graphics.js", "whisper-worker.js"):
             r = pg.evaluate("async (f) => (await fetch(f)).status", f); assert r == 200, f
         assert re.search(r"v(5\.[01]|6\.[012])", pg.evaluate("async () => await (await fetch('sw.js')).text()"))

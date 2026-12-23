@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helper v4.3.1-4.3.3 tests: caption PNG burn-in, ENOSPC -> 507, /Volumes walk fallback, Finder-accurate disk space, realistic space estimate, orphan cleanup, zero-copy render, streamed multipart uploads + /api/render (audio-only, photos/inserts, multicam switching,
+"""Helper v4.3.1-4.3.4 tests: zero cumulative A/V drift over many camera switches, caption PNG burn-in, ENOSPC -> 507, /Volumes walk fallback, Finder-accurate disk space, realistic space estimate, orphan cleanup, zero-copy render, streamed multipart uploads + /api/render (audio-only, photos/inserts, multicam switching,
 take-trim offsets, >2 GiB upload without RAM spike, clean JSON errors)."""
 import http.client, json, os, subprocess, sys, tempfile, time, importlib.util, uuid
 from pathlib import Path
@@ -11,7 +11,7 @@ def check(c, m):
     results.append(bool(c)); print(('PASS ' if c else 'FAIL ') + m, flush=True)
 
 spec = importlib.util.spec_from_file_location('srv', HELPER); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
-check(srv.VERSION == '4.3.3', 'VERSION is 4.3.3')
+check(srv.VERSION == '4.3.4', 'VERSION is 4.3.4')
 G = 1 << 30
 check(srv.render_space_needed(79 * 10**9) == 79 * 10**9 + 8 * G and srv.render_space_needed(10**9) == 10**9 + 2 * G and srv.render_space_needed(20 * G) == 25 * G,
       'render_space_needed = upload x1.0 + MP4 room (25%%, 2..8 GiB), not 2x: 79 GB upload -> %.1f GB' % (srv.render_space_needed(79 * 10**9) / 1e9))
@@ -102,7 +102,7 @@ try:
     for i in range(80):
         try: s, d = get('/api/health'); break
         except Exception: time.sleep(0.1)
-    check(s == 200 and json.loads(d)['version'] == '4.3.3' and json.loads(d).get('diskFreeBytes', 0) > 0, 'health reports 4.3.3 + diskFreeBytes')
+    check(s == 200 and json.loads(d)['version'] == '4.3.4' and json.loads(d).get('diskFreeBytes', 0) > 0, 'health reports 4.3.4 + diskFreeBytes')
 
     # 1. audio-only, no photos/inserts
     plan = {'resolution': 720, 'fps': 25, 'ceilingDb': -1.0, 'highPass80': False, 'makeupDb': 0, 'duration': 20.0, 'videoPieces': [], 'overlays': []}
@@ -142,6 +142,70 @@ try:
         got = {t: color_name(rgb_at(out, t)) for t in (2.0, 6.5, 9.4, 10.5, 16.0, 19.8)}
         want = {2.0: 'red', 6.5: 'green', 9.4: 'black', 10.5: 'blue', 16.0: 'red', 19.8: 'red'}
         check(got == want, f'3. program follows camera switches: {got}')
+
+    # 10. v4.3.4: ZERO cumulative A/V drift over many camera switches. Cameras with a timecode track (Canon MVI_*.MP4 style)
+    #     used to add a tmcd stream to every piece; the concat step then pushed later pieces ~2 frames each -> drift.
+    def mkcam(name, col, rate, tc):
+        p = base / name
+        ff('-f', 'lavfi', '-i', f'color=c={col}:s=320x180:r={rate}:d=60', '-f', 'lavfi', '-i', 'sine=f=220:d=60',
+           *(['-timecode', '10:00:00:00'] if tc else []), '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '50', '-bf', '2', '-c:a', 'aac', '-shortest', str(p))
+        return p
+    dcams = {'cam_0': mkcam('MVI_0001.MP4', 'red', 25, True), 'cam_1': mkcam('MVI_0002.MOV', 'lime', '30000/1001', True), 'cam_2': mkcam('C0003.mp4', 'blue', 24, False)}
+    longwav = base / 'master45.wav'; ff('-f', 'lavfi', '-i', 'sine=f=330:d=45.5:sample_rate=48000', '-ac', '2', '-c:a', 'pcm_s16le', str(longwav))
+    durs = [0.37, 1.13, 0.71, 2.29, 0.53, 1.87, 0.41, 3.07, 0.66, 1.51, 0.29, 0.97]
+    dpieces, t, i = [], 0.0, 0
+    while t < 44.0:
+        d = durs[i % len(durs)]
+        if t + d > 45.0: d = 45.0 - t
+        dpieces.append({'cam': 'cam_%d' % (i % 3), 'camStart': round(3.0 + t * 0.5, 3), 'outStart': round(t, 3), 'outEnd': round(t + d, 3)}); t += d; i += 1
+    DUR = round(t, 3)
+    COLS = {'cam_0': 'red', 'cam_1': 'green', 'cam_2': 'blue'}
+    def frame_colors(p, w=8, h=4):
+        raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(p), '-an', '-vf', f'scale={w}:{h}', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True, check=True).stdout
+        n = w * h * 3
+        return [color_name(tuple(raw[k * n + (n // 2) - (n // 2) % 3: k * n + (n // 2) - (n // 2) % 3 + 3])) for k in range(len(raw) // n)]
+    def stream_durs(p):
+        o = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-count_packets', '-show_entries', 'stream=codec_type,duration,nb_read_packets,avg_frame_rate', '-of', 'json', str(p)]))
+        return {x['codec_type']: x for x in o['streams']}
+    def check_drift(out, fps_num, fps_den, label):
+        fr = fps_num / fps_den
+        cols = frame_colors(out)
+        sd = stream_durs(out)
+        vdur, adur = float(sd['video']['duration']), float(sd['audio']['duration'])
+        check(abs(vdur - adur) < 1.0 / fr and abs(vdur - DUR) < 1.0 / fr and 'data' not in sd,
+              f'10. {label}: video {vdur:.4f}s vs audio {adur:.4f}s vs plan {DUR:.3f}s (< 1 frame), frames={len(cols)}, no tmcd/data stream')
+        errs = []
+        for k in range(1, len(dpieces)):
+            want = round(dpieces[k]['outStart'] * fr)
+            exp_col = COLS[dpieces[k]['cam']]
+            got = next((f for f in range(max(0, want - 12), min(len(cols), want + 12)) if cols[f] == exp_col and (f == 0 or cols[f - 1] != exp_col)), None)
+            errs.append(99 if got is None else got - want)
+        n = len(errs)
+        first, mid, last = errs[:3], errs[n // 2 - 1:n // 2 + 2], errs[-3:]
+        check(all(abs(e) <= 1 for e in errs) and max(abs(e) for e in errs) * 1000 / fr < 42,
+              f'10. {label}: all {n} camera switches on their planned frame (err frames start {first} mid {mid} end {last}, max {max(abs(e) for e in errs)})')
+        return errs
+    for fps_plan, (fn, fd) in ((24, (24, 1)), (29.97, (30000, 1001))):
+        pl = dict(plan, resolution=720, fps=fps_plan, duration=DUR, videoPieces=dpieces)
+        t0 = time.time()
+        s, ct, d = mp_post('/api/render', {'plan': json.dumps(pl)}, {'audio': ('master45.wav', longwav), **{k: (v.name, v) for k, v in dcams.items()}})
+        check(s == 200, f'10. {len(dpieces)}-switch multicam render @ {fps_plan} fps ({srv.pick_video_encoder(1280, 720)}) -> {s} in {time.time()-t0:.1f}s {d[:300] if s != 200 else ""}')
+        if s == 200:
+            out = base / f'drift-{fps_plan}.mp4'; out.write_bytes(d)
+            check_drift(out, fn, fd, f'HTTP {fps_plan} fps {srv.pick_video_encoder(1280, 720)}')
+    # the camera-piece program itself, per encoder (libx264 everywhere, h264_videotoolbox on a Mac that has it)
+    kinds = ['libx264'] + (['videotoolbox'] if srv.pick_video_encoder(1280, 720) == 'videotoolbox' else [])
+    for kind in kinds:
+        td = Path(tempfile.mkdtemp(prefix='ps-drift-', dir=base))
+        prog = srv.render_program_pieces(dpieces, {k: str(v) for k, v in dcams.items()}, str(td), 1280, 720, 30000 / 1001 if kind == 'libx264' else 24, DUR, kind)
+        fnum, fden = (30000, 1001) if kind == 'libx264' else (24, 1)
+        pts = sorted(float(x.split(',')[0]) for x in subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', prog], text=True).split())
+        fr = fnum / fden
+        gaps = [k for k in range(len(pts) - 1) if abs((pts[k + 1] - pts[k]) * fr - 1) > 0.02]
+        total = round(DUR * fr)
+        sd = stream_durs(prog)
+        check(len(pts) == total and not gaps and abs(pts[-1] - (total - 1) / fr) < 0.002 and set(sd) == {'video'},
+              f'10. program.mp4 ({kind} @ {fnum}/{fden}): {len(pts)}/{total} frames, {len(gaps)} timestamp gaps, last frame at {pts[-1]:.4f}s (want {(total - 1) / fr:.4f}s), streams {sorted(sd)}')
 
     # 4. errors are clean JSON, never a bare 500
     s, ct, d = mp_post('/api/render', {'plan': json.dumps(plan)}, {})

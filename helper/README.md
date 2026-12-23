@@ -1,4 +1,4 @@
-# Podcast Studio Helper (v4.3.3 — Optional Local Companion)
+# Podcast Studio Helper (v4.3.4 — Optional Local Companion)
 
 Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
@@ -43,6 +43,18 @@ python3 server.py --port 8789
 ```
 
 
+## v4.3.4 — Native Render stays in sync over the whole video (Podcast Studio v6.2.4)
+
+- **Fixed audio/video drifting apart in multicam Native Render.** Canon camera files (MVI_*.MP4) carry a timecode track.
+  The helper copied it into every rendered camera shot, and when the shots were joined, ffmpeg pushed some of the following shots
+  about 2 frames later. The final pass filled those gaps with repeated frames, so the picture fell further behind the audio after
+  every camera switch (about 0.6 s late after 7 minutes / 48 switches).
+- Each shot is now rendered as pure video (no timecode or data track), joined with its exact length, and every frame of the
+  switched program is placed on the exact output frame grid (frame N at N / fps). So there is no cumulative drift, however many
+  camera switches there are, and this also works at 23.976 / 29.97 / 59.94 fps.
+- Tested with 40 camera switches of fractional lengths (0.29–3.07 s) at 24 and 29.97 fps, with libx264 and Apple Silicon
+  h264_videotoolbox: every switch lands on its planned frame and video length = audio length within 1 frame.
+
 ## v4.3.3 — Burned-in captions + T7 drives (Podcast Studio v6.2.3)
 
 - **Native Render with burned-in captions works again.** Homebrew's ffmpeg has no libass "subtitles" filter, so the caption step failed with HTTP 500. Podcast Studio now draws each caption as a transparent image, exactly like the preview, and the helper lays them over the video with plain ffmpeg. If an older page sends only an SRT, the helper uses libass when available and otherwise returns a clear message.
@@ -65,7 +77,7 @@ python3 server.py --port 8789
 - Uses the Apple Silicon hardware H.264 encoder (h264_videotoolbox) when it works on this Mac, with automatic libx264 fallback.
 - Every failure now returns a clear JSON error message (shown in Podcast Studio) instead of a bare 500.
 - Updating: double-click **install.command** (if macOS blocks it: right-click → Open). It replaces the old helper and
-  restarts it; check http://127.0.0.1:8789/api/health shows "version": "4.3.3".
+  restarts it; check http://127.0.0.1:8789/api/health shows "version": "4.3.4".
 
 ## v4.3.0 — Podcast Studio v6.2 renders
 
