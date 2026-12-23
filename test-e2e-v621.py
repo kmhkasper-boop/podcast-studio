@@ -104,7 +104,7 @@ def main():
             pg.on("pageerror", lambda e: errors.append("pageerror: %s" % e))
             pg.on("console", lambda m: errors.append("console.error: %s" % m.text) if m.type == "error" else None)
             pg.goto(url, wait_until="networkidle")
-            assert pg.locator("#verPill").text_content().strip() in ("v6.2.1", "v6.2.2")
+            assert pg.locator("#verPill").text_content().strip() in ("v6.2.1", "v6.2.2", "v6.2.3")
             # audio-only (no cameras yet): photos drawer starts open
             pg.evaluate("() => { const s = %s; }" % S)
             open0 = pg.evaluate("() => { document.getElementById('mediaPanel').dataset.autoMode = ''; return null; }")
@@ -317,6 +317,7 @@ def main():
                 route.fulfill(response=resp, body=json.dumps(j))
             pg.route('**/api/health', fake_health)
             pg.evaluate("() => %s.checkHelperHealth(true)" % S); pg.wait_for_timeout(400)
+            pg.evaluate("() => { const c = document.getElementById('capBurnChk'); if (!c.checked) { c.checked = true; c.dispatchEvent(new Event('change', { bubbles: true })); } }")
             with pg.expect_request(lambda r: r.url.endswith('/api/render') and r.method == 'POST') as rq:
                 with pg.expect_download(timeout=300000) as dl:
                     pg.click("#exportHelperBtn")
@@ -327,10 +328,12 @@ def main():
             assert seen and sorted(f['key'] for f in seen[0]['files']) == cams_used and all(f['size'] > 0 for f in seen[0]['files']), seen
             assert zc and sorted(zc['inPlace']) == cams_used and zc['copyBytes'] == 0 and b'"camPaths"' in body and b'name="cam_' not in body, (zc, len(body))
             assert abs(d3 - out_dur) < 0.2, (d3, out_dur)
+            ncap = body.count(b'name="cap_')
+            assert ncap > 0 and b'"captionImages"' in body and b'image/png' in body, (ncues, ncap)
             pg.unroute('**/api/locate-media'); pg.unroute('**/api/health')
             pg.evaluate("() => %s.checkHelperHealth(true)" % S); pg.wait_for_timeout(300)
             pg.evaluate("() => localStorage.removeItem('podcast_studio_helper_token')")
-            ok("7b. Zero-copy Native Render: helper found %d camera originals in place -> plan.camPaths, no camera bytes uploaded (%d KB request), %.2f s MP4" % (len(cams_used), len(body) // 1024, d3))
+            ok("7b. Zero-copy Native Render with burned-in captions: %d camera originals read in place (no camera bytes uploaded), %d caption PNGs, %d KB request, %.2f s MP4 (HTTP 200)" % (len(cams_used), ncap, len(body) // 1024, d3))
             # audio-only (card) mode
             pg.click("#exportModeCard")
             pg.wait_for_timeout(200)

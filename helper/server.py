@@ -20,12 +20,12 @@ Security (v4.1.0):
   * local-filesystem endpoints require the per-install secret in the X-Helper-Token header
   * every local path is resolved with realpath and must stay inside $HOME (minus sensitive dot-dirs) or /Volumes
 """
-import argparse, base64, binascii, re, hmac, json, math, os, platform, secrets, shutil, stat, subprocess, sys, tempfile, threading, time, traceback, uuid
+import argparse, base64, binascii, errno, re, hmac, json, math, os, platform, secrets, shutil, stat, subprocess, sys, tempfile, threading, time, traceback, uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.3.2"
+VERSION = "4.3.3"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -60,6 +60,8 @@ def _cd_param(cd, key):
 
 
 GIB = 1 << 30
+DISK_FULL_MSG = ("The disk filled up during the render (No space left on device). Free some space, or keep your camera files "
+                 "on the Mac or the T7 so the helper can read them in place instead of copying them, then try again.")
 
 
 def _macos_important_free(path):
@@ -184,12 +186,65 @@ def purge_stale_tmp(min_age=600):
     return freed, gone
 
 
+WALK_SKIP = {".Spotlight-V100", ".Trashes", ".fseventsd", ".DocumentRevisions-V100", ".TemporaryItems", "Backups.backupdb",
+             "System", "Library", "Applications", "private", "usr", "bin", "sbin", "cores", "dev", "opt", "etc", "var", "tmp",
+             "node_modules", "_previews"}
+
+
+def _walk_roots():
+    env = os.environ.get("PODCAST_HELPER_WALK_ROOTS")
+    if env:
+        return [r for r in env.split(os.pathsep) if r]
+    if sys.platform != "darwin":
+        return []
+    roots = []
+    try:
+        root_dev = os.stat("/").st_dev
+        for n in sorted(os.listdir("/Volumes")):
+            v = os.path.join("/Volumes", n)
+            try:
+                if n.startswith(".") or os.path.islink(v) or not os.path.isdir(v) or os.stat(v).st_dev == root_dev:
+                    continue  # skip the boot disk alias ("Macintosh HD" -> /) and Time Machine snapshot folders
+            except OSError:
+                continue
+            if "TimeMachine" in n or "localsnapshots" in n:
+                continue
+            roots.append(v)
+    except OSError:
+        pass
+    return roots
+
+
+def walk_find(wanted, roots, max_depth=5, budget_s=5.0):
+    """Exact name + size match on (external) volumes that Spotlight does not index, e.g. exFAT T7 SSDs.
+    wanted: {name: {size: key}}; bounded by depth and time so a huge drive never stalls a render."""
+    found = {}; t_end = time.time() + budget_s
+    need = sum(len(v) for v in wanted.values())
+    for root in roots:
+        base_depth = root.rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            if time.time() > t_end or len(found) >= need:
+                return found
+            depth = dirpath.count(os.sep) - base_depth
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in WALK_SKIP and not d.endswith((".app", ".photoslibrary", ".fcpbundle", ".lrdata"))] if depth < max_depth else []
+            for fn in filenames:
+                if fn in wanted:
+                    fp = os.path.join(dirpath, fn)
+                    try:
+                        sz = os.path.getsize(fp)
+                    except OSError:
+                        continue
+                    key = wanted[fn].get(sz)
+                    if key and key not in found:
+                        found[key] = fp
+    return found
+
+
 def locate_media_files(items):
-    """v4.3.2 zero-copy render: find the camera originals already on this Mac (Spotlight, exact name + byte size),
-    so the browser does not have to copy tens of GB through localhost into a temp folder."""
-    found = {}
-    if sys.platform != "darwin" or not has_tool("mdfind"):
-        return found
+    """v4.3.2 zero-copy render: find the camera originals already on this Mac (exact name + byte size), so the browser
+    does not have to copy tens of GB through localhost into a temp folder. v4.3.3: Spotlight first, then a bounded walk
+    of /Volumes/* for drives Spotlight does not index (exFAT T7/T7 Shield) and names Spotlight cannot query."""
+    found = {}; reqs = []
     for it in items[:32]:
         if not isinstance(it, dict):
             continue
@@ -198,22 +253,38 @@ def locate_media_files(items):
             size = int(it.get("size") or 0)
         except (TypeError, ValueError):
             continue
-        if not re.fullmatch(r"cam_\d{1,3}", key) or size <= 0 or not name or len(name) > 255 or "/" in name or any(c in name for c in "'\"\\*\x00\n"):
+        if not re.fullmatch(r"cam_\d{1,3}", key) or size <= 0 or not name or len(name) > 255 or "/" in name or "\x00" in name:
             continue
+        reqs.append((key, name, size))
+    def accept(key, cand, size):
         try:
-            r = subprocess.run(["mdfind", "-0", "kMDItemFSName == '%s'" % name], capture_output=True, timeout=15)
-        except Exception:
-            continue
-        for cand in [x.decode("utf-8", "replace") for x in r.stdout.split(b"\0") if x]:
-            try:
-                real = check_media_input(cand, key)
-                if os.path.getsize(real) == size:
-                    found[key] = real
-                    break
-            except (HttpError, OSError):
+            real = check_media_input(cand, key)
+            if os.path.getsize(real) == size:
+                found[key] = real
+                return True
+        except (HttpError, OSError):
+            pass
+        return False
+    if sys.platform == "darwin" and has_tool("mdfind"):
+        for key, name, size in reqs:
+            if any(c in name for c in "'\"\\*\n"):
                 continue
+            try:
+                r = subprocess.run(["mdfind", "-0", "kMDItemFSName == '%s'" % name], capture_output=True, timeout=15)
+            except Exception:
+                continue
+            for cand in [x.decode("utf-8", "replace") for x in r.stdout.split(b"\0") if x]:
+                if accept(key, cand, size):
+                    break
+    missing = [(k, n, z) for k, n, z in reqs if k not in found]
+    if missing:
+        wanted = {}
+        for k, n, z in missing:
+            wanted.setdefault(n, {})[z] = k
+        for key, cand in walk_find(wanted, _walk_roots()).items():
+            size = next(z for k, n, z in missing if k == key)
+            accept(key, cand, size)
     return found
-
 
 def parse_multipart_to_dir(handler, tmpdir, max_field_bytes=16 << 20, need_fn=None):
     """v4.3.1: stream a multipart/form-data upload straight from the socket into tmpdir.
@@ -250,6 +321,21 @@ def parse_multipart_to_dir(handler, tmpdir, max_field_bytes=16 << 20, need_fn=No
         handler._body_read = True
         raise HttpError(507, "Not enough free disk space: this render needs about %.1f GB (%.1f GB upload + room for the MP4) and the disk has %.1f GB available" % (need / 1e9, clen / 1e9, free / 1e9))
 
+    try:
+        return _parse_multipart_body(handler, tmpdir, boundary, clen, max_field_bytes)
+    except OSError as e:
+        if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+            handler.close_connection = True
+            handler._body_read = True
+            for n in os.listdir(tmpdir):
+                if n.startswith("upload-"):
+                    try: os.remove(os.path.join(tmpdir, n))
+                    except OSError: pass
+            raise HttpError(507, DISK_FULL_MSG)
+        raise
+
+
+def _parse_multipart_body(handler, tmpdir, boundary, clen, max_field_bytes):
     st = {"remaining": clen, "buf": b"\r\n"}  # leading CRLF so the first boundary matches the same delimiter
     def fill():
         if st["remaining"] <= 0:
@@ -861,6 +947,55 @@ def run_ffmpeg_with_fallback(build_cmd, enc, W, H, what):
     raise HttpError(500, f"{what}: ffmpeg failed: {err[-300:] or 'unknown error'}")
 
 
+_FILTER_CACHE = {}
+
+
+def ffmpeg_has_filter(name):
+    if name not in _FILTER_CACHE:
+        try:
+            out = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True, timeout=20).stdout
+            _FILTER_CACHE[name] = any(len(l.split()) > 1 and l.split()[1] == name for l in out.splitlines())
+        except Exception:
+            _FILTER_CACHE[name] = False
+    return _FILTER_CACHE[name]
+
+
+def ff_escape(v):
+    """Escape a filter option value for -filter_complex: option level (\\ ' :) then filtergraph level (\\ ' [ ] , ;)."""
+    v = re.sub(r"([\\':])", r"\\\1", str(v))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", v)
+
+
+def build_caption_concat(cap_imgs, files, tmpdir, W, H, dur):
+    blank = os.path.join(tmpdir, "cap-blank.png")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"color=c=black@0.0:s={W}x{H},format=rgba", "-frames:v", "1", blank], check=True, capture_output=True)
+    cues = []
+    for c in cap_imgs:
+        try:
+            a, b = max(0.0, float(c.get("start"))), min(dur, float(c.get("end")))
+        except (TypeError, ValueError):
+            continue
+        if b - a >= 0.02:
+            cues.append((a, b, files[str(c["key"])][1]))
+    cues.sort()
+    lines, t = [], 0.0
+    def add(path, d):
+        lines.append("file '%s'\nduration %.3f\n" % (path.replace("'", "'\\''"), d))
+    for a, b, pth in cues:
+        a = max(a, t)
+        if b - a < 0.02:
+            continue
+        if a - t >= 0.001:
+            add(blank, a - t)
+        add(pth, b - a); t = b
+    add(blank, max(0.04, dur - t + 0.5))
+    lines.append("file '%s'\n" % blank.replace("'", "'\\''"))
+    lst = os.path.join(tmpdir, "captions.txt")
+    with open(lst, "w") as f:
+        f.write("".join(lines))
+    return lst
+
+
 def _fps_expr(fps):
     if isinstance(fps, float):
         for num, den in ((24000, 1001), (30000, 1001), (60000, 1001)):
@@ -1159,7 +1294,17 @@ class HelperHandler(BaseHTTPRequestHandler):
         except HttpError as e:
             if not getattr(self, "_body_read", False):
                 self._drain()
-            self._send_json(e.code, {"ok": False, "error": e.msg, **e.extra})
+            code, msg = e.code, e.msg
+            if code == 500 and "No space left on device" in msg:
+                code, msg = 507, DISK_FULL_MSG
+            self._send_json(code, {"ok": False, "error": msg, **e.extra})
+        except OSError as e:
+            if e.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+                traceback.print_exc()
+                self.close_connection = True
+                return self._send_json(500, {"ok": False, "error": "Helper error: %s" % e})
+            self.close_connection = True
+            self._send_json(507, {"ok": False, "error": DISK_FULL_MSG})
         except subprocess.CalledProcessError as e:
             self._send_json(500, {"ok": False, "error": f"ffmpeg failed (exit {e.returncode})"})
         except Exception as e:
@@ -1328,9 +1473,21 @@ class HelperHandler(BaseHTTPRequestHandler):
                 v_filter_parts.append(f"{cur_v}[lg]overlay=W-w-40:40[v1]")
                 cur_v = "[v1]"
 
+            cap_imgs = [c for c in (plan.get("captionImages") or []) if isinstance(c, dict) and str(c.get("key")) in files]
+            if cap_imgs:
+                # v4.3.3: burned-in captions = transparent full-frame PNGs drawn by the app (exactly what the preview shows),
+                # stitched into one timed image stream. Works with any ffmpeg build (Homebrew's has no libass/subtitles).
+                cap_list = build_caption_concat(cap_imgs, files, tmpdir, W, H, dur)
+                cap_idx = next_idx; next_idx += 1
+                inputs += ["-f", "concat", "-safe", "0", "-i", cap_list]
+                v_filter_parts.append(f"[{cap_idx}:v]fps={_fps_expr(fps)},scale={W}:{H},format=rgba[capv]")
+                v_filter_parts.append(f"{cur_v}[capv]overlay=0:0:eof_action=pass:format=auto[vcap]")
+                cur_v = "[vcap]"
+                srt_path = None
+            elif srt_path and not ffmpeg_has_filter("subtitles"):
+                raise HttpError(422, "Burned-in captions need Podcast Studio v6.2.3 or newer (reload the page); this ffmpeg has no libass subtitles filter")
             if srt_path:
-                esc = srt_path.replace("\\", "\\\\").replace(":", "\\:")
-                v_filter_parts.append(f"{cur_v}subtitles='{esc}':force_style='Fontsize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=3,Outline=1'[vout]")
+                v_filter_parts.append(f"{cur_v}subtitles=filename={ff_escape(srt_path)}:force_style={ff_escape('Fontsize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=3,Outline=1')}[vout]")
                 cur_v = "[vout]"
 
             v_filter = ";".join(v_filter_parts)

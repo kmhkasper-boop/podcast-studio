@@ -4935,8 +4935,8 @@
         state.helper.info = info;
         // v6.2.1: Native Render needs helper >= 4.3.1 (streamed uploads; older helpers answered 500 on big camera files)
         const hv = String(info.version || '0').split('.').map(n => parseInt(n, 10) || 0);
-        state.helper.outdated = (hv[0] * 10000 + (hv[1] || 0) * 100 + (hv[2] || 0)) < 40301;
-        if (state.helper.outdated && !silent) setTimeout(() => toast('Mac Helper v' + info.version + ' is outdated — reinstall the latest Mac Helper (v4.3.2) for Native Render'), 1600);
+        state.helper.outdated = (hv[0] * 10000 + (hv[1] || 0) * 100 + (hv[2] || 0)) < 40303;
+        if (state.helper.outdated && !silent) setTimeout(() => toast('Mac Helper v' + info.version + ' is outdated — reinstall the latest Mac Helper (v4.3.3) for Native Render'), 1600);
         try { localStorage.setItem('ps_helper_enabled', '1'); } catch {}
         updateHelperUI();
         if (!silent) toast('Connected to Local Helper v' + info.version);
@@ -5279,6 +5279,25 @@
     }
     return pieces;
   }
+  async function buildCaptionImagesForHelper(fd, resolution) {
+    const cues = state.captions.burnIn ? (state.captionCuesCache || []) : [];
+    if (!cues.length) return [];
+    const H = resolution >= 2160 ? 2160 : (resolution >= 1080 ? 1080 : 720), W = H === 2160 ? 3840 : (H === 1080 ? 1920 : 1280);
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const cx = cv.getContext('2d');
+    const list = [];
+    for (let i = 0; i < cues.length; i++) {
+      const c = cues[i];
+      if (!c || !c.text || !(c.end > c.start)) continue;
+      cx.clearRect(0, 0, W, H);
+      drawCaptionOnCtx(cx, W, H, c.start + 1, c);   // past the intro animation: the settled look
+      const blob = await new Promise(res => cv.toBlob(res, 'image/png'));
+      if (!blob) continue;
+      fd.append('cap_' + i, blob, 'cap_' + i + '.png');
+      list.push({ key: 'cap_' + i, start: Math.round(c.start * 1000) / 1000, end: Math.round(c.end * 1000) / 1000 });
+    }
+    return list;
+  }
   async function renderViaHelper() {
     if (!state.helper.connected) { $('helperModal').hidden = false; return; }
     rebuildMasterCache(true);
@@ -5333,6 +5352,9 @@
         if (blob) fd.append('media_' + ref, blob, name);
       }
       plan.srt = state.captions.burnIn ? L.exportSrt(state.captionCuesCache) : '';
+      // v6.2.3: burned-in captions go to the helper as transparent PNGs drawn exactly like the preview, so the Mac's
+      // ffmpeg needs no libass (Homebrew's ffmpeg has no subtitles filter -> that was an HTTP 500).
+      plan.captionImages = await buildCaptionImagesForHelper(fd, plan.resolution);
       fd.append('plan', JSON.stringify(plan));
       $('exportProgText').textContent = 'Rendering on your Mac via the Helper (native FFmpeg' + (state.helper.info && state.helper.info.videoToolbox ? ' + Apple Silicon encoder' : '') + ')… ' + (usedCams.length ? usedCams.length + ' camera' + (usedCams.length > 1 ? 's' : '') + ', ' + plan.videoPieces.length + ' shots' + (Object.keys(camPaths).length ? ' · originals read in place, no copy' : '') : 'audio-only');
       const r = await fetch(state.helper.url + '/api/render', { method: 'POST', headers: helperHeaders(false), body: fd });
@@ -5340,7 +5362,7 @@
         let detail = '';
         try { const j = await r.json(); detail = j && j.error ? String(j.error) : ''; } catch {}
         if (r.status === 500 && !detail) detail = 'the Mac Helper may be an old version — reinstall the latest Mac Helper';
-        if (state.helper.outdated) detail += (detail ? ' — ' : '') + 'your Mac Helper v' + state.helper.info.version + ' is outdated: reinstall Mac Helper v4.3.2';
+        if (state.helper.outdated) detail += (detail ? ' — ' : '') + 'your Mac Helper v' + state.helper.info.version + ' is outdated: reinstall Mac Helper v4.3.3';
         throw new Error('error ' + r.status + (detail ? ': ' + detail : ''));
       }
       const blob = await r.blob();
@@ -5376,9 +5398,9 @@
     $('exportBurnChk').checked = !!state.captions.burnIn;
   }
 
-  function drawCaptionOnCtx(ctx, W, H, outTime) {
-    if (!state.captions.burnIn || !state.captionCuesCache || state.captionCuesCache.length === 0) return;
-    const cue = state.captionCuesCache.find(c => outTime >= c.start - 0.02 && outTime <= c.end + 0.05);
+  function drawCaptionOnCtx(ctx, W, H, outTime, forcedCue) {
+    if (!forcedCue && (!state.captions.burnIn || !state.captionCuesCache || state.captionCuesCache.length === 0)) return;
+    const cue = forcedCue || state.captionCuesCache.find(c => outTime >= c.start - 0.02 && outTime <= c.end + 0.05);
     if (!cue || !cue.text) return;
 
     const style = cue.style || state.captions.style || 'studio';

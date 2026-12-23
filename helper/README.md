@@ -1,4 +1,4 @@
-# Podcast Studio Helper (v4.3.2 — Optional Local Companion)
+# Podcast Studio Helper (v4.3.3 — Optional Local Companion)
 
 Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
@@ -43,6 +43,12 @@ python3 server.py --port 8789
 ```
 
 
+## v4.3.3 — Burned-in captions + T7 drives (Podcast Studio v6.2.3)
+
+- **Native Render with burned-in captions works again.** Homebrew's ffmpeg has no libass "subtitles" filter, so the caption step failed with HTTP 500. Podcast Studio now draws each caption as a transparent image, exactly like the preview, and the helper lays them over the video with plain ffmpeg. If an older page sends only an SRT, the helper uses libass when available and otherwise returns a clear message.
+- **Camera files on external drives are used in place.** Spotlight does not index exFAT drives like the T7, so the helper now also does a quick search of /Volumes (exact file name and size, max 5 folders deep, max 5 seconds, skipping system and trash folders).
+- **A full disk is a clear message, not a 500.** If the disk fills up during an upload or render, the helper stops, deletes the partial upload and returns "No space left on device" (HTTP 507).
+
 ## v4.3.2 — Correct disk space + no more copying camera files (Podcast Studio v6.2.2)
 
 - **Disk space now matches Finder.** macOS keeps "purgeable" space (iCloud/Photos caches, local snapshots) that it frees by itself when an app writes. The old check (statvfs, like Terminal's df) left that out, so it reported about 34–39 GB free while Finder showed about 94 GB. The helper now asks macOS for the same "available" number Finder shows.
@@ -59,7 +65,7 @@ python3 server.py --port 8789
 - Uses the Apple Silicon hardware H.264 encoder (h264_videotoolbox) when it works on this Mac, with automatic libx264 fallback.
 - Every failure now returns a clear JSON error message (shown in Podcast Studio) instead of a bare 500.
 - Updating: double-click **install.command** (if macOS blocks it: right-click → Open). It replaces the old helper and
-  restarts it; check http://127.0.0.1:8789/api/health shows "version": "4.3.2".
+  restarts it; check http://127.0.0.1:8789/api/health shows "version": "4.3.3".
 
 ## v4.3.0 — Podcast Studio v6.2 renders
 

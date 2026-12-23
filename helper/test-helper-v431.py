@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helper v4.3.1/4.3.2 tests: Finder-accurate disk space, realistic space estimate, orphan cleanup, zero-copy render, streamed multipart uploads + /api/render (audio-only, photos/inserts, multicam switching,
+"""Helper v4.3.1-4.3.3 tests: caption PNG burn-in, ENOSPC -> 507, /Volumes walk fallback, Finder-accurate disk space, realistic space estimate, orphan cleanup, zero-copy render, streamed multipart uploads + /api/render (audio-only, photos/inserts, multicam switching,
 take-trim offsets, >2 GiB upload without RAM spike, clean JSON errors)."""
 import http.client, json, os, subprocess, sys, tempfile, time, importlib.util, uuid
 from pathlib import Path
@@ -11,7 +11,7 @@ def check(c, m):
     results.append(bool(c)); print(('PASS ' if c else 'FAIL ') + m, flush=True)
 
 spec = importlib.util.spec_from_file_location('srv', HELPER); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
-check(srv.VERSION == '4.3.2', 'VERSION is 4.3.2')
+check(srv.VERSION == '4.3.3', 'VERSION is 4.3.3')
 G = 1 << 30
 check(srv.render_space_needed(79 * 10**9) == 79 * 10**9 + 8 * G and srv.render_space_needed(10**9) == 10**9 + 2 * G and srv.render_space_needed(20 * G) == 25 * G,
       'render_space_needed = upload x1.0 + MP4 room (25%%, 2..8 GiB), not 2x: 79 GB upload -> %.1f GB' % (srv.render_space_needed(79 * 10**9) / 1e9))
@@ -102,7 +102,7 @@ try:
     for i in range(80):
         try: s, d = get('/api/health'); break
         except Exception: time.sleep(0.1)
-    check(s == 200 and json.loads(d)['version'] == '4.3.2' and json.loads(d).get('diskFreeBytes', 0) > 0, 'health reports 4.3.2 + diskFreeBytes')
+    check(s == 200 and json.loads(d)['version'] == '4.3.3' and json.loads(d).get('diskFreeBytes', 0) > 0, 'health reports 4.3.3 + diskFreeBytes')
 
     # 1. audio-only, no photos/inserts
     plan = {'resolution': 720, 'fps': 25, 'ceilingDb': -1.0, 'highPass80': False, 'makeupDb': 0, 'duration': 20.0, 'videoPieces': [], 'overlays': []}
@@ -130,7 +130,7 @@ try:
         {'cam': 'cam_1', 'camStart': 6.0, 'outStart': 4, 'outEnd': 9},
         {'cam': 'cam_2', 'camStart': -1.0, 'outStart': 9, 'outEnd': 12},
         {'cam': 'cam_0', 'camStart': 15.0, 'outStart': 12, 'outEnd': 20}]
-    plan3 = dict(plan, resolution=1080, videoPieces=pieces, takeTrimIn=2.0, takeTrimOut=22.0, srt='1\n00:00:01,000 --> 00:00:03,000\nHallo daar\n')
+    plan3 = dict(plan, resolution=1080, videoPieces=pieces, takeTrimIn=2.0, takeTrimOut=22.0, srt=('1\n00:00:01,000 --> 00:00:03,000\nHallo daar\n' if srv.ffmpeg_has_filter('subtitles') else ''))
     t0 = time.time()
     s, ct, d = mp_post('/api/render', {'plan': json.dumps(plan3)}, {'audio': ('master.wav', wav), 'cam_0': ('A.mp4', cams['cam_0']), 'cam_1': ('B.mp4', cams['cam_1']), 'cam_2': ('C.MOV', cams['cam_2'])})
     check(s == 200, f'3. multicam render -> {s} in {time.time()-t0:.1f}s {d[:300] if s != 200 else ""}')
@@ -183,6 +183,33 @@ try:
     HDR_EXTRA.clear()
     check(s == 403, f'6. camera path outside the allowed folders -> {s}')
 
+    # 7. v4.3.3: burned-in captions as PNG images (no libass needed), audio-only + multicam, and libass SRT with a nasty path
+    cap1 = base / 'cap1.png'; ff('-f', 'lavfi', '-i', 'color=c=white:s=1280x720,format=rgba', '-vf', "geq=r=255:g=255:b=255:a='if(between(Y,560,680),255,0)'", '-frames:v', '1', str(cap1))
+    cap2 = base / 'cap2.png'; ff('-f', 'lavfi', '-i', 'color=c=white:s=1280x720,format=rgba', '-vf', "geq=r=255:g=255:b=0:a='if(between(Y,560,680),255,0)'", '-frames:v', '1', str(cap2))
+    def px(p, t, y):
+        out = subprocess.run(['ffmpeg', '-v', 'error', '-ss', f'{t:.3f}', '-i', str(p), '-frames:v', '1', '-vf', f'crop=40:20:620:{y},scale=1:1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True, check=True).stdout
+        return color_name(tuple(out[:3])) if max(out[:3]) < 200 or min(out[:3]) < 150 else 'white'
+    capplan = [{'key': 'cap_0', 'start': 1.0, 'end': 3.0}, {'key': 'cap_1', 'start': 5.0, 'end': 7.5}]
+    capfiles = {'cap_0': ('cap_0.png', cap1), 'cap_1': ('cap_1.png', cap2)}
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(dict(plan, captionImages=capplan, srt='1\n00:00:01,000 --> 00:00:03,000\nHoi\n'))}, {'audio': ('master.wav', wav), **capfiles})
+    if s == 200:
+        out = base / 'cap-a.mp4'; out.write_bytes(d)
+        got = {t: px(out, t, 610) for t in (0.5, 2.0, 4.0, 6.0, 9.0)}
+    check(s == 200 and got == {0.5: 'black', 2.0: 'white', 4.0: 'black', 6.0: 'yellow', 9.0: 'black'}, f'7. audio-only burned-in caption images -> {s} {d[:200] if s != 200 else got}')
+    s, ct, d = mp_post('/api/render', {'plan': json.dumps(dict(plan3, resolution=720, captionImages=capplan))}, {'audio': ('master.wav', wav), 'cam_0': ('A.mp4', cams['cam_0']), 'cam_1': ('B.mp4', cams['cam_1']), 'cam_2': ('C.MOV', cams['cam_2']), **capfiles})
+    if s == 200:
+        out = base / 'cap-m.mp4'; out.write_bytes(d)
+        got = {t: px(out, t, 610) for t in (2.0, 6.0, 16.0)}; under = px(out, 2.0, 100)
+    check(s == 200 and got == {2.0: 'white', 6.0: 'yellow', 16.0: 'red'} and under == 'red', f'7. multicam burned-in caption images over camera switches -> {s} {d[:200] if s != 200 else (got, under)}')
+    if srv.ffmpeg_has_filter('subtitles'):
+        s, ct, d = mp_post('/api/render', {'plan': json.dumps(dict(plan, srt="1\n00:00:01,000 --> 00:00:03,000\nHallo, daar: [test] 'quote'\n"))}, {'audio': ('master.wav', wav)})
+        check(s == 200, f'7. libass SRT fallback (escaped filename=/force_style=) -> {s} {d[:200] if s != 200 else ""}')
+    else:
+        s, ct, d = mp_post('/api/render', {'plan': json.dumps(dict(plan, srt='1\n00:00:01,000 --> 00:00:03,000\nHoi\n'))}, {'audio': ('master.wav', wav)})
+        check(s == 422 and 'v6.2.3' in json.loads(d)['error'], f'7. SRT-only from an old page on an ffmpeg without libass -> clean {s}, not 500')
+    fe = srv.ff_escape("/T7 Shield/a:b'c,d[e];f.srt")
+    check(fe == "/T7 Shield/a\\\\:b\\\\\\'c\\,d\\[e\\]\\;f.srt", f'7. ff_escape escapes option + graph level: {fe}')
+
     # 5. > 2 GiB upload (the case that crashed v4.3.0 on macOS): streamed, low memory, HTTP 200
     if BIG:
         pad = base / 'big.mov'
@@ -201,6 +228,44 @@ try:
 finally:
     proc.terminate(); proc.wait(5)
     import shutil as _s2; _s2.rmtree(LIVE, ignore_errors=True); _s2.rmtree(ORPHAN, ignore_errors=True)
+
+# 8. ENOSPC while streaming the upload -> clean 507 (no traceback), partial upload removed
+import io, errno as _errno
+class FakeH:
+    def __init__(self, body, b):
+        self.headers = {'Content-Type': 'multipart/form-data; boundary=' + b, 'Content-Length': str(len(body))}
+        self.rfile = io.BytesIO(body); self.close_connection = False; self._body_read = False
+b = 'XyZb'
+body = (f'--{b}\r\nContent-Disposition: form-data; name="cam_0"; filename="A.mov"\r\n\r\n').encode() + b'x' * 3000000 + f'\r\n--{b}--\r\n'.encode()
+class Full:
+    def __init__(self, *a, **k): self.n = 0
+    def write(self, d):
+        self.n += len(d)
+        if self.n > 1000000: raise OSError(_errno.ENOSPC, 'No space left on device')
+    def close(self): pass
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+td = Path(tempfile.mkdtemp(prefix='enospc-'))
+real_open = srv.__dict__.get('open'); srv.open = lambda p, m='r', *a, **k: Full() if 'w' in m else open(p, m, *a, **k)
+try:
+    srv.parse_multipart_to_dir(FakeH(body, b), str(td)); code = 200
+except srv.HttpError as e:
+    code, msg = e.code, e.msg
+finally:
+    del srv.open
+check(code == 507 and 'No space left' in msg and not list(td.glob('upload-*')), f'8. ENOSPC mid-upload -> HTTP {code} JSON error, partial upload removed')
+
+# 9. locate_media_files: Spotlight-less walk over /Volumes-style roots (exFAT T7), exact name + size, skips .Trashes, depth-bounded
+vol = base / 'Volumes' / 'T7 Shield'; deep = vol / 'Shoots' / '2026-12-20' / 'CAM A' / 'CLIPS'; deep.mkdir(parents=True)
+(deep / "C0001 'take'.MP4").write_bytes(b'v' * 12345)
+(vol / '.Trashes').mkdir(); (vol / '.Trashes' / 'C0002.MP4').write_bytes(b'v' * 999)
+(vol / 'Other').mkdir(); (vol / 'Other' / 'C0003.MP4').write_bytes(b'v' * 50)
+far = vol / '1' / '2' / '3' / '4' / '5' / '6' / '7'; far.mkdir(parents=True); (far / 'C0004.MP4').write_bytes(b'v' * 10)
+os.environ['PODCAST_HELPER_WALK_ROOTS'] = str(base / 'Volumes' / 'T7 Shield'); os.environ['PODCAST_HELPER_ALLOWED_ROOTS'] = str(base)
+t0 = time.time()
+fnd = srv.locate_media_files([{'key': 'cam_0', 'name': "C0001 'take'.MP4", 'size': 12345}, {'key': 'cam_1', 'name': 'C0002.MP4', 'size': 999},
+                               {'key': 'cam_2', 'name': 'C0003.MP4', 'size': 51}, {'key': 'cam_3', 'name': 'C0004.MP4', 'size': 10}])
+check(fnd == {'cam_0': os.path.realpath(deep / "C0001 'take'.MP4")} and time.time() - t0 < 5, f'9. walk fallback finds the T7 file (apostrophe name) in {time.time()-t0:.2f}s; .Trashes, wrong size and too-deep ignored: {fnd}')
 
 log = (base / 'helper.log').read_text()
 check('Traceback' not in log, 'no Python tracebacks in the helper log')

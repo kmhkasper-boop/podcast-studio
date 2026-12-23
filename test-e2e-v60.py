@@ -47,7 +47,7 @@ def main():
             pg.on("console", lambda m: errors.append(f"console.error: {m.text}") if m.type == "error" else None)
 
             pg.goto(url, wait_until="networkidle")
-            assert pg.locator("#verPill").text_content().strip() in ("v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2")
+            assert pg.locator("#verPill").text_content().strip() in ("v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3")
 
             # Load multicam demo (3 cameras + multitrack audio)
             pg.evaluate("() => window.__podcastStudio.loadMulticamDemo()")
@@ -238,9 +238,9 @@ def main():
 
 
             # ===================== v6.0.1 polish checks =====================
-            assert pg.locator("#verPill").text_content().strip() in ("v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2")
+            assert pg.locator("#verPill").text_content().strip() in ("v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3")
             ver_json = pg.evaluate("async () => await (await fetch('version.json')).text()")
-            assert '"v6.0.1"' in ver_json or '"v6.1"' in ver_json or '"v6.2"' in ver_json or '"v6.2.1"' in ver_json or '"v6.2.2"' in ver_json
+            assert '"v6.0.1"' in ver_json or '"v6.1"' in ver_json or '"v6.2"' in ver_json or '"v6.2.1"' in ver_json or '"v6.2.2"' in ver_json or '"v6.2.3"' in ver_json
             pg.evaluate("() => window.__podcastStudio.setDurationForTest(120)")
             pg.click('button[data-step="cut"]')
             pg.wait_for_timeout(300)
