@@ -11,25 +11,57 @@
 </head>
 <body class="studio-shell">
   <!-- 1. SLIM HEADER (44px, ALWAYS VISIBLE) -->
-  <header id="topbar">
+  <header id="topbar" class="topbar-3col">
+    <div class="tb-left">
     <span class="brand" title="Podcast Studio"><svg class="ico brand-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
     <span class="brand-name">Podcast Studio</span>
-    <span class="pill ver" id="verPill">v6.1</span>
     <input id="titleInput" class="title-input" type="text" value="Untitled Episode" placeholder="Episode title…" aria-label="Episode title">
-
     <div class="topbar-sep"></div>
-    <button id="undoBtn" class="btn-ghost btn-icon" title="Undo (⌘Z)" aria-label="Undo" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8.5 5 4 9.5l4.5 4.5"/><path d="M4 9.5h10a5.5 5.5 0 0 1 0 11h-3"/></svg></button>
-    <button id="redoBtn" class="btn-ghost btn-icon" title="Redo (⌘⇧Z)" aria-label="Redo" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M15.5 5 20 9.5l-4.5 4.5"/><path d="M20 9.5H10a5.5 5.5 0 0 0 0 11h3"/></svg></button>
-
-    <div class="spacer"></div>
-
-    <button id="presetsBtn" class="btn-ghost" title="Reusable Show Presets (logo, Clean Limiter, captions, cameras)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1.1 5.9L12 16.9l-5.3 2.8 1.1-5.9L3.5 9.7l5.9-.8z"/></svg>Presets</button>
-    <button id="helperBtn" class="btn-ghost helper-pill" title="Optional Local Mac Helper (ffmpeg proxies, Dutch Whisper STT, 4K local folder render)"><span class="status-led" id="helperLed"></span>Mac Helper</button>
     <button id="saveProjBtn" class="btn-secondary" title="Load audio first to save (.podcast.json)" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 3.5h11.5L20.5 7.5V20a.5.5 0 0 1-.5.5H5a.5.5 0 0 1-.5-.5V4a.5.5 0 0 1 .5-.5z"/><path d="M8 3.5V9h7.5V3.5M8 20.5v-6h8v6"/></svg>Save</button>
     <button id="loadProjBtn" class="btn-secondary" title="Smart Load: .podcast.json project, .podcast-preset.json Show Preset, or .srt/.vtt/.json transcript"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 8.7v9.3a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18z"/></svg>Load</button>
     <input id="loadProjInput" type="file" accept=".json,.podcast.json,.podcast-preset.json,.srt,.vtt" hidden>
+    <div class="topbar-sep"></div>
+    <button id="undoBtn" class="btn-ghost btn-icon" title="Undo (⌘Z)" aria-label="Undo" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8.5 5 4 9.5l4.5 4.5"/><path d="M4 9.5h10a5.5 5.5 0 0 1 0 11h-3"/></svg></button>
+    <button id="redoBtn" class="btn-ghost btn-icon" title="Redo (⌘⇧Z)" aria-label="Redo" disabled><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M15.5 5 20 9.5l-4.5 4.5"/><path d="M20 9.5H10a5.5 5.5 0 0 0 0 11h3"/></svg></button>
+    </div>
+    <div id="layoutSwitcher" class="tb-center" aria-label="Workspace layout">
+      <div id="layoutControls" class="layout-controls" hidden>
+        <label class="layout-lbl" title="Switch workspace layout preset (Alt+1..5)">
+          <span class="muted">Layout</span>
+          <select id="layoutPresetSel" aria-label="Workspace layout preset">
+            <option value="guided">Guided (Alt+1)</option>
+            <option value="focus">Focus Timeline (Alt+2)</option>
+            <option value="monitor">Monitor + Timeline (Alt+3)</option>
+            <option value="transcript">Transcript + Timeline (Alt+4)</option>
+            <option value="mixer">Mixer (Alt+5)</option>
+          </select>
+        </label>
+        <button id="layoutResetBtn" class="btn-ghost btn-sm" title="Reset this step's layout to its default (Alt+0)">Reset</button>
+        <button id="focusModeBtn" class="btn-toggle btn-sm" aria-pressed="false" title="Focus Mode: hide all panels except Timeline + Transport (Tab)"><span class="led"></span>Focus</button>
+      </div>
+    </div>
+    <div class="tb-right">
+    <button id="presetsBtn" class="btn-ghost" title="Reusable Show Presets (logo, Clean Limiter, captions, cameras)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1.1 5.9L12 16.9l-5.3 2.8 1.1-5.9L3.5 9.7l5.9-.8z"/></svg>Presets</button>
+    <button id="helperBtn" class="btn-ghost helper-pill" title="Optional Local Mac Helper (ffmpeg proxies, Dutch Whisper STT, 4K local folder render)"><span class="status-led" id="helperLed"></span>Mac Helper</button>
+    <span class="pill ver" id="verPill">v6.2</span>
     <button id="helpBtn" class="btn-ghost" title="Quick-Start Guide &amp; Keyboard Shortcuts">? Help</button>
+    </div>
   </header>
+  <div id="takeTrimPop" class="take-trim-pop" role="dialog" aria-label="Take length" hidden>
+                  <div class="ttp-row">
+                    <button id="takeSetInBtn" class="btn-secondary btn-xs" title="Set Take In at the playhead ([)">[ Set In</button>
+                    <input id="takeInInput" class="tc-input mono" type="text" value="00:00.00" aria-label="Take In timecode" title="Take start (mm:ss.ss)">
+                    <span class="muted">→</span>
+                    <input id="takeOutInput" class="tc-input mono" type="text" value="00:00.00" aria-label="Take Out timecode" title="Take end (mm:ss.ss)">
+                    <button id="takeSetOutBtn" class="btn-secondary btn-xs" title="Set Take Out at the playhead (])">Set Out ]</button>
+                  </div>
+                  <div class="ttp-row"><span class="muted ttp-hint">Drag the yellow IN / OUT handles on the ruler · Alt = no snapping</span><span class="spacer"></span><button id="takeTrimResetBtn" class="btn-ghost btn-xs" title="Reset to the full recording" disabled>Reset</button></div>
+                </div>
+  <div id="v62Banners" class="v62-banners" aria-live="polite"></div>
+  <input id="relinkFolderInput" type="file" webkitdirectory directory multiple hidden>
+  <input id="relinkFilesInput" type="file" multiple hidden accept="audio/*,video/*,image/*,.wav,.mp3,.m4a,.flac,.mp4,.mov,.m4v,.mxf,.png,.jpg,.jpeg,.webp">
+  <input id="speakerPhotoInput" type="file" multiple hidden accept="image/*,.png,.jpg,.jpeg,.webp,.heic">
+  <input id="insertMediaInput" type="file" multiple hidden accept="image/*,video/*,.png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.m4v,.webm">
 
   <!-- 2. SIX-STEP WORKFLOW RAIL (48px, ALWAYS VISIBLE) -->
   <div id="stepRail" class="step-rail">
@@ -54,20 +86,7 @@
         <span id="takeBarInfo" class="muted take-bar-info"></span>
       </div>
 
-      <div id="layoutControls" class="layout-controls" hidden>
-        <label class="layout-lbl" title="Switch workspace layout preset (Alt+1..5)">
-          <span class="muted">Layout</span>
-          <select id="layoutPresetSel" aria-label="Workspace layout preset">
-            <option value="guided">Guided (Alt+1)</option>
-            <option value="focus">Focus Timeline (Alt+2)</option>
-            <option value="monitor">Monitor + Timeline (Alt+3)</option>
-            <option value="transcript">Transcript + Timeline (Alt+4)</option>
-            <option value="mixer">Mixer (Alt+5)</option>
-          </select>
-        </label>
-        <button id="layoutResetBtn" class="btn-ghost btn-sm" title="Reset this step's layout to its default (Alt+0)">Reset</button>
-        <button id="focusModeBtn" class="btn-toggle btn-sm" aria-pressed="false" title="Focus Mode: hide all panels except Timeline + Transport (Tab)"><span class="led"></span>Focus</button>
-      </div>
+
     </div>
   </div>
 
@@ -89,7 +108,7 @@
 
   <!-- Hidden file inputs for adding tracks from anywhere -->
   <input id="addVideoTrackInput" type="file" accept="video/*,.mp4,.mov,.webm,.m4v" multiple hidden>
-  <input id="addAudioTrackInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg" multiple hidden>
+  <input id="addAudioTrackInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.aif,.aiff,.mp4,.mov,.m4v" multiple hidden>
 
   <!-- 4. WORKSPACE (1fr, LOCKED VIEWPORT — PANELS SCROLL INTERNALLY) -->
   <main id="workspace">
@@ -209,7 +228,7 @@
           <div id="slotA" class="panel-slot" data-slot="A"></div>
           <div id="splitV" class="splitter splitter-v" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize panels · Double-click to reset"></div>
           <div id="slotB" class="panel-slot" data-slot="B"></div>
-          <button id="tabSlotB" class="drawer-tab" hidden title="Expand right panel (])">Panel</button>
+          <button id="tabSlotB" class="drawer-tab" hidden title="Expand right panel (})">Panel</button>
           <div id="slotD" class="panel-slot panel-slot-drawer" data-slot="D"></div>
           <button id="tabSlotD" class="drawer-tab" hidden title="Expand Inspector (\)">Inspector</button>
         </div>
@@ -266,7 +285,7 @@
             <button id="syncAllBtn" class="btn-secondary btn-xs" title="Auto-align all cameras to master audio via waveform correlation">Auto-Sync</button>
             <button id="autoSwitchToggleBtn" class="btn-secondary btn-xs" title="Auto-switch cameras from RØDECaster mics OR Stereo speaker diarization">Auto-Switch</button>
             <button class="btn-ghost btn-xs panel-swap-btn" data-swap-panel="multiview" title="Swap panel slot">⇄</button>
-            <button class="btn-ghost btn-xs panel-collapse-btn" data-collapse-slot="B" title="Collapse panel (])">▾</button>
+            <button class="btn-ghost btn-xs panel-collapse-btn" data-collapse-slot="B" title="Collapse panel (})">▾</button>
           </div>
           <div class="panel-body">
             <div id="multiviewGrid" class="multiview-grid"></div>
@@ -289,6 +308,9 @@
               </label>
               <label class="inline-ctrl"><span class="muted">Min Hold (s)</span>
                 <input id="minHoldInput" type="number" min="0.5" max="15" step="0.5" value="2.5" style="width:66px">
+              </label>
+              <label class="inline-ctrl" title="Optional: force a camera change after this many seconds on one shot (leave empty = Off)"><span class="muted">Max Hold (s)</span>
+                <input id="maxHoldInput" type="number" min="2" max="120" step="1" placeholder="Off" style="width:66px" aria-label="Max hold seconds (empty = off)">
               </label>
               <label class="inline-ctrl"><span class="muted">Threshold (dB)</span>
                 <input id="threshDbInput" type="number" min="-65" max="-15" step="2" value="-42" style="width:66px">
@@ -449,6 +471,26 @@
             <button class="btn-ghost btn-xs panel-swap-btn" data-swap-panel="words" title="Swap panel slot">⇄</button>
           </div>
           <div class="panel-body panel-body-words">
+      <details id="mediaPanel" class="media-panel" open>
+        <summary><strong>🖼 Pictures &amp; Video Inserts</strong> <span class="muted">speaker photos for audio-only · B-roll on B1</span></summary>
+        <div class="media-sec">
+          <div class="media-sec-head">
+            <strong>Speaker Photos</strong> <span id="photoCountLbl" class="muted"></span>
+            <span class="spacer"></span>
+            <button id="photoAutoBtn" class="btn-ghost btn-xs" title="Switch the picture to whoever speaks (uses the mic tracks)" disabled>⟳ Auto-Switch Pictures</button>
+            <button id="addPhotosBtn" class="btn-secondary btn-xs">+ Photos</button>
+          </div>
+          <div id="speakerPhotoList" class="media-list"></div>
+        </div>
+        <div class="media-sec">
+          <div class="media-sec-head">
+            <strong>Picture / Video Inserts</strong> <span id="insertCountLbl" class="muted"></span>
+            <span class="spacer"></span>
+            <button id="addInsertBtn" class="btn-secondary btn-xs">+ Insert at Playhead</button>
+          </div>
+          <div id="insertList" class="media-list"></div>
+        </div>
+      </details>
       <div id="transcriptPanel" class="transcript-panel" hidden>
         <div class="tr-head">
           <strong>📝 Transcript &amp; Dutch Captions</strong>
@@ -625,7 +667,7 @@
               <div class="tl-grp tl-grp-right">
                 <button id="syncWaveToggleBtn" class="btn-toggle btn-xs" aria-pressed="false" title="Show camera scratch-audio waveform inside V1–V5 video tracks (never mixed into export)"><span class="led"></span>Sync Wave</button>
                 <button id="addVideoTrackBtn" class="btn-ghost btn-xs" title="Add camera or B-roll video track">+ Video</button>
-                <button id="addAudioTrackBtn" class="btn-ghost btn-xs" title="Add extra audio track (music, jingle, mic WAV)">+ Audio</button>
+                <button id="addAudioTrackBtn" class="btn-ghost btn-xs" title="Add extra audio track (music, jingle, mic WAV, or the sound of an .mp4/.mov) — resampled to the session rate">+ Audio</button>
                 <button id="addCaptionCueBtn" class="btn-ghost btn-xs" title="Add a caption cue at the playhead on C1">+ Cue</button>
               </div>
             </div>
@@ -653,10 +695,11 @@
             <!-- SINGLE SCROLL CONTAINER with CSS sticky ruler + sticky left track headers -->
             <div id="tlScroller" class="tl-scroller">
               <div id="tlCanvasStage" class="tl-canvas-stage">
+                <div id="takeTrimShade" class="take-trim-shade" aria-hidden="true"><div class="tt-dim l"></div><div class="tt-dim r"></div></div>
                 <!-- Sticky Ruler Row -->
                 <div id="rulerRow" class="ruler-row">
                   <div class="track-head-spacer">
-                    <span class="muted">Tracks</span>
+                    <button id="takeTrimBtn" class="btn-secondary btn-xs take-trim-btn" aria-haspopup="dialog" aria-expanded="false" title="Take length — set where this take starts and ends ([ / ] at the playhead, or drag the IN/OUT handles on the ruler)"><span class="tt-ico">⟦⟧</span><span id="takeLenLbl" class="mono">00:00</span></button>
                     <span id="tlTcFmtBadge" class="tl-tc-badge mono" title="Right-click ruler to switch timecode format">mm:ss</span>
                   </div>
                   <div id="rulerScroll" class="ruler-scroll">
@@ -664,6 +707,11 @@
                     <div id="tlPlayheadFlag" class="tl-playhead-flag mono" hidden>00:00.0</div>
                     <div id="tlSelBadge" class="tl-sel-badge mono" hidden></div>
                     <div id="cutChips" class="cut-chips"></div>
+                    <div id="takeTrimLayer" class="take-trim-layer" hidden>
+                      <div class="tt-shade l"></div><div class="tt-shade r"></div>
+                      <div id="takeInHandle" class="tt-handle in" role="slider" aria-label="Take In handle" tabindex="0"><span>IN</span></div>
+                      <div id="takeOutHandle" class="tt-handle out" role="slider" aria-label="Take Out handle" tabindex="0"><span>OUT</span></div>
+                    </div>
                   </div>
                 </div>
 
@@ -711,6 +759,25 @@
                   <div id="graphicsLaneTrack" class="caption-lane-track gfx-lane-track"></div>
                 </div>
 
+                <div id="photoLaneRow" class="caption-lane-row p1-lane-row" hidden>
+                  <div class="caption-lane-head">
+                    <div class="caption-lane-title"><span class="track-lane-badge p1">P1</span><span>Speaker Photos</span></div>
+                    <div class="caption-lane-tools">
+                      <button id="p1AutoBtn" class="btn-ghost btn-xs" title="Re-run the automatic picture switch from the mic tracks (keeps nothing manual)">⟳ Auto</button>
+                    </div>
+                  </div>
+                  <div id="photoLaneTrack" class="caption-lane-track p1-lane-track"></div>
+                </div>
+                <div id="insertLaneRow" class="caption-lane-row b1-lane-row" hidden>
+                  <div class="caption-lane-head">
+                    <div class="caption-lane-title"><span class="track-lane-badge b1">B1</span><span>Inserts</span><span id="b1Count" class="muted"></span></div>
+                    <div class="caption-lane-tools">
+                      <button id="b1AddBtn" class="btn-ghost btn-xs" title="Add a picture or video insert at the playhead">+ Insert</button>
+                    </div>
+                  </div>
+                  <div id="insertLaneTrack" class="caption-lane-track b1-lane-track"></div>
+                </div>
+
                 <!-- Audio Tracks (A1..An) -->
                 <div id="tracksContainer" class="tracks-container"></div>
                 <div id="tlRazorGuide" class="tl-razor-guide" hidden><span id="tlRazorTip" class="tl-razor-tip mono">00:00.0</span></div>
@@ -725,6 +792,24 @@
     <section id="viewExport" class="view" hidden>
       <div class="export-grid">
         <div class="export-preview-col">
+          <div id="expTakeCard" class="card exp-take-card">
+            <div class="card-head"><h3>Take Length</h3><span id="expTakeLen" class="pill mono">00:00</span></div>
+            <div class="exp-take-row">
+              <label class="inline-ctrl"><span class="muted">Start</span>
+                <button id="expTakeInNudgeM" class="btn-ghost btn-xs" title="Start 1 frame earlier">−1f</button>
+                <input id="expTakeIn" class="tc-input mono" type="text" value="00:00.00" aria-label="Export start">
+                <button id="expTakeInNudgeP" class="btn-ghost btn-xs" title="Start 1 frame later">+1f</button>
+              </label>
+              <label class="inline-ctrl"><span class="muted">End</span>
+                <button id="expTakeOutNudgeM" class="btn-ghost btn-xs" title="End 1 frame earlier">−1f</button>
+                <input id="expTakeOut" class="tc-input mono" type="text" value="00:00.00" aria-label="Export end">
+                <button id="expTakeOutNudgeP" class="btn-ghost btn-xs" title="End 1 frame later">+1f</button>
+              </label>
+              <button id="expTakeReset" class="btn-ghost btn-xs" disabled>Reset</button>
+            </div>
+            <div id="expTakeRangeNote" class="muted exp-take-note">Full recording (no take trim).</div>
+            <div class="exp-vis-row"><span id="expVisualsNote" class="muted"></span> <button id="expManageVisualsBtn" class="btn-ghost btn-xs">Manage pictures &amp; inserts…</button></div>
+          </div>
           <div class="card preview-card">
             <div class="card-head">
               <h3 id="exportPreviewTitle">MP4 Video Frame Preview (16:9)</h3>
@@ -1135,10 +1220,12 @@
       <button id="cnpP100" class="btn-secondary btn-xs" title="+100 ms">+100ms ▶▶</button>
     </div>
     <div class="cnp-actions">
+      <button id="cnpSnapBtn" class="btn-primary btn-xs" title="Put the first frame exactly at 00:00.00">⇤ Snap to 00:00</button>
       <button id="cnpMatchBtn" class="btn-secondary btn-xs">Match Playhead…</button>
       <button id="cnpVisualBtn" class="btn-secondary btn-xs">Visual Sync</button>
       <button id="cnpHideBtn" class="btn-ghost btn-xs">Hide</button>
     </div>
+    <div id="cnpLinkHost" class="cnp-row cnp-link"></div>
   </div>
 
   <!-- Ruler right-click timecode format menu (spec §6.8) -->
@@ -1178,6 +1265,7 @@
   <script src="grade.js"></script>
   <script src="graphics.js"></script>
   <script src="transcript-pdf.js"></script>
+  <script src="v62.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

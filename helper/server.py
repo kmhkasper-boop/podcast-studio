@@ -25,7 +25,7 @@ from email.policy import default as email_policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.2.0"
+VERSION = "4.3.0"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -170,6 +170,92 @@ OUTPUT_FOLDER_WORDS = ("output", "export", "render", "cache", "proxies", "_previ
 
 TOKEN = None  # set in main()
 
+
+
+def overlay_rect(layout, W, H):
+    """Same geometry as PodcastV62.insertRect in the browser."""
+    m = round(W * 0.03)
+    pw = round(W * 0.34)
+    ph = round(pw * 9 / 16)
+    pw -= pw % 2
+    ph -= ph % 2
+    if layout == "pip-br":
+        return W - pw - m, H - ph - m, pw, ph
+    if layout == "pip-bl":
+        return m, H - ph - m, pw, ph
+    if layout == "pip-tr":
+        return W - pw - m, m, pw, ph
+    if layout == "pip-tl":
+        return m, m, pw, ph
+    if layout == "side":
+        x = round(W / 2)
+        return x, 0, W - x, H
+    return 0, 0, W, H
+
+
+def build_overlay_filters(overlays, media_paths, inputs, cur_v, next_idx, W, H, fps, dur):
+    """v6.2: speaker photos + B-roll inserts as timed ffmpeg overlays.
+
+    overlays: [{kind: photo|image|video, ref, layout, outStart, outEnd, fadeSec, mediaStart}] in output seconds.
+    Photos (no fades) share one looped input per picture with a combined enable expression; image/video inserts
+    get their own fade-in/out (alpha) and are only enabled inside their window."""
+    parts = []
+    n = 0
+    by_photo = {}
+    rest = []
+    for o in overlays:
+        ref = str(o.get("ref") or "")
+        if ref not in media_paths:
+            continue
+        try:
+            a = max(0.0, float(o.get("outStart", 0)))
+            b = min(dur, float(o.get("outEnd", 0)))
+        except (TypeError, ValueError):
+            continue
+        if b - a < 0.02:
+            continue
+        o = dict(o, outStart=a, outEnd=b)
+        if o.get("kind") == "photo":
+            by_photo.setdefault(ref, []).append(o)
+        else:
+            rest.append(o)
+
+    def fit(label_in, label_out, w, h):
+        parts.append(f"{label_in}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuva420p{label_out}")
+
+    for ref, segs in by_photo.items():
+        idx = next_idx
+        next_idx += 1
+        inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}", "-i", media_paths[ref]]
+        fit(f"[{idx}:v]", f"[ph{n}]", W, H)
+        en = "+".join(f"between(t,{s['outStart']:.3f},{s['outEnd'] - 0.001:.3f})" for s in segs)
+        parts.append(f"{cur_v}[ph{n}]overlay=0:0:enable='{en}':eof_action=pass[pv{n}]")
+        cur_v = f"[pv{n}]"
+        n += 1
+
+    for o in rest:
+        ref = str(o["ref"])
+        a, b = o["outStart"], o["outEnd"]
+        d = b - a
+        fade = max(0.0, min(float(o.get("fadeSec") or 0), d / 2))
+        x, y, w, h = overlay_rect(o.get("layout") or "full", W, H)
+        idx = next_idx
+        next_idx += 1
+        if o.get("kind") == "video":
+            ms = max(0.0, float(o.get("mediaStart") or 0))
+            inputs += ["-ss", f"{ms:.3f}", "-t", f"{d:.3f}", "-i", media_paths[ref]]
+            src = f"[{idx}:v]fps={fps},setpts=PTS-STARTPTS+{a:.3f}/TB,"
+        else:
+            inputs += ["-loop", "1", "-framerate", str(fps), "-t", f"{b:.3f}", "-i", media_paths[ref]]
+            src = f"[{idx}:v]"
+        fades = ""
+        if fade > 0.01:
+            fades = f",fade=t=in:st={a:.3f}:d={fade:.3f}:alpha=1,fade=t=out:st={b - fade:.3f}:d={fade:.3f}:alpha=1"
+        parts.append(f"{src}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuva420p{fades}[in{n}]")
+        parts.append(f"{cur_v}[in{n}]overlay={x}:{y}:enable='between(t,{a:.3f},{b:.3f})':eof_action=pass[iv{n}]")
+        cur_v = f"[iv{n}]"
+        n += 1
+    return parts, cur_v, next_idx
 
 class HttpError(Exception):
     def __init__(self, code, msg, **extra):
@@ -754,25 +840,55 @@ class HelperHandler(BaseHTTPRequestHandler):
             out_path = os.path.join(tmpdir, "podcast-native.mp4")
             inputs = []
             v_filter_parts = []
-            if vid_path:
-                inputs += ["-i", vid_path, "-i", aud_path]
-                base_v = f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={fps},format=yuv420p"
-                aud_idx = 1
-            else:
+            # v6.2: exact length of the (trimmed) master, from the plan or the WAV itself
+            try:
+                dur = float(plan.get("duration") or 0)
+            except (TypeError, ValueError):
+                dur = 0.0
+            if dur <= 0:
                 dur_str = subprocess.check_output([
                     "ffprobe", "-v", "error", "-show_entries", "format=duration",
                     "-of", "default=noprint_wrappers=1:nokey=1", aud_path
                 ], text=True).strip()
-                dur = max(0.5, float(dur_str or "1.0"))
+                dur = float(dur_str or "1.0")
+            dur = max(0.5, dur)
+            if vid_path:
+                # v6.2: videoStartSec = camera time shown at output 0 (take In point + sync offset)
+                try:
+                    vstart = float(plan.get("videoStartSec") or 0)
+                except (TypeError, ValueError):
+                    vstart = 0.0
+                pre = ["-ss", f"{vstart:.3f}"] if vstart > 0.0005 else []
+                inputs += [*pre, "-i", vid_path, "-i", aud_path]
+                pad = f",tpad=start_duration={-vstart:.3f}:color=black" if vstart < -0.0005 else ""
+                base_v = f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={fps},format=yuv420p,setsar=1{pad}"
+                aud_idx = 1
+            else:
                 inputs += ["-f", "lavfi", "-i", f"color=c=#181826:s={W}x{H}:r={fps}:d={dur:.3f}", "-i", aud_path]
-                base_v = "[0:v]format=yuv420p"
+                base_v = "[0:v]format=yuv420p,setsar=1"
                 aud_idx = 1
 
             cur_v = "[v0]"
             v_filter_parts.append(f"{base_v}{cur_v}")
+            next_idx = aud_idx + 1
+
+            # v6.2: speaker photos (audio-only) + picture/video inserts (B-roll), all in OUTPUT seconds
+            overlays = plan.get("overlays") or []
+            media_paths = {}
+            for key, val in files.items():
+                if key.startswith("media_"):
+                    ref = key[6:]
+                    ext = os.path.splitext(val[0] or "")[1] or ".bin"
+                    mp = os.path.join(tmpdir, "media_" + re.sub(r"[^A-Za-z0-9_-]", "_", ref) + ext)
+                    with open(mp, "wb") as f:
+                        f.write(val[1])
+                    media_paths[ref] = mp
+            ov_parts, cur_v, next_idx = build_overlay_filters(overlays, media_paths, inputs, cur_v, next_idx, W, H, fps, dur)
+            v_filter_parts += ov_parts
 
             if logo_path:
-                logo_idx = aud_idx + 1
+                logo_idx = next_idx
+                next_idx += 1
                 inputs += ["-i", logo_path]
                 lw = max(64, int(W * 0.14))
                 v_filter_parts.append(f"[{logo_idx}:v]scale={lw}:-1[lg]")
@@ -793,7 +909,7 @@ class HelperHandler(BaseHTTPRequestHandler):
                 "-af", af_chain,
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-                "-shortest", "-movflags", "+faststart",
+                "-t", f"{dur:.3f}", "-shortest", "-movflags", "+faststart",
                 out_path,
             ]
             subprocess.check_call(cmd)

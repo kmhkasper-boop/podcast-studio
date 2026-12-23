@@ -1,10 +1,22 @@
-# Podcast Studio (v5.1)
+# Podcast Studio (v6.2)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
 
-## What's New in v5.1 — Dialogue Transcript PDF
+## What's New in v6.2 — take length, linked audio, speaker pictures, reliable save/load
+- **Take length (In/Out):** yellow IN/OUT handles on the ruler (dimmed outside), `[`/`]` set In/Out at the playhead, the ⟦⟧ button left of the ruler opens exact timecodes, and Export has Start/End with ±1-frame nudges. Browser export, captions and Mac Helper renders start exactly at Take In. (Collapse panel B moved to `}`.)
+- **Extra audio from .mp4/.mov keeps its speed:** decoded at the session rate (48 kHz) and resampled when needed (44.1 ↔ 48 kHz).
+- **Link to Audio Track** per camera (offset popover + Inspector): 🔗 badge; a linked imported track moves with its video; mic links feed Auto-Switch; Unlink anytime.
+- **.mov without picture (ProRes / HEVC 10-bit):** a banner explains it and the Mac Helper converts a browser preview automatically when it runs (the original stays for export).
+- **Snap to 00:00:** magnetic drag (16 px, hold Alt to slide freely) with a guide line, plus a Snap to 00:00 button in the offset popover and Inspector.
+- **Auto-Switch accuracy:** Main Mix, muted, silent and unmapped tracks never compete; each mic is judged against its own noise floor and speech level, so a hot mic's bleed no longer wins; optional **Max Hold (s)** forces a change after N seconds.
+- **Audio-only pictures:** several speaker photos switch with whoever talks (P1 lane, right-click to override) and picture/video **inserts** (B-roll) on the B1 lane with Start, Duration, Layout (full / PiP / side) and Fade — in preview, browser export and Mac Helper export.
+- **Layout switcher** now sits in the top-centre of the header.
+- **Save/load fixed:** projects store a media manifest (names, folders, sizes). Load the folder then the .json, or the .json first and click **Relink Media Folder** — tracks, cameras, extra audio, inserts and every edit land on the right files.
+- Tests: `node test-v62.js` (14) and `python3 test-e2e-v62.py` (8 checks incl. both load orders with real ProRes / H.264 / WAV / 44.1 kHz MP4 fixtures).
+
+## Earlier: v5.1 — Dialogue Transcript PDF
 - **📄 Transcript PDF** (Transcript panel and Export panel): one click downloads `<episode>-transcript.pdf` — a readable dialogue (speaker name + flowing paragraphs, no timecodes), cut / deleted words left out, long monologues split into paragraphs at sentence ends, header (title, subtitle / take, speakers, date) and footer (title, Page X of Y). Speakers come from the speaker mic stems (loudest mic per word, labelled by track name), else stereo diarization names, else the transcript is one flowing block.
 - 100% offline pure JS (`transcript-pdf.js`): real A4 PDF-1.4 with built-in Helvetica fonts and WinAnsi encoding (é ë ï ó ö ü ç € – — “ ” render correctly). No popup, no CDN.
 - Tests: `node test-v51.js` (13 tests incl. pdfinfo/pdftotext when poppler is installed), `python3 test-e2e-v51.py`.

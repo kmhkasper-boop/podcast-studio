@@ -10,6 +10,7 @@
   const PG = window.PodcastGraphics;
   const TP = window.TranscriptPdf;
   const TV = window.PodcastTimelineV6;
+  const V = window.PodcastV62;
   const $ = id => document.getElementById(id);
   const STUDIO_STEPS = new Set(['sync', 'cut', 'grade', 'words']);
   function isStudioStep(s) { return STUDIO_STEPS.has(s == null ? state.step : s); }
@@ -67,8 +68,17 @@
       wideCamId: '',
       minHoldSec: 2.5,
       thresholdDb: -42,
-      overlapSec: 1.0
+      overlapSec: 1.0,
+      maxHoldSec: 0       // v6.2: optional — force a switch after this many seconds on one camera (0 = off)
     },
+    takeTrimIn: 0,        // v6.2 take In point (source s)
+    takeTrimOut: null,    // v6.2 take Out point (source s, null = end)
+    speakerPhotos: [],    // v6.2 audio-only: { id, name, trackId ('' = Wide / Fallback), dataUrl }
+    photoCuts: [],        // v6.2 { start, photoId } in source seconds
+    photoAuto: true,
+    mediaInserts: [],     // v6.2 B1 picture / video inserts in SOURCE seconds
+    selectedInsertId: null,
+    missingMedia: [],
     exportMode: 'card', // 'multicam' | 'card'
     helper: { url: 'http://127.0.0.1:8789', connected: false, info: null },
     transcript: { language: 'nl', words: [] },
@@ -164,6 +174,7 @@
         channels: t.channels, channelCount: t.channelCount, sourceTotalChannels: t.sourceTotalChannels,
         collapsedDualMono: t.collapsedDualMono, isMainMix: t.isMainMix, isSilent: t.isSilent,
         rmsDb: t.rmsDb, peakDb: t.peakDb, isCustom: t.isCustom,
+        isExtra: !!t.isExtra, offsetSec: Number(t.offsetSec) || 0, sourceSize: t.sourceSize || 0, relativePath: t.relativePath || '', sourceDuration: t.sourceDuration || 0,
         regions: t.regions || [],
         clips: Array.isArray(t.clips) ? t.clips : null
       })),
@@ -184,7 +195,8 @@
       selectedCueIdx: state.selectedCueIdx,
       showSyncWave: !!state.showSyncWave,
       graphics: state.graphics,
-      grading: state.grading
+      grading: state.grading,
+      v62: v62SnapshotPart()
     });
   }
 
@@ -256,6 +268,7 @@
       renderCameraImportCards();
     }
 
+    v62ApplySnapshot(s.v62);
     syncMasteringControls();
     updateUndoButtons();
     rebuildMasterCache(true);
@@ -399,8 +412,8 @@
     }
 
     // Audio-only monitor hint
-    if ($('multicamPanel')) $('multicamPanel').hidden = state.cameras.length === 0;
-    if ($('audioOnlyMonitorHint')) $('audioOnlyMonitorHint').hidden = state.cameras.length > 0;
+    if ($('multicamPanel')) $('multicamPanel').hidden = state.cameras.length === 0 && !hasAudioOnlyVisuals();
+    if ($('audioOnlyMonitorHint')) $('audioOnlyMonitorHint').hidden = state.cameras.length > 0 || hasAudioOnlyVisuals();
 
     // Ensure inner panels are unhidden when their slot is mounted
     if (lay.slots.A === 'grade' || lay.slots.B === 'grade') {
@@ -812,6 +825,7 @@
       btn.setAttribute('aria-selected', on ? 'true' : 'false');
     }
 
+    if (isStudioStep(step) || step === 'export') { renderMediaPanel(); renderTakeTrimUi(); renderCodecBanners(); }
     if (isStudioStep(step)) {
       applyStudioLayout(step);
       updateWorkflowDotsAndStepBar();
@@ -847,9 +861,14 @@
     if (msg) $('importProgressText').textContent = msg;
   }
 
-  async function decodeViaBrowser(arrayBuffer) {
-    const ctx = ensureAudioCtx();
-    const audioBuf = await ctx.decodeAudioData(arrayBuffer.slice(0));
+  async function decodeViaBrowser(arrayBuffer, targetSr) {
+    // v6.2: decode straight to the session rate. decodeAudioData on the shared AudioContext resamples to the
+    // SOUND CARD rate (often 44.1 kHz on a Mac) — storing that in a 48 kHz session made imported MP4 audio play 8.8% fast.
+    let audioBuf = null;
+    if (targetSr > 0 && typeof OfflineAudioContext !== 'undefined') {
+      try { audioBuf = await new OfflineAudioContext(1, 1, targetSr).decodeAudioData(arrayBuffer.slice(0)); } catch (e) { audioBuf = null; }
+    }
+    if (!audioBuf) audioBuf = await ensureAudioCtx().decodeAudioData(arrayBuffer.slice(0));
     const channels = [];
     for (let c = 0; c < audioBuf.numberOfChannels; c++) channels.push(new Float32Array(audioBuf.getChannelData(c)));
     return {
@@ -859,7 +878,7 @@
     };
   }
 
-  async function decodeSingleFile(file) {
+  async function decodeSingleFile(file, targetSr) {
     const buf = await file.arrayBuffer();
     const isWavExt = /\.wav$/i.test(file.name);
     const head = new Uint8Array(buf, 0, Math.min(12, buf.byteLength));
@@ -867,7 +886,7 @@
     if (tag === 'RIFF' || tag === 'RF64' || isWavExt) {
       try { return L.parseWav(buf); } catch (e) { console.warn('WAV parser fallback:', e); }
     }
-    return await decodeViaBrowser(buf);
+    return await decodeViaBrowser(buf, targetSr);
   }
 
   async function handleFiles(fileList, opts) {
@@ -886,7 +905,7 @@
         analyzed = L.analyzeTracks(wavData, { defaultName: baseName });
         state.sourceFileName = files[0].name;
         state.sourceChannelCount = wavData.channels.length;
-        analyzed.tracks.forEach(t => { t.sourceFile = files[0].name; });
+        analyzed.tracks.forEach(t => { t.sourceFile = files[0].name; t.sourceSize = files[0].size; t.relativePath = V.relOf(files[0]); t.sourceDuration = duration; });
         layoutName = analyzed.layoutName + ' · ' + wavData.bitsPerSample + '-bit ' + (sampleRate / 1000).toFixed(1) + ' kHz';
         if (state.title === 'Untitled Episode' && !opts.take) {
           state.title = baseName;
@@ -895,9 +914,14 @@
         }
       } else {
         const decoded = [];
+        let sessionSr = 0;
         for (const f of files) {
           setImportBusy(true, 'Decoding ' + f.name + '…');
-          decoded.push({ name: f.name.replace(/\.[^.]+$/, ''), filename: f.name, data: await decodeSingleFile(f) });
+          let data = await decodeSingleFile(f, sessionSr || undefined);
+          if (!sessionSr) sessionSr = data.sampleRate;
+          // v6.2: every file in one session shares ONE sample rate (a 44.1 kHz file in a 48 kHz session used to play fast)
+          else if (data.sampleRate !== sessionSr) data = await V.conformDecodedToRate(data, sessionSr, resampleChannelsTo);
+          decoded.push({ name: f.name.replace(/\.[^.]+$/, ''), filename: f.name, size: f.size, rel: V.relOf(f), data });
           if (opts.take) setImportBusy(true, opts.take.label + ': decoded ' + decoded.length + '/' + files.length + ' — ' + f.name);
         }
         sampleRate = decoded[0].data.sampleRate;
@@ -923,8 +947,8 @@
           }
           const id = 'trk_' + (idx + 1);
           tracks.push({
-            id, name: d.name, sourceFile: d.filename, sourceChannel1Based: 1, channelCount: chs.length, collapsedDualMono: false,
-            isMainMix: !!(opts.take && T.isMainMixName(d.filename)), isSilent: m.rmsDb < -70, hidden: !!(opts.take && m.rmsDb < -70), muted: false, solo: false,
+            id, name: d.name, sourceFile: d.filename, sourceSize: d.size, relativePath: d.rel, sourceDuration: maxFrames / sampleRate, sourceChannel1Based: 1, channelCount: chs.length, collapsedDualMono: false,
+            isMainMix: !!T.isMainMixName(d.filename), isSilent: m.rmsDb < -70, hidden: !!(opts.take && m.rmsDb < -70), muted: false, solo: false,
             gainDb: 0, autoLevel: false, rmsDb: Math.round(m.rmsDb * 10) / 10,
             peakDb: Math.round(m.peakDb * 10) / 10, color: L.TRACK_COLORS[idx % L.TRACK_COLORS.length], regions: []
           });
@@ -980,6 +1004,7 @@
   function loadAnalyzedSession(analyzed, sampleRate, duration, layoutName) {
     state.sampleRate = sampleRate;
     state.duration = duration;
+    state.takeTrimIn = 0; state.takeTrimOut = null;
     state.tracks = analyzed.tracks;
     state.buffers = analyzed.buffers;
     state.peaksCache = {};
@@ -1001,8 +1026,10 @@
     for (const t of state.tracks) state.peaksCache[t.id] = L.computeWaveformPeaks(state.buffers[t.id], 2400);
 
     if (pendingProjectSettings) {
-      applyLoadedProject(pendingProjectSettings);
+      const pp = pendingProjectSettings;
       pendingProjectSettings = null;
+      applyLoadedProject(pp);
+      if (!relinkInProgress) hydrateProjectMedia(pp).catch(err => console.warn('hydrate failed', err));
     }
 
     undoStack.length = 0;
@@ -1106,12 +1133,17 @@
     videoEl.playsInline = true;
     videoEl.preload = 'auto';
 
-    await new Promise((resolve, reject) => {
-      videoEl.onloadeddata = () => resolve();
-      videoEl.onerror = () => reject(new Error('Could not decode video: ' + filename));
-      setTimeout(resolve, 4000);
+    // v6.2: never reject — a .mov in ProRes / 10-bit / HEVC often loads with audio but videoWidth 0 (black) or errors.
+    const loadInfo = await new Promise(resolve => {
+      let settled = false;
+      const done = v => { if (!settled) { settled = true; resolve(v); } };
+      videoEl.onloadeddata = () => done({ ok: true });
+      videoEl.onerror = () => done({ ok: false, code: videoEl.error ? videoEl.error.code : 0 });
+      setTimeout(() => done({ ok: videoEl.readyState >= 1, timeout: true }), 6000);
     });
-    await seekVideo(videoEl, Math.min(0.5, (videoEl.duration || 1) * 0.2));
+    if (loadInfo.ok && !(videoEl.videoWidth > 0)) await new Promise(r => setTimeout(r, 250));
+    const undecodable = !loadInfo.ok || !(videoEl.videoWidth > 0 && videoEl.videoHeight > 0);
+    if (!undecodable) await seekVideo(videoEl, Math.min(0.5, (videoEl.duration || 1) * 0.2));
 
     // Capture thumbnail
     const tc = document.createElement('canvas');
@@ -1130,10 +1162,14 @@
       url,
       videoEl,
       thumbUrl,
-      width: videoEl.videoWidth || 1280,
-      height: videoEl.videoHeight || 720,
-      duration: isFinite(videoEl.duration) ? videoEl.duration : 0,
+      width: videoEl.videoWidth || (opts.probe && opts.probe.video && opts.probe.video.width) || 1280,
+      height: videoEl.videoHeight || (opts.probe && opts.probe.video && opts.probe.video.height) || 720,
+      duration: isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : ((opts.probe && opts.probe.durationSec) || state.duration || 0),
       offsetSec: opts.offsetSec || 0,
+      size: blob.size || 0,
+      relativePath: V.relOf(blob),
+      needsProxy: undecodable,
+      linkedAudioTrackId: '',
       fit: 'cover',
       color: L.CAM_COLORS[(opts.slot ? opts.slot - 1 : idx) % L.CAM_COLORS.length],
       takeKey: opts.takeKey || null,
@@ -1157,9 +1193,12 @@
       state.cameraCuts = [{ id: L.uid('cc'), start: 0, camId: cam.id }];
       state.exportMode = 'multicam';
     }
+    poolAdd([blob]);
+    autoLinkByFilename();
     updateMulticamVisibility();
     renderCameraImportCards();
     refreshAutoSwitchMicMap();
+    if (cam.needsProxy) { console.warn('Video has no decodable picture in this browser: ' + filename); setTimeout(() => handleUndecodableCamera(cam), 0); }
     return cam;
   }
 
@@ -1194,8 +1233,10 @@
   }
 
   function applySavedCamerasToState(savedCams, savedCamCuts) {
+    adoptSavedCameraIds(savedCams);
     for (const sc of (savedCams || [])) {
-      const cam = state.cameras.find(c => c.id === sc.id || (sc.filename && c.filename === sc.filename) || c.name === sc.name);
+      // v6.2: the id wins only after the file name — find() used to hand Cam B's offset/grade to whichever camera was loaded first as cam_1
+      const cam = state.cameras.find(c => c.id === sc.id && (!sc.filename || !c.filename || V.normKey(c.filename) === V.normKey(sc.filename))) || state.cameras.find(c => sc.filename && c.filename && V.normKey(c.filename) === V.normKey(sc.filename)) || state.cameras.find(c => c.id === sc.id) || state.cameras.find(c => c.name === sc.name);
       if (cam) {
         cam.name = sc.name || cam.name;
         cam.offsetSec = Number(sc.offsetSec) || 0;
@@ -1211,12 +1252,13 @@
         if ('syncMethod' in sc) cam.syncMethod = sc.syncMethod || null;
         if (sc.grade && typeof sc.grade === 'object') { cam.grade = G.clampGrade(sc.grade); state.gradeBySlot[cam.id] = JSON.parse(JSON.stringify(cam.grade)); }
         if (sc.detected && typeof sc.detected === 'object') cam.detected = sc.detected;
+        if ('linkedAudioTrackId' in sc) cam.linkedAudioTrackId = sc.linkedAudioTrackId || '';
       }
     }
     if (Array.isArray(savedCamCuts) && savedCamCuts.length > 0 && state.cameras.length > 0) {
       const camIdMap = {};
       for (const sc of (savedCams || [])) {
-        const matched = state.cameras.find(c => c.id === sc.id || (sc.filename && c.filename === sc.filename) || c.name === sc.name);
+        const matched = state.cameras.find(c => c.id === sc.id && (!sc.filename || !c.filename || V.normKey(c.filename) === V.normKey(sc.filename))) || state.cameras.find(c => sc.filename && c.filename && V.normKey(c.filename) === V.normKey(sc.filename)) || state.cameras.find(c => c.id === sc.id) || state.cameras.find(c => c.name === sc.name);
         if (matched) camIdMap[sc.id] = matched.id;
       }
       state.cameraCuts = L.normalizeCameraCuts(
@@ -1254,7 +1296,7 @@
     const hasCams = state.cameras.length > 0;
     $('camImportSection').hidden = !hasCams;
     $('camCountLbl').textContent = String(state.cameras.length);
-    $('multicamPanel').hidden = !hasCams;
+    $('multicamPanel').hidden = !hasCams && !hasAudioOnlyVisuals();
     if (!hasCams && pgmFloat.on) setPgmFloating(false);
     $('camLaneRow').hidden = !hasCams;
     syncExportModeUI();
@@ -1742,6 +1784,7 @@
     cam.syncConfidence = 'Manual';
     cam.syncMethod = 'manual';
     propagateCamSyncToTakes();
+    afterCamOffsetChange();
     renderCameraImportCards();
     if (isStudioStep()) {
       renderMultiviewTiles();
@@ -1757,6 +1800,7 @@
     cam.syncConfidence = 'Manual';
     cam.syncMethod = 'manual';
     propagateCamSyncToTakes();
+    afterCamOffsetChange();
     renderCameraImportCards();
     if (isStudioStep()) {
       renderMultiviewTiles();
@@ -2146,6 +2190,7 @@
     }
 
     if (includeOverlays) {
+      if (state.mediaInserts.length) drawInsertsOnCtx(ctx, W, H, srcTime);
       drawCardOverlays(ctx, W, H, null, false);
       const outT = masterCache ? L.mapSourceToOutput(srcTime, masterCache.segments) : srcTime;
       drawGraphicsOnCtx(ctx, W, H, outT);
@@ -2200,8 +2245,9 @@
   }
 
   function updateMulticamMonitors(forceSeek) {
-    if (state.cameras.length === 0) return;
+    if (state.cameras.length === 0) { updateAudioOnlyMonitor(); return; }
     const srcT = state.playheadSrc;
+    syncInsertVideos(srcT, !!forceSeek);
     const activeCamId = L.getCameraAtTime(state.cameraCuts, srcT, state.cameras[0].id);
 
     for (const cam of state.cameras) {
@@ -2392,10 +2438,17 @@
     }
     wideSel.value = state.autoSwitch.wideCamId || '';
 
+    // v6.2: drop mappings to cameras that are gone; links win; default-map only real speaker mics (never Main Mix,
+    // silent channels or imported extras) and never onto the Wide / Safety camera
+    const camIdSet = new Set(state.cameras.map(c => c.id));
+    for (const k of Object.keys(state.micToCam)) if (state.micToCam[k] && !camIdSet.has(state.micToCam[k])) delete state.micToCam[k];
+    for (const c of state.cameras) { const lt = linkedTrackOf(c); if (lt && !lt.isExtra && !lt.isMainMix && !state.micToCam[lt.id]) state.micToCam[lt.id] = c.id; }
     const activeMics = state.tracks.filter(t => !t.hidden && !t.isMainMix);
-    activeMics.forEach((trk, idx) => {
-      if (!state.micToCam[trk.id] && state.cameras[idx]) {
-        state.micToCam[trk.id] = state.cameras[idx].id;
+    const takenCams = new Set(Object.values(state.micToCam).filter(Boolean));
+    const freeCams = state.cameras.filter(c => c.id !== state.autoSwitch.wideCamId && !takenCams.has(c.id));
+    activeMics.forEach((trk) => {
+      if (!(trk.id in state.micToCam) && !trk.isSilent && !trk.isExtra && freeCams.length) {
+        state.micToCam[trk.id] = freeCams.shift().id;
       }
       const item = document.createElement('div');
       item.className = 'mic-map-item';
@@ -2423,6 +2476,8 @@
     state.autoSwitch.minHoldSec = Number($('minHoldInput').value) || 2.5;
     state.autoSwitch.thresholdDb = Number($('threshDbInput').value) || -42;
     state.autoSwitch.overlapSec = Number($('overlapSecInput').value) || 1.0;
+    const mh = $('maxHoldInput') ? Number(String($('maxHoldInput').value).replace(',', '.')) : 0;
+    state.autoSwitch.maxHoldSec = mh > 0 ? mh : 0;
 
     const generated = L.autoSwitchFromMics(state.tracks, state.buffers, {
       sampleRate: state.sampleRate, duration: state.duration
@@ -2431,7 +2486,9 @@
       wideCamId: state.autoSwitch.wideCamId || null,
       minHoldSec: state.autoSwitch.minHoldSec,
       thresholdDb: state.autoSwitch.thresholdDb,
-      overlapSec: state.autoSwitch.overlapSec
+      overlapSec: state.autoSwitch.overlapSec,
+      maxHoldSec: state.autoSwitch.maxHoldSec,
+      camIds: state.cameras.filter(c => !c.hidden).map(c => c.id)
     });
 
     if (generated.length === 0) {
@@ -2441,7 +2498,7 @@
     state.cameraCuts = generated;
     renderCamLane();
     updateMulticamMonitors(false);
-    toast('Generated ' + generated.length + ' camera cuts from RØDECaster mics!');
+    toast('Generated ' + generated.length + ' camera cuts from the speaker mics' + (state.autoSwitch.maxHoldSec > 0 ? ' · max ' + state.autoSwitch.maxHoldSec + ' s per shot' : '') + '!');
     return generated;
   }
 
@@ -2464,7 +2521,7 @@
     if (!v) { v = ++bufVerN; bufVersions.set(chs, v); }
     return v;
   }
-  function currentStemSig() { return LM.stemSignature(liveStemTracks(), state.cuts, state.duration, state.sampleRate, bufVersionOf); }
+  function currentStemSig() { return LM.stemSignature(liveStemTracks(), renderCuts(), state.duration, state.sampleRate, bufVersionOf); }
   function liveMemoryOk() {
     let ch = 0;
     for (const t of liveStemTracks()) ch += state.buffers[t.id].length > 1 ? 2 : 1;
@@ -2477,7 +2534,7 @@
     const items = [];
     for (const trk of liveStemTracks()) {
       const neutral = Object.assign({}, trk, { gainDb: 0, muted: false, solo: false, hidden: false });
-      const r = L.renderMix([neutral], state.buffers, { sampleRate: state.sampleRate, duration: state.duration, cuts: state.cuts });
+      const r = L.renderMix([neutral], state.buffers, { sampleRate: state.sampleRate, duration: state.duration, cuts: renderCuts() });
       const stereo = state.buffers[trk.id].length > 1;
       const ab = ctx.createBuffer(stereo ? 2 : 1, Math.max(1, r.left.length), r.sampleRate);
       ab.copyToChannel(r.left, 0);
@@ -2510,7 +2567,7 @@
       if (state.tracks.length === 0) { masterCache = null; return; }
       const effTracks = getEffectiveTracksForMix();
       const rawMix = L.renderMix(effTracks, state.buffers, {
-        sampleRate: state.sampleRate, duration: state.duration, cuts: state.cuts
+        sampleRate: state.sampleRate, duration: state.duration, cuts: renderCuts()
       });
       const mastered = L.processMastering(rawMix.left, rawMix.right, rawMix.sampleRate, state.mastering);
       masterCache = {
@@ -2658,9 +2715,8 @@
       drawAllPlayheads();
       updateTimeDisplay();
       updateMixerMeters();
-      if (state.cameras.length > 0) updateMulticamMonitors(false);
+      updateMulticamMonitors(false);
       updateActiveTranscriptWord();
-      if (state.cameras.length === 0) drawFsPreview();
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
@@ -2908,7 +2964,7 @@
       try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch {}
     }
     fsState.native = false;
-    if (state.cameras.length) updateMulticamMonitors(false);
+    updateMulticamMonitors(false);
   }
 
   function toggleFsPreview() { if (fsState.open) closeFsPreview(); else openFsPreview(); }
@@ -3382,6 +3438,8 @@
     renderVideoTracks();
     renderCaptionLane();
     renderGraphicsLane();
+    renderPhotoLane();
+    renderInsertLane();
 
     const visibleTracks = state.tracks.filter(t => state.showUnused || !t.hidden);
     for (const trk of visibleTracks) {
@@ -3505,6 +3563,7 @@
 
   // Virtualised Ruler Canvas (width <= viewport + 2*margin, never hits 30k px cap!)
   function drawRuler(w) {
+    try { renderTakeTrimLayer(w); } catch (err) { console.warn(err); }
     const cv = $('rulerCanvas');
     if (!cv) return;
     const view = getTimelineView();
@@ -4108,6 +4167,7 @@
       cam.syncConfidence = 'Manual';
       cam.syncMethod = 'manual';
       syncVal();
+      afterCamOffsetChange();
       renderMultiviewTiles();
       renderVideoTracks();
       renderCameraImportCards();
@@ -4119,6 +4179,8 @@
     $('cnpP1f').onclick = () => doNudge(0.04);
     $('cnpP100').onclick = () => doNudge(0.1);
     $('cnpMatchBtn').onclick = () => { closeCamNudgePopover(); openMatchPlayheadModal(cam); };
+    if ($('cnpSnapBtn')) $('cnpSnapBtn').onclick = () => { snapCamToZero(cam.id); syncVal(); };
+    renderCnpLink(cam);
     $('cnpVisualBtn').onclick = () => { closeCamNudgePopover(); visualSyncCamera(cam); };
     $('cnpHideBtn').onclick = () => {
       pushUndo(); cam.hidden = !cam.hidden;
@@ -4129,8 +4191,21 @@
 
     const r = anchorEl ? anchorEl.getBoundingClientRect() : { left: 200, bottom: 200 };
     pop.style.left = Math.min(window.innerWidth - 310, Math.max(12, r.left)) + 'px';
-    pop.style.top = Math.min(window.innerHeight - 170, r.bottom + 6) + 'px';
+    pop.style.top = Math.min(window.innerHeight - 230, r.bottom + 6) + 'px';
     pop.hidden = false;
+  }
+  function renderCnpLink(cam) {
+    const host = $('cnpLinkHost');
+    if (!host || !cam) return;
+    host.innerHTML = '';
+    host.appendChild(buildLinkSelect(cam, 'link-sel cnp-link-sel'));
+    const lt = linkedTrackOf(cam);
+    if (lt) {
+      const bd = document.createElement('span'); bd.className = 'link-badge'; bd.textContent = '🔗 ' + lt.name; host.appendChild(bd);
+      const ub = document.createElement('button'); ub.className = 'btn-ghost btn-xs'; ub.textContent = 'Unlink';
+      ub.onclick = () => { linkCamToTrack(cam.id, ''); renderCnpLink(cam); };
+      host.appendChild(ub);
+    }
   }
   function closeCamNudgePopover() {
     if ($('camNudgePopover')) $('camNudgePopover').hidden = true;
@@ -4158,6 +4233,7 @@
               pushUndo();
               cam.offsetSec = Math.round((cam.offsetSec + d) * 1000) / 1000;
               cam.syncConfidence = 'Manual';
+              afterCamOffsetChange();
               renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); renderInspector();
             };
             return b;
@@ -4168,8 +4244,34 @@
           const mb = document.createElement('button');
           mb.className = 'btn-secondary btn-xs'; mb.textContent = 'Match Playhead…';
           mb.onclick = () => openMatchPlayheadModal(cam);
-          row2.append(mb);
-          host.append(row, row2);
+          const sb = document.createElement('button');
+          sb.id = 'inspSnapZeroBtn';
+          sb.className = 'btn-secondary btn-xs'; sb.textContent = '⇤ Snap to 00:00';
+          sb.title = 'Put this video\'s first frame exactly at 00:00.00';
+          sb.onclick = () => snapCamToZero(cam.id);
+          row2.append(sb, mb);
+          const row3 = document.createElement('div');
+          row3.className = 'insp-row insp-link-row';
+          const ls = buildLinkSelect(cam, 'link-sel insp-link-sel');
+          ls.id = 'inspLinkSel';
+          row3.appendChild(ls);
+          const lt = linkedTrackOf(cam);
+          if (lt) {
+            const bd = document.createElement('span'); bd.className = 'link-badge'; bd.textContent = '🔗 Linked to ' + lt.name; row3.appendChild(bd);
+            const ub = document.createElement('button'); ub.className = 'btn-ghost btn-xs'; ub.id = 'inspUnlinkBtn'; ub.textContent = 'Unlink'; ub.onclick = () => linkCamToTrack(cam.id, ''); row3.appendChild(ub);
+            const cb = document.createElement('label'); cb.className = 'insp-chk';
+            const ci = document.createElement('input'); ci.type = 'checkbox'; ci.checked = state.micToCam[lt.id] === cam.id;
+            ci.onchange = () => { if (ci.checked) state.micToCam[lt.id] = cam.id; else if (state.micToCam[lt.id] === cam.id) state.micToCam[lt.id] = ''; refreshAutoSwitchMicMap(); };
+            cb.append(ci, document.createTextNode(' Use for Auto-Switch'));
+            row3.appendChild(cb);
+          }
+          host.append(row, row2, row3);
+          if (cam.needsProxy) {
+            const row4 = document.createElement('div'); row4.className = 'insp-row insp-warn';
+            row4.textContent = '⚠ No picture in the browser (' + codecHintFor(cam) + '). ';
+            const cb2 = document.createElement('button'); cb2.className = 'btn-primary btn-xs'; cb2.textContent = state.helper.connected ? 'Convert Preview' : 'Connect Mac Helper to Convert Preview';
+            cb2.onclick = () => convertCamPreviewViaHelper(cam); row4.appendChild(cb2); host.appendChild(row4);
+          }
         }
       }
     }
@@ -4349,18 +4451,22 @@
     const g = ctx.createLinearGradient(0, 0, W, H);
     g.addColorStop(0, gradColors[0]); g.addColorStop(0.55, gradColors[1]); g.addColorStop(1, gradColors[2]);
     ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-
-    if (v.bgImage && v.bgImage.naturalWidth > 0) {
-      const iw = v.bgImage.naturalWidth, ih = v.bgImage.naturalHeight;
+    // v6.2: the speaker photo of whoever is talking replaces the single background picture
+    const srcT = masterCache && outTime != null ? L.mapOutputToSource(outTime, masterCache.segments) : (outTime || 0);
+    const sp = speakerPhotoAt(srcT);
+    const bgImg = sp ? sp.img : v.bgImage;
+    if (bgImg && bgImg.naturalWidth > 0) {
+      const iw = bgImg.naturalWidth, ih = bgImg.naturalHeight;
       const scale = v.bgFit === 'fit' ? Math.min(W / iw, H / ih) : Math.max(W / iw, H / ih);
       const dw = iw * scale, dh = ih * scale;
-      ctx.drawImage(v.bgImage, (W - dw) / 2, (H - dh) / 2, dw, dh);
+      ctx.drawImage(bgImg, (W - dw) / 2, (H - dh) / 2, dw, dh);
       if (v.showText || v.showWaveform) {
         const scrim = ctx.createLinearGradient(0, H * 0.45, 0, H);
         scrim.addColorStop(0, 'rgba(10,10,16,0.08)'); scrim.addColorStop(1, 'rgba(10,10,16,0.72)');
         ctx.fillStyle = scrim; ctx.fillRect(0, 0, W, H);
       }
     }
+    if (state.mediaInserts.length) drawInsertsOnCtx(ctx, W, H, srcT);
     drawCardOverlays(ctx, W, H, outTime, true);
     drawGraphicsOnCtx(ctx, W, H, outTime);
     drawCaptionOnCtx(ctx, W, H, outTime);
@@ -4377,14 +4483,18 @@
       const activeCamId = L.getCameraAtTime(state.cameraCuts, srcT, state.cameras[0].id);
       const cam = state.cameras.find(c => c.id === activeCamId) || state.cameras[0];
       if (cam) await seekVideo(cam.videoEl, srcT - cam.offsetSec);
+      await seekInsertVideosForExport(srcT);
       drawMulticamFrameOnCtx(ctx, cv.width, cv.height, srcT, true);
     } else {
+      if (masterCache) await seekInsertVideosForExport(L.mapOutputToSource(outT, masterCache.segments));
       drawExportCardFrame(ctx, cv.width, cv.height, outT);
     }
   }
 
   function updateExportSummary() {
     updateResolveCaptionNote();
+    renderTakeTrimUi();
+    renderMediaPanel();
     if (!masterCache) return;
     $('exportDurPill').textContent = L.fmtTime(masterCache.duration, true);
     $('previewScrub').max = String(Math.max(0.1, masterCache.duration));
@@ -4444,7 +4554,9 @@
     const preset = Number(opts.resolution || state.visual.resolution || 1080);
     const W = preset >= 1080 ? 1920 : 1280;
     const H = preset >= 1080 ? 1080 : 720;
-    const fps = opts.fps || (isMulticam ? Number(state.visual.multicamFps || 24) : (state.visual.showWaveform ? 15 : 2));
+    const hasVidInserts = state.mediaInserts.some(i => i.kind === 'video');
+    const cardFps = hasVidInserts ? 24 : (state.mediaInserts.length ? 12 : (state.speakerPhotos.length > 1 ? Math.max(8, state.visual.showWaveform ? 15 : 8) : (state.visual.showWaveform ? 15 : 2)));
+    const fps = opts.fps || (isMulticam ? Number(state.visual.multicamFps || 24) : cardFps);
     const bitrate = preset >= 1080 ? (isMulticam ? 6_500_000 : 4_500_000) : (isMulticam ? 3_500_000 : 2_500_000);
     const total = masterCache.duration;
     const totalFrames = Math.max(1, Math.ceil(total * fps));
@@ -4522,8 +4634,10 @@
         const activeCamId = L.getCameraAtTime(state.cameraCuts, srcT, state.cameras[0].id);
         const cam = state.cameras.find(c => c.id === activeCamId) || state.cameras[0];
         if (cam) await seekVideo(cam.videoEl, srcT - cam.offsetSec);
+        await seekInsertVideosForExport(srcT);
         drawMulticamFrameOnCtx(ctx, W, H, srcT, true);
       } else {
+        if (state.mediaInserts.length) await seekInsertVideosForExport(L.mapOutputToSource(outT, masterCache.segments));
         drawExportCardFrame(ctx, W, H, outT);
       }
 
@@ -4581,8 +4695,8 @@
   // Project Save / Load (.podcast.json v2 + v1 compat)
   // =========================================================================
   function saveProject() {
-    let json = L.serializeProject(state);
-    if (isMultiTake()) { const o = JSON.parse(json); o.takes = buildTakesProjectObject(); json = JSON.stringify(o, null, 2); }
+    // v6.2: rich media manifest (name, relativePath, size, duration, kind) so the project can find its files again
+    const json = JSON.stringify(buildProjectJsonObject(), null, 2);
     const safeName = (state.title || 'Podcast').replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Podcast';
     triggerDownload(new Blob([json], { type: 'application/json' }), safeName + '.podcast.json');
     toast('Saved ' + safeName + '.podcast.json');
@@ -4606,11 +4720,25 @@
     if (proj.grading && proj.grading.refCamId) state.grading.refCamId = proj.grading.refCamId;
     if (proj.activePresetName) state.activePresetName = proj.activePresetName;
 
+    // v6.2: match saved tracks by source file (+channel) first — folder listings can come in another order,
+    // which used to put cuts / gains / clips on the wrong mic — and adopt the saved ids so every reference stays valid
+    adoptSavedTrackIds(proj.tracks);
+    state.takeTrimIn = Math.max(0, Number(proj.takeTrimIn) || 0);
+    state.takeTrimOut = proj.takeTrimOut == null || !(Number(proj.takeTrimOut) > 0) ? null : Number(proj.takeTrimOut);
+    if (Array.isArray(proj.speakerPhotos) && proj.speakerPhotos.length) { state.speakerPhotos = JSON.parse(JSON.stringify(proj.speakerPhotos)); for (const k of Object.keys(photoAssets)) if (!state.speakerPhotos.some(p => p.id === k)) delete photoAssets[k]; }
+    if (Array.isArray(proj.photoCuts)) state.photoCuts = proj.photoCuts.slice();
+    state.photoAuto = proj.photoAuto !== false;
+    if (Array.isArray(proj.mediaInserts)) {
+      for (const k of Object.keys(insertAssets)) if (!proj.mediaInserts.some(i => i.id === k)) { const a = insertAssets[k]; try { if (a.el && a.el.pause) a.el.pause(); } catch {} delete insertAssets[k]; }
+      state.mediaInserts = proj.mediaInserts.map((i, k) => V.sanitizeInsert(i, k));
+    }
+    if ($('maxHoldInput')) $('maxHoldInput').value = Number(state.autoSwitch.maxHoldSec) > 0 ? String(state.autoSwitch.maxHoldSec) : '';
     for (const saved of (proj.tracks || [])) {
-      const trk = state.tracks.find(t => t.id === saved.id) || state.tracks.find(t => t.name === saved.name);
+      const trk = state.tracks.find(t => t.id === saved.id) || (saved.isExtra ? null : state.tracks.find(t => t.name === saved.name && !t.isExtra));
       if (trk) {
         trk.name = saved.name; trk.muted = !!saved.muted; trk.solo = !!saved.solo;
         trk.hidden = !!saved.hidden; trk.gainDb = Number(saved.gainDb) || 0; trk.autoLevel = !!saved.autoLevel;
+        if (trk.isExtra) trk.offsetSec = Number(saved.offsetSec) || 0;
         trk.regions = Array.isArray(saved.regions) ? JSON.parse(JSON.stringify(saved.regions)) : [];
         if (Array.isArray(saved.clips) && saved.clips.length > 0) {
           trk.clips = JSON.parse(JSON.stringify(saved.clips));
@@ -4777,7 +4905,8 @@
             resolution: Number(state.visual.resolution || 2160),
             fps: Number(state.visual.multicamFps || 24),
             ceilingDb: Number(state.mastering.truePeakCeilingDb ?? -1.0),
-            cuts: state.cuts,
+            cuts: renderCuts(),
+            takeTrimIn: takeTrim().in, takeTrimOut: takeTrim().out,
             cameraCuts: state.cameraCuts,
             cameras: state.cameras.map(c => ({ id: c.id, filename: c.filename, offsetSec: c.offsetSec, trimIn: c.trimIn || 0, trimOut: c.trimOut || 0, hidden: !!c.hidden })),
             srt
@@ -5090,6 +5219,34 @@
     }
   }
 
+  function dataUrlToBlob(dataUrl) {
+    const m = /^data:([^;]+);base64,(.*)$/.exec(dataUrl || '');
+    if (!m) return null;
+    return new Blob([Uint8Array.fromBase64 ? Uint8Array.fromBase64(m[2]) : Uint8Array.from(atob(m[2]), c => c.charCodeAt(0))], { type: m[1] });
+  }
+  /** v6.2: what the Mac Helper needs to render exactly the trimmed take with speaker photos + B-roll inserts. */
+  function buildHelperRenderPlan() {
+    const isMulti = state.cameras.length > 0 && state.exportMode === 'multicam';
+    const segs = masterCache ? masterCache.segments : [];
+    const firstSrc = segs.length ? segs[0].sourceStart : 0;
+    const cam0 = isMulti ? state.cameras[0] : null;
+    const usePhotos = !isMulti && state.speakerPhotos.length > 0;
+    const photoCuts = usePhotos ? (state.photoCuts.length && state.speakerPhotos.length > 1 ? state.photoCuts : [{ start: 0, photoId: (speakerPhotoAt(0) || { photo: state.speakerPhotos[0] }).photo.id }]) : [];
+    const overlays = V.buildHelperOverlayPlan({ segments: segs, photoCuts, sourceDuration: state.duration, inserts: state.mediaInserts.filter(i => i.kind === 'image' ? !!i.dataUrl : !!insertAssets[i.id]) });
+    const t = takeTrim();
+    return {
+      resolution: Number(state.visual.resolution || 1080),
+      fps: Number(state.visual.multicamFps || 24),
+      ceilingDb: Number(state.mastering.truePeakCeilingDb ?? -1.0),
+      highPass80: false,
+      makeupDb: 0,
+      duration: masterCache ? Math.round(masterCache.duration * 1000) / 1000 : 0,
+      takeTrimIn: t.in, takeTrimOut: t.out,
+      // camera time that must appear at output 0 (take In point + camera sync offset)
+      videoStartSec: cam0 ? Math.round((firstSrc - (Number(cam0.offsetSec) || 0)) * 1000) / 1000 : 0,
+      overlays
+    };
+  }
   async function renderViaHelper() {
     if (!state.helper.connected) { $('helperModal').hidden = false; return; }
     rebuildMasterCache(true);
@@ -5103,24 +5260,29 @@
       const fd = new FormData();
       fd.append('audio', new Blob([wavBuf], { type: 'audio/wav' }), 'master.wav');
       if (state.cameras.length > 0 && state.exportMode === 'multicam' && state.cameras[0].blob) {
-        fd.append('video', state.cameras[0].blob, state.cameras[0].filename || 'cam.mp4');
+        const c0 = state.cameras[0];
+        fd.append('video', c0.originalBlob || c0.blob, c0.filename || 'cam.mp4');
       }
-      const srt = state.captions.burnIn ? L.exportSrt(state.captionCuesCache) : '';
-      fd.append('plan', JSON.stringify({
-        resolution: Number(state.visual.resolution || 1080),
-        fps: Number(state.visual.multicamFps || 24),
-        ceilingDb: Number(state.mastering.truePeakCeilingDb ?? -1.0),
-        highPass80: false,
-        makeupDb: 0,
-        srt
-      }));
+      const plan = buildHelperRenderPlan();
+      const refs = new Set(plan.overlays.map(o => o.ref));
+      for (const ref of refs) {
+        const ph = state.speakerPhotos.find(p => p.id === ref);
+        const ins = insertById(ref);
+        let blob = null, name = ref;
+        if (ph && ph.dataUrl) { blob = dataUrlToBlob(ph.dataUrl); name = ref + '.jpg'; }
+        else if (ins && ins.kind === 'image' && ins.dataUrl) { blob = dataUrlToBlob(ins.dataUrl); name = ref + '.jpg'; }
+        else if (ins && ins.kind === 'video' && insertAssets[ins.id] && insertAssets[ins.id].file) { blob = insertAssets[ins.id].file; name = ref + '.' + (V.extOf(ins.filename) || 'mp4'); }
+        if (blob) fd.append('media_' + ref, blob, name);
+      }
+      plan.srt = state.captions.burnIn ? L.exportSrt(state.captionCuesCache) : '';
+      fd.append('plan', JSON.stringify(plan));
       const r = await fetch(state.helper.url + '/api/render', { method: 'POST', headers: helperHeaders(false), body: fd });
       if (!r.ok) throw new Error('Helper render error ' + r.status);
       const blob = await r.blob();
       const safeName = exportBaseName();
       triggerDownload(blob, safeName + ' (Native).mp4');
       $('exportProgBar').value = 1;
-      $('exportProgText').textContent = 'Done! Downloaded native MP4.';
+      $('exportProgText').textContent = 'Done! Downloaded native MP4' + (V.isTrimmed(plan.takeTrimIn, plan.takeTrimOut, state.duration) ? ' (take ' + V.fmtTc(plan.takeTrimIn) + ' → ' + V.fmtTc(plan.takeTrimOut) + ')' : '') + '.';
       toast('Native Helper render complete!');
     } catch (err) {
       toast('Helper render failed: ' + err.message);
@@ -5133,7 +5295,7 @@
   // Phase 3: Interactive Dutch Transcript & Burned-In Captions
   // =========================================================================
   function refreshCaptionCues() {
-    const auto = L.buildCaptionCues(state.transcript.words, state.cuts, state.duration);
+    const auto = L.buildCaptionCues(state.transcript.words, renderCuts(), state.duration);
     if (Array.isArray(state.customCues) && state.customCues.length > 0) {
       state.captionCuesCache = state.customCues;
     } else {
@@ -5730,25 +5892,7 @@
   function applySmartLoadedText(text, filename) {
     const parsed = L.detectAndParseJsonOrTextFile(text, filename);
     if (parsed.kind === 'project') {
-      if (parsed.project.takes) {
-        if (isMultiTake()) {
-          const aid = restoreTakesFromProject(parsed.project);
-          toast('Loaded takes project "' + (parsed.project.title || filename) + '"');
-          activateTake(aid || state.takes[0].id, { force: true, skipCapture: true });
-        } else {
-          pendingTakesProject = parsed.project;
-          toast('Takes project queued — drop the original shoot folder to apply it');
-        }
-        return parsed;
-      }
-      if (state.tracks.length > 0) {
-        pushUndo();
-        applyLoadedProject(parsed.project);
-        toast('Loaded project "' + (parsed.project.title || filename) + '"');
-      } else {
-        pendingProjectSettings = parsed.project;
-        toast('Project queued — import audio file(s) to apply');
-      }
+      parsed.done = openProject(parsed.project, filename).catch(err => { console.error(err); toast('Project load failed: ' + err.message); });
       return parsed;
     }
     if (parsed.kind === 'preset') {
@@ -5937,6 +6081,15 @@
         if (proj.takes) activeId = restoreTakesFromProject(proj) || activeId;
         else note = ' (ignored an old single-take project file — it was saved before takes existed)';
       }
+      // v6.2: a single-take project (.json loaded first) goes onto the take whose audio files it was made from
+      if (!proj && pendingProjectSettings && !pendingProjectSettings.takes) {
+        const sp = pendingProjectSettings;
+        const names = new Set((sp.tracks || []).filter(t => !t.isExtra && t.sourceFile).map(t => V.normKey(t.sourceFile)));
+        let best = null, bestN = 0;
+        for (const t of state.takes) { const n = t.files.filter(d => names.has(V.normKey(d.name))).length; if (n > bestN) { bestN = n; best = t; } }
+        if (best) { best.saved = sp; activeId = best.id; note = ' — project applied to ' + best.label; }
+        pendingProjectSettings = null;
+      }
     } catch (err) { console.warn('Project in folder skipped', err); }
     await activateTake(activeId, { force: true, skipCapture: true, quiet: true });
     const camTxt = state.shoot.cameras.length ? ' · ' + state.shoot.cameras.length + ' camera' + (state.shoot.cameras.length === 1 ? '' : 's') : '';
@@ -6010,6 +6163,7 @@
         const s = JSON.parse(JSON.stringify(take.saved));
         // Episode-wide settings always follow the current session; edits/sync/captions are per take
         s.title = state.title; s.subtitle = state.subtitle; s.visual = Object.assign({}, state.visual); s.mastering = Object.assign({}, state.mastering);
+        if (state.speakerPhotos.length) s.speakerPhotos = JSON.parse(JSON.stringify(state.speakerPhotos)); // speaker pictures are episode-wide
         pendingProjectSettings = s;
       } else {
         pendingProjectSettings = null;
@@ -6018,8 +6172,10 @@
         state.transcript = { language: 'nl', words: [] };
         state.trSelection = null; state.customCues = null; state.selectedCueIdx = -1; state.captionCuesCache = [];
         state.diarization = { speakers: [], turns: [] };
+        state.photoCuts = []; state.mediaInserts = []; state.selectedInsertId = null;
       }
       await handleFiles(take.files.map(d => d.file), { take });
+      if (!take.saved && state.speakerPhotos.length > 1 && state.photoAuto !== false) regeneratePhotoCuts(true);
       state.activeTakeId = id;
       applyTakeCamSync(take);
       if (state.cameras.length > 0) { state.exportMode = 'multicam'; }
@@ -6154,6 +6310,7 @@
     if (proj.title && state.title === 'Untitled Episode') { state.title = proj.title; $('titleInput').value = proj.title; $('exportTitleInput').value = proj.title; }
     if (proj.visual) state.visual = Object.assign({}, state.visual, proj.visual);
     if (proj.mastering) state.mastering = Object.assign({}, state.mastering, proj.mastering);
+    if (Array.isArray(proj.speakerPhotos) && proj.speakerPhotos.length) state.speakerPhotos = JSON.parse(JSON.stringify(proj.speakerPhotos));
     return activeId;
   }
 
@@ -6330,16 +6487,24 @@
     return n;
   }
 
-  async function handleEpisodeBatch(rawFiles) {
+  async function handleEpisodeBatch(rawFiles, bopts) {
+    bopts = bopts || {};
     const files = Array.from(rawFiles || []);
     if (files.length === 0) return null;
+    poolAdd(files);
 
     if (files.length === 1 && /\.(json|srt|vtt)$/i.test(files[0].name)) {
       try {
-        applySmartLoadedText(await files[0].text(), files[0].name);
+        const parsed = applySmartLoadedText(await files[0].text(), files[0].name);
+        if (parsed && parsed.done) await parsed.done;
       } catch (err) {
         toast('Load failed: ' + err.message);
       }
+      return null;
+    }
+    // v6.2 Order B: a project is waiting for its media — any dropped / picked folder relinks it
+    if (!bopts.relink && (pendingProject || pendingTakesProject) && files.some(f => !/\.json$/i.test(f.name))) {
+      await relinkFromFiles(files);
       return null;
     }
 
@@ -6366,10 +6531,10 @@
       summary.push(cls.cameras.length + ' Camera' + (cls.cameras.length === 1 ? '' : 's'));
     }
 
-    if (cls.project) {
+    if (cls.project && !bopts.relink) {
       try {
         const proj = L.deserializeProject(await cls.project.text());
-        if (state.tracks.length > 0) applyLoadedProject(proj);
+        if (state.tracks.length > 0) { applyLoadedProject(proj); await hydrateProjectMedia(proj); }
         else pendingProjectSettings = proj;
         summary.push('Project');
       } catch (err) { toast('Project skipped: ' + err.message); }
@@ -6493,6 +6658,7 @@
   function renderVideoTracks() {
     const wrap = $('videoTracksContainer');
     if (!wrap) return;
+    afterCamOffsetChange();
     if (state.cameras.length === 0 || state.duration <= 0) {
       wrap.hidden = true;
       wrap.innerHTML = '';
@@ -6510,6 +6676,14 @@
       const titleRow = document.createElement('div');
       titleRow.className = 'trk-title-row';
       titleRow.innerHTML = '<span class="trk-dot" style="background:' + cam.color + '"></span><strong>V' + (idx + 1) + '</strong> <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + cam.name + '</span>';
+      if (cam.needsProxy) {
+        const wb = document.createElement('button'); wb.className = 'vt-badge warn'; wb.textContent = cam.proxyBusy ? '⏳' : '⚠ Codec';
+        wb.title = 'No picture: ' + codecHintFor(cam) + ' is not playable in the browser — click to convert a preview with the Mac Helper';
+        wb.onclick = e => { e.stopPropagation(); convertCamPreviewViaHelper(cam); };
+        titleRow.appendChild(wb);
+      }
+      const lt = linkedTrackOf(cam);
+      if (lt) { const lb = document.createElement('span'); lb.className = 'vt-badge link'; lb.textContent = '🔗 ' + lt.name; lb.title = 'Linked to audio track "' + lt.name + '"' + (lt.isExtra ? ' — moves with this video' : ' — used for Auto-Switch'); titleRow.appendChild(lb); }
 
       const ctrls = document.createElement('div');
       ctrls.className = 'trk-ctrls';
@@ -6627,18 +6801,27 @@
       }
 
       bar.onpointerdown = e => {
-        if (e.target !== bar) return;
+        if (e.target !== bar && !(e.target.classList && (e.target.classList.contains('vclip-label') || e.target.classList.contains('vclip-wave')))) return;
         e.stopPropagation();
         state.selectedClip = { kind: 'video', id: cam.id };
+        state.selectedCamId = cam.id;
         const startX = e.clientX, laneW = Math.max(100, lane.getBoundingClientRect().width), dragSpan = viewSpan();
         const origOff = cam.offsetSec;
         viewFreeze = getTimelineView();
         pushUndo();
+        const pxPerSec = laneW / Math.max(0.001, dragSpan);
+        // v6.2 magnetic 00:00 — within 16 px (≥ 0.04 s, ≤ 3 s) of the start the clip locks to 0.00 s; hold Alt to slide freely
+        const snapWin = L.clamp(16 / pxPerSec, 0.04, 3);
         const onMove = ev => {
           const dt = ((ev.clientX - startX) / laneW) * dragSpan;
-          cam.offsetSec = Math.round((origOff + dt) * 1000) / 1000;
+          let off = Math.round((origOff + dt) * 1000) / 1000;
+          let snapped = false;
+          if (!ev.altKey && Math.abs(off + tIn) <= snapWin) { off = -tIn; snapped = true; }
+          cam.offsetSec = Object.is(off, -0) ? 0 : off;
           cam.syncConfidence = 'Manual';
           bar.style.left = viewPct(cam.offsetSec + tIn) + '%';
+          bar.classList.toggle('snapped', snapped);
+          showSnapGuide(snapped);
           updateVLabel();
           updateMulticamMonitors(true);
         };
@@ -6646,6 +6829,9 @@
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
           viewFreeze = null;
+          bar.classList.remove('snapped');
+          if (Math.abs(cam.offsetSec + tIn) < 0.0005) flashSnapGuide(); else showSnapGuide(false);
+          afterCamOffsetChange();
           if (cam.syncMethod !== 'manual' && Math.abs(cam.offsetSec - origOff) > 0.0005) { cam.syncMethod = 'manual'; propagateCamSyncToTakes(); }
           renderCameraImportCards();
           renderMultiviewTiles();
@@ -7832,14 +8018,25 @@
     setTimeout(() => { window.addEventListener('pointerdown', closeClipContextMenu, { once: true }); }, 0);
   }
 
-  async function addExtraAudioTrack(files) {
+  async function addExtraAudioTrack(files, opts) {
+    opts = opts || {};
     const list = Array.from(files || []).filter(Boolean);
     if (list.length === 0) return;
-    setImportBusy(true, 'Adding audio track(s)…');
+    if (state.tracks.length === 0 && !opts.saved) { await handleFiles(list); return; }
+    poolAdd(list);
+    if (!opts.quiet) setImportBusy(true, 'Adding audio track(s)…');
     try {
+      const sr = state.sampleRate || 48000;
       for (const f of list) {
-        const d = await decodeSingleFile(f);
-        const targetFrames = Math.max(d.totalFrames, Math.round(state.duration * (state.sampleRate || d.sampleRate)));
+        const key = f.name + '|' + f.size + '|' + sr;
+        let d = extraDecodeCache.get(key);
+        if (!d) {
+          // v6.2 root-cause fix: decode at the SESSION rate and conform (MP4/MOV/M4A at 44.1 kHz in a 48 kHz session played 8.8% fast)
+          d = await decodeFileAtRate(f, sr);
+          extraDecodeCache.set(key, d);
+          if (extraDecodeCache.size > 4) extraDecodeCache.delete(extraDecodeCache.keys().next().value);
+        }
+        const targetFrames = Math.max(d.totalFrames, Math.round(state.duration * sr));
         const chs = d.channels.map(ch => {
           if (ch.length === targetFrames) return ch;
           const p = new Float32Array(targetFrames);
@@ -7847,28 +8044,38 @@
           return p;
         });
         const m = L.computeRmsAndPeakDb(chs[0]);
-        const id = L.uid('trk');
+        const sv = opts.saved || null;
+        const id = sv && sv.id && !state.tracks.some(t => t.id === sv.id) ? sv.id : L.uid('trk');
         const trk = {
-          id, name: f.name.replace(/\.[^.]+$/, ''), sourceFile: f.name, sourceChannel1Based: 1,
+          id, name: sv ? sv.name : f.name.replace(/\.[^.]+$/, ''), sourceFile: f.name, sourceSize: f.size, relativePath: V.relOf(f), sourceDuration: d.duration,
+          sourceChannel1Based: 1, isExtra: true, offsetSec: sv ? Number(sv.offsetSec) || 0 : 0, resampledFrom: d.resampledFrom || null,
           channelCount: chs.length, collapsedDualMono: false, isMainMix: false, isSilent: m.rmsDb < -70,
-          hidden: false, muted: false, solo: false, gainDb: 0, autoLevel: false,
+          hidden: sv ? !!sv.hidden : false, muted: sv ? !!sv.muted : false, solo: sv ? !!sv.solo : false, gainDb: sv ? Number(sv.gainDb) || 0 : 0, autoLevel: sv ? !!sv.autoLevel : false,
           rmsDb: Math.round(m.rmsDb * 10) / 10, peakDb: Math.round(m.peakDb * 10) / 10,
-          color: L.TRACK_COLORS[state.tracks.length % L.TRACK_COLORS.length], regions: [],
-          clips: [{ id: L.uid('clip'), start: 0, srcStart: 0, duration: d.duration, fadeIn: 0, fadeOut: 0, gainDb: 0 }]
+          color: (sv && sv.color) || L.TRACK_COLORS[state.tracks.length % L.TRACK_COLORS.length],
+          regions: sv && Array.isArray(sv.regions) ? JSON.parse(JSON.stringify(sv.regions)) : [],
+          clips: sv && Array.isArray(sv.clips) && sv.clips.length ? JSON.parse(JSON.stringify(sv.clips)) : [{ id: L.uid('clip'), start: 0, srcStart: 0, duration: d.duration, fadeIn: 0, fadeOut: 0, gainDb: 0 }]
         };
-        pushUndo();
+        if (!opts.saved) pushUndo();
         state.tracks.push(trk);
         state.buffers[id] = chs;
         state.peaksCache[id] = L.computeWaveformPeaks(chs, 2400);
-        if (d.duration > state.duration) state.duration = d.duration;
+        if (d.duration > state.duration && !opts.saved) state.duration = d.duration;
+        if (d.resampledFrom && !opts.quiet) toast(f.name + ': resampled ' + (d.resampledFrom / 1000).toFixed(1) + ' → ' + (sr / 1000).toFixed(1) + ' kHz so it plays at its natural speed');
       }
+      autoLinkByFilename();
       rebuildMasterCache(true);
-      renderTimeline();
-      setImportBusy(false);
-      toast('Added ' + list.length + ' audio track(s) to timeline!');
+      refreshAutoSwitchMicMap();
+      if (isStudioStep()) renderTimeline();
+      if (!opts.quiet) setImportBusy(false);
+      if (!opts.quiet) {
+        const linked = list.map(f => state.cameras.find(c => c.filename && V.normKey(c.filename) === V.normKey(f.name))).filter(Boolean);
+        toast('Added ' + list.length + ' audio track(s)' + (linked.length ? ' · 🔗 auto-linked to ' + linked.map(c => c.name).join(', ') : ' — link it to a video in the Inspector (🔗)'));
+      }
     } catch (err) {
-      setImportBusy(false);
+      if (!opts.quiet) setImportBusy(false);
       toast('Add audio track failed: ' + err.message);
+      if (opts.saved) throw err;
     }
   }
 
@@ -7882,10 +8089,1003 @@
     return ass;
   }
 
+
+  // =========================================================================
+  // v6.2 — Take In/Out trims, sample-rate conform, video↔audio links, .mov preview proxies, snap-to-00:00,
+  //         audio-only speaker photos + timed picture/video inserts, Max Hold, robust project save / relink
+  // =========================================================================
+  const filePool = [];            // every File seen this session (folders, picks, relinks) — used to relink saved projects
+  let pendingProject = null;      // deserialized project waiting for its media (Order B: .json first)
+  const insertAssets = {};        // insert id -> { el, kind, url }
+  const photoAssets = {};         // photo id -> HTMLImageElement
+  const extraDecodeCache = new Map();
+  function poolAdd(files) {
+    for (const f of (files || [])) { if (f && typeof f === 'object' && 'size' in f && !filePool.includes(f)) filePool.push(f); }
+    if (filePool.length > 6000) filePool.splice(0, filePool.length - 6000);
+  }
+
+  // ---------- 1. Take In / Out ----------
+  function takeTrim() { return V.clampTakeTrim(state.takeTrimIn, state.takeTrimOut, state.duration); }
+  /** User ripple cuts + take trim regions: what playback, browser export, captions and the Mac Helper all use. */
+  function renderCuts() { return V.effectiveCuts(state.cuts, state.duration, state.takeTrimIn, state.takeTrimOut).map(c => ({ id: c.id, start: c.start, end: c.end })); }
+  function outAt(src, cuts) { const k = L.computeKeptSegments(state.duration, cuts); return L.mapSourceToOutput(src, k.segments); }
+  function shiftOutputItems(delta) {
+    if (Math.abs(delta) < 0.0005) return;
+    for (const g of (state.graphics || [])) { if (!g.always) g.start = Math.max(0, Math.round((g.start + delta) * 100) / 100); }
+    if (Array.isArray(state.customCues)) {
+      state.customCues = state.customCues.map(q => Object.assign({}, q, { start: q.start + delta, end: q.end + delta })).filter(q => q.end > 0.05).map(q => Object.assign(q, { start: Math.max(0, q.start) }));
+    }
+  }
+  function setTakeTrim(tIn, tOut, opts) {
+    opts = opts || {};
+    if (state.duration <= 0) return takeTrim();
+    const prev = takeTrim();
+    const t = V.clampTakeTrim(tIn, tOut, state.duration);
+    if (Math.abs(t.in - prev.in) < 0.0005 && Math.abs(t.out - prev.out) < 0.0005) { renderTakeTrimUi(); return t; }
+    if (!opts.noUndo) pushUndo();
+    if (Math.abs(t.in - prev.in) > 0.0005) {
+      // keep OUTPUT-time items (G1 graphics, edited caption cues) glued to the same picture when the In point moves
+      const ref = Math.max(t.in, prev.in) + 0.001;
+      const before = outAt(ref, renderCuts());
+      state.takeTrimIn = t.in;
+      const after = outAt(ref, renderCuts());
+      shiftOutputItems(after - before);
+    }
+    state.takeTrimIn = t.in;
+    state.takeTrimOut = t.out >= state.duration - 0.0005 ? null : t.out;
+    if (state.playheadSrc < t.in - 0.0005 || state.playheadSrc > t.out + 0.0005) state.playheadSrc = t.in;
+    rebuildMasterCache(true);
+    renderTakeTrimUi();
+    drawAllPlayheads(); updateTimeDisplay();
+    updateMulticamMonitors(true);
+    if (!opts.light) { renderGraphicsLane(); renderCaptionLane(); }
+    return t;
+  }
+  function resetTakeTrim() { setTakeTrim(0, null); toast('Take length reset to the full recording'); }
+  function setTakeInAtPlayhead() { const t = setTakeTrim(state.playheadSrc, takeTrim().out); toast('Take In set at ' + V.fmtTc(t.in)); }
+  function setTakeOutAtPlayhead() { const t = setTakeTrim(takeTrim().in, state.playheadSrc); toast('Take Out set at ' + V.fmtTc(t.out)); }
+
+  function renderTakeTrimLayer(w) {
+    const layer = $('takeTrimLayer');
+    if (!layer) return;
+    if (state.duration <= 0) { layer.hidden = true; return; }
+    layer.hidden = false;
+    const t = takeTrim();
+    const xIn = srcTimeToX(t.in, w), xOut = srcTimeToX(t.out, w), x0 = srcTimeToX(0, w), x1 = srcTimeToX(state.duration, w);
+    const clampX = x => Math.max(-20, Math.min(w + 20, x));
+    const shL = layer.querySelector('.tt-shade.l'), shR = layer.querySelector('.tt-shade.r');
+    shL.style.left = clampX(x0) + 'px'; shL.style.width = Math.max(0, clampX(xIn) - clampX(x0)) + 'px';
+    shR.style.left = clampX(xOut) + 'px'; shR.style.width = Math.max(0, clampX(x1) - clampX(xOut)) + 'px';
+    const hIn = $('takeInHandle'), hOut = $('takeOutHandle');
+    hIn.style.left = clampX(xIn) + 'px'; hOut.style.left = clampX(xOut) + 'px';
+    hIn.title = 'Take In ' + V.fmtTc(t.in) + ' — drag to start later ([ sets it at the playhead)';
+    hOut.title = 'Take Out ' + V.fmtTc(t.out) + ' — drag to stop earlier (] sets it at the playhead)';
+    layer.classList.toggle('trimmed', V.isTrimmed(t.in, t.out, state.duration));
+    // full-height dim over all lanes
+    const shade = $('takeTrimShade');
+    if (shade) {
+      const head = getTrackHeadWidth();
+      shade.style.left = head + 'px'; shade.style.width = w + 'px';
+      const a = shade.querySelector('.tt-dim.l'), b = shade.querySelector('.tt-dim.r');
+      a.style.left = clampX(x0) + 'px'; a.style.width = Math.max(0, clampX(xIn) - clampX(x0)) + 'px';
+      b.style.left = clampX(xOut) + 'px'; b.style.width = Math.max(0, clampX(x1) - clampX(xOut)) + 'px';
+    }
+  }
+  function renderTakeTrimUi() {
+    const t = takeTrim();
+    const len = V.trimmedDuration(state.cuts, state.duration, t.in, t.out);
+    const trimmed = V.isTrimmed(t.in, t.out, state.duration);
+    for (const [inId, outId, lenId] of [['takeInInput', 'takeOutInput', 'takeLenLbl'], ['expTakeIn', 'expTakeOut', 'expTakeLen']]) {
+      const a = $(inId), b = $(outId), l = $(lenId);
+      if (a && document.activeElement !== a) a.value = V.fmtTc(t.in);
+      if (b && document.activeElement !== b) b.value = V.fmtTc(t.out);
+      if (l) l.textContent = L.fmtTime(len, true) + (trimmed && lenId !== 'takeLenLbl' ? ' (trimmed)' : '');
+    }
+    if ($('takeTrimBtn')) { $('takeTrimBtn').classList.toggle('trimmed', trimmed); $('takeTrimBtn').title = (trimmed ? 'Take ' + V.fmtTc(t.in) + ' → ' + V.fmtTc(t.out) + ' (trimmed) — ' : 'Take length — ') + 'click to set where this take starts and ends ([ / ] at the playhead, or drag the IN/OUT handles on the ruler)'; }
+    if ($('takeTrimResetBtn')) $('takeTrimResetBtn').disabled = !trimmed;
+    if ($('expTakeReset')) $('expTakeReset').disabled = !trimmed;
+    if ($('expTakeRangeNote')) $('expTakeRangeNote').textContent = trimmed ? ('Exports ' + V.fmtTc(t.in) + ' → ' + V.fmtTc(t.out) + ' only — the file starts exactly at Take In.') : 'Full recording (no take trim).';
+    renderTakeTrimLayer(getTimelinePixelWidth());
+  }
+  function oneFrame() { return 1 / (Number(state.visual && state.visual.multicamFps) || 25); }
+  function initTakeTrimUi() {
+    const bindTc = (inp, which) => {
+      if (!inp) return;
+      inp.onchange = () => {
+        const v = V.parseTimecode(inp.value);
+        if (!isFinite(v)) { toast('Use mm:ss.ss or seconds, e.g. 01:12.50'); renderTakeTrimUi(); return; }
+        const t = takeTrim();
+        if (which === 'in') setTakeTrim(v, t.out); else setTakeTrim(t.in, v);
+        inp.blur();
+      };
+      inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); inp.dispatchEvent(new Event('change')); } };
+    };
+    bindTc($('takeInInput'), 'in'); bindTc($('takeOutInput'), 'out');
+    bindTc($('expTakeIn'), 'in'); bindTc($('expTakeOut'), 'out');
+    if ($('takeSetInBtn')) $('takeSetInBtn').onclick = setTakeInAtPlayhead;
+    if ($('takeSetOutBtn')) $('takeSetOutBtn').onclick = setTakeOutAtPlayhead;
+    if ($('takeTrimResetBtn')) $('takeTrimResetBtn').onclick = resetTakeTrim;
+    if ($('expTakeReset')) $('expTakeReset').onclick = resetTakeTrim;
+    if ($('expTakeInNudgeM')) $('expTakeInNudgeM').onclick = () => { const t = takeTrim(); setTakeTrim(t.in - oneFrame(), t.out); };
+    if ($('expTakeInNudgeP')) $('expTakeInNudgeP').onclick = () => { const t = takeTrim(); setTakeTrim(t.in + oneFrame(), t.out); };
+    if ($('expTakeOutNudgeM')) $('expTakeOutNudgeM').onclick = () => { const t = takeTrim(); setTakeTrim(t.in, t.out - oneFrame()); };
+    if ($('expTakeOutNudgeP')) $('expTakeOutNudgeP').onclick = () => { const t = takeTrim(); setTakeTrim(t.in, t.out + oneFrame()); };
+    for (const [id, which] of [['takeInHandle', 'in'], ['takeOutHandle', 'out']]) {
+      const h = $(id);
+      if (!h) continue;
+      h.onpointerdown = e => {
+        e.preventDefault(); e.stopPropagation();
+        stopPlayback();
+        pushUndo();
+        h.classList.add('dragging');
+        const onMove = ev => {
+          let sec = L.clamp(TV.xToTime(getTimelineView(), clientXToLaneX(ev.clientX)), 0, state.duration);
+          if (!ev.altKey) {
+            const pxPerSec = getTimelinePixelWidth() / Math.max(0.001, viewSpan());
+            const win = 8 / pxPerSec;
+            for (const s of [0, state.duration, state.playheadSrc]) if (Math.abs(sec - s) <= win) sec = s;
+          }
+          const t = takeTrim();
+          if (which === 'in') setTakeTrim(sec, t.out, { noUndo: true, light: true });
+          else setTakeTrim(t.in, sec, { noUndo: true, light: true });
+        };
+        const onUp = () => {
+          h.classList.remove('dragging');
+          window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp);
+          renderTimeline(); renderTakeTrimUi();
+        };
+        window.addEventListener('pointermove', onMove); window.addEventListener('pointerup', onUp);
+      };
+    }
+  }
+
+  // ---------- 2. Sample-rate conform (sped-up MP4 audio fix) ----------
+  async function resampleChannelsTo(chs, srcSr, dstSr) {
+    if (!chs || !chs.length || srcSr === dstSr) return chs;
+    try {
+      const len = chs[0].length;
+      const frames = Math.max(1, Math.round(len * dstSr / srcSr));
+      const off = new OfflineAudioContext(chs.length, frames, dstSr);
+      const buf = off.createBuffer(chs.length, len, srcSr);
+      chs.forEach((c, i) => buf.copyToChannel(c, i));
+      const src = off.createBufferSource(); src.buffer = buf; src.connect(off.destination); src.start(0);
+      const out = await off.startRendering();
+      const res = [];
+      for (let i = 0; i < chs.length; i++) res.push(new Float32Array(out.getChannelData(i)));
+      return res;
+    } catch (err) {
+      console.warn('OfflineAudioContext resample failed, using JS resampler', err);
+      return V.resampleChannelsJs(chs, srcSr, dstSr);
+    }
+  }
+  /** Decode any audio / video file and return channels at exactly targetSr (never "as the sound card likes it"). */
+  async function decodeFileAtRate(file, targetSr) {
+    const d = await decodeSingleFile(file, targetSr);
+    return V.conformDecodedToRate(d, targetSr, resampleChannelsTo);
+  }
+
+  // ---------- 3. Video ↔ audio links ----------
+  function linkedTrackOf(cam) { return cam && cam.linkedAudioTrackId ? state.tracks.find(t => t.id === cam.linkedAudioTrackId) || null : null; }
+  function camLinkedTo(trackId) { return state.cameras.find(c => c.linkedAudioTrackId === trackId) || null; }
+  function shiftTrackClips(trk, delta) {
+    if (!trk || Math.abs(delta) < 0.0005) return;
+    const dur = trk.sourceDuration || (state.buffers[trk.id] && state.buffers[trk.id][0] ? state.buffers[trk.id][0].length / state.sampleRate : state.duration);
+    if (!Array.isArray(trk.clips) || !trk.clips.length) trk.clips = [{ id: L.uid('clip'), start: 0, srcStart: 0, duration: dur, fadeIn: 0, fadeOut: 0, gainDb: 0 }];
+    // clips may start before 00:00 (lossless: sliding back restores the head) — the mixer simply skips t < 0
+    for (const c of trk.clips) c.start = Math.round((Number(c.start) + delta) * 1000) / 1000;
+    for (const r of (trk.regions || [])) { r.start += delta; r.end += delta; }
+  }
+  /** Keeps every linked extra audio track (e.g. the MP4's own audio) locked to its camera offset. */
+  function reconcileLinkedAudio() {
+    let changed = false;
+    for (const cam of state.cameras) {
+      const trk = linkedTrackOf(cam);
+      if (!trk || !trk.isExtra) continue;
+      const delta = (Number(cam.offsetSec) || 0) - (Number(trk.offsetSec) || 0);
+      if (Math.abs(delta) > 0.0005) { shiftTrackClips(trk, delta); trk.offsetSec = Number(cam.offsetSec) || 0; changed = true; }
+    }
+    return changed;
+  }
+  let _linkRebuildTimer = null;
+  function afterCamOffsetChange() {
+    if (reconcileLinkedAudio()) {
+      clearTimeout(_linkRebuildTimer);
+      _linkRebuildTimer = setTimeout(() => { rebuildMasterCache(true); if (isStudioStep()) renderTimeline(); }, 40);
+    }
+  }
+  function linkCamToTrack(camId, trackId, opts) {
+    opts = opts || {};
+    const cam = state.cameras.find(c => c.id === camId);
+    if (!cam) return;
+    if (!opts.noUndo) pushUndo();
+    const prevTrk = linkedTrackOf(cam);
+    if (prevTrk && state.micToCam[prevTrk.id] === cam.id && !prevTrk.isExtra) { /* keep mapping: user may still want it */ }
+    for (const c of state.cameras) if (c !== cam && trackId && c.linkedAudioTrackId === trackId) c.linkedAudioTrackId = '';
+    cam.linkedAudioTrackId = trackId || '';
+    const trk = linkedTrackOf(cam);
+    if (trk) {
+      if (trk.isExtra) {
+        // the MP4's own audio shares the camera's clock: align it to the camera once, then keep it locked
+        if (opts.alignFromZero !== false && !opts.keepPosition) { trk.offsetSec = trk.offsetSec || 0; }
+        reconcileLinkedAudio();
+      }
+      if (opts.autoSwitch !== false && !trk.isExtra && !trk.isMainMix) state.micToCam[trk.id] = cam.id;
+      if (opts.autoSwitch === true) state.micToCam[trk.id] = cam.id;
+    }
+    rebuildMasterCache(true);
+    refreshAutoSwitchMicMap();
+    if (isStudioStep()) renderTimeline();
+    renderInspector(); renderCameraImportCards();
+    if (!opts.quiet) toast(trk ? ('🔗 ' + cam.name + ' linked to "' + trk.name + '"' + (trk.isExtra ? ' — moving the video now moves this audio too' : ' — used for Auto-Switch')) : ('Unlinked ' + cam.name));
+  }
+  function autoLinkByFilename() {
+    for (const trk of state.tracks) {
+      if (!trk.isExtra || !trk.sourceFile || camLinkedTo(trk.id)) continue;
+      const cam = state.cameras.find(c => !c.linkedAudioTrackId && c.filename && V.normKey(c.filename) === V.normKey(trk.sourceFile));
+      if (cam) { cam.linkedAudioTrackId = trk.id; reconcileLinkedAudio(); }
+    }
+  }
+  function buildLinkSelect(cam, cls) {
+    const sel = document.createElement('select');
+    sel.className = cls || 'link-sel';
+    sel.title = 'Link this video to its audio track: sliding / snapping the video moves a linked imported track with it';
+    sel.innerHTML = '<option value="">🔗 Link to audio track…</option>';
+    for (const t of state.tracks) {
+      if (t.hidden && !t.isExtra) continue;
+      const o = document.createElement('option');
+      o.value = t.id; o.textContent = (t.isExtra ? '⇄ ' : '') + t.name + (t.isMainMix ? ' (Main Mix)' : t.isExtra ? ' (imported)' : '');
+      sel.appendChild(o);
+    }
+    sel.value = cam.linkedAudioTrackId || '';
+    sel.onchange = () => { linkCamToTrack(cam.id, sel.value); if (_nudgeCamId === cam.id && $('camNudgePopover') && !$('camNudgePopover').hidden) renderCnpLink(cam); };
+    return sel;
+  }
+
+  // ---------- 4. Snap video to 00:00 ----------
+  function snapCamToZero(camId) {
+    const cam = state.cameras.find(c => c.id === camId) || state.cameras.find(c => c.id === state.selectedCamId) || state.cameras[0];
+    if (!cam) return;
+    pushUndo();
+    cam.offsetSec = -Math.round((Number(cam.trimIn) || 0) * 1000) / 1000;
+    if (Object.is(cam.offsetSec, -0)) cam.offsetSec = 0;
+    cam.syncConfidence = 'Manual'; cam.syncMethod = 'manual';
+    propagateCamSyncToTakes();
+    afterCamOffsetChange();
+    renderCameraImportCards();
+    if (isStudioStep()) { renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); renderInspector(); }
+    if ($('cnpVal') && _nudgeCamId === cam.id) $('cnpVal').textContent = (cam.offsetSec >= 0 ? '+' : '') + cam.offsetSec.toFixed(2) + ' s';
+    flashSnapGuide();
+    toast(cam.name + ' snapped to 00:00.00');
+  }
+  function showSnapGuide(on) {
+    let g = $('tlSnapGuide');
+    const stage = $('tlCanvasStage');
+    if (!g && stage) { g = document.createElement('div'); g.id = 'tlSnapGuide'; g.className = 'tl-snap-guide'; g.innerHTML = '<span>00:00</span>'; stage.appendChild(g); }
+    if (!g) return;
+    g.hidden = !on;
+    if (on) g.style.left = (getTrackHeadWidth() + srcTimeToX(0, getTimelinePixelWidth())) + 'px';
+  }
+  function flashSnapGuide() { showSnapGuide(true); clearTimeout(flashSnapGuide._t); flashSnapGuide._t = setTimeout(() => showSnapGuide(false), 700); }
+
+  // ---------- 5. .mov / ProRes / HEVC preview proxies ----------
+  function codecHintFor(cam) {
+    const c = cam.probe && cam.probe.video && cam.probe.video.codec ? String(cam.probe.video.codec) : '';
+    if (/^ap|prores/i.test(c)) return 'Apple ProRes';
+    if (/hvc|hev|hevc/i.test(c)) return 'HEVC / H.265';
+    if (c) return c.toUpperCase();
+    return /\.mov$/i.test(cam.filename || '') ? 'ProRes / 10-bit / HEVC' : 'this codec';
+  }
+  async function convertCamPreviewViaHelper(cam) {
+    if (!cam || !cam.blob) return false;
+    if (!state.helper.connected) await checkHelperHealth(true);
+    if (!state.helper.connected) { $('helperModal').hidden = false; toast('Start the Mac Helper, then click “Convert Preview” again'); return false; }
+    cam.proxyBusy = true; renderCodecBanners(); renderVideoTracks();
+    setImportBusy(true, 'Converting ' + cam.filename + ' to a browser-playable H.264 preview via Mac Helper…');
+    try {
+      const fd = new FormData();
+      fd.append('file', cam.originalBlob || cam.blob, cam.filename || 'clip.mov');
+      const r = await fetch(state.helper.url + '/api/proxy', { method: 'POST', headers: helperHeaders(false), body: fd });
+      if (!r.ok) throw new Error('Helper proxy error ' + r.status);
+      const proxyBlob = await r.blob();
+      if (!cam.originalBlob) cam.originalBlob = cam.blob;
+      try { URL.revokeObjectURL(cam.url); } catch {}
+      cam.blob = proxyBlob; cam.url = URL.createObjectURL(proxyBlob);
+      cam.videoEl.src = cam.url;
+      await new Promise(res => { cam.videoEl.onloadeddata = res; cam.videoEl.onerror = res; setTimeout(res, 8000); });
+      if (cam.videoEl.videoWidth > 0) {
+        cam.width = cam.videoEl.videoWidth; cam.height = cam.videoEl.videoHeight;
+        if (!(cam.duration > 0) && isFinite(cam.videoEl.duration)) cam.duration = cam.videoEl.duration;
+        cam.needsProxy = false; cam.proxied = true;
+        await seekVideo(cam.videoEl, Math.min(0.5, (cam.videoEl.duration || 1) * 0.2));
+        const tc = document.createElement('canvas'); tc.width = 320; tc.height = 180;
+        const tctx = tc.getContext('2d'); drawVideoFit(tctx, cam.videoEl, 320, 180, 'cover'); cam.thumbUrl = tc.toDataURL('image/jpeg', 0.8);
+        toast('✓ ' + cam.filename + ' now has a playable H.264 preview (the original stays untouched for export)');
+      } else throw new Error('preview still not decodable');
+      return true;
+    } catch (err) {
+      toast('Preview conversion failed: ' + err.message);
+      return false;
+    } finally {
+      cam.proxyBusy = false;
+      setImportBusy(false);
+      renderCodecBanners(); renderCameraImportCards();
+      if (isStudioStep()) { renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); }
+    }
+  }
+  async function handleUndecodableCamera(cam) {
+    if (!cam || !cam.needsProxy) return;
+    renderCodecBanners();
+    try { if (!state.helper.connected) await checkHelperHealth(true); } catch {}
+    if (state.helper.connected) await convertCamPreviewViaHelper(cam);
+  }
+  function renderCodecBanners() {
+    const host = $('v62Banners'); if (!host) return;
+    for (const el of Array.from(host.querySelectorAll('.codec-banner'))) el.remove();
+    for (const cam of state.cameras.filter(c => c.needsProxy)) {
+      const b = document.createElement('div');
+      b.className = 'v62-banner codec-banner warn'; b.dataset.camId = cam.id;
+      b.innerHTML = '<span class="v62-ico">⚠</span><div class="v62-msg"><strong></strong><span class="muted"></span></div>';
+      b.querySelector('strong').textContent = cam.filename + ' shows no picture in the browser';
+      b.querySelector('.muted').textContent = 'It uses ' + codecHintFor(cam) + ', which Chrome can\'t display (audio and sync still work). Convert a light H.264 preview with the Mac Helper — your original file is still used for the native export.';
+      const btn = document.createElement('button');
+      btn.className = 'btn-primary btn-xs codec-convert-btn';
+      btn.textContent = cam.proxyBusy ? 'Converting…' : (state.helper.connected ? 'Convert Preview via Mac Helper' : 'Connect Mac Helper to Convert Preview');
+      btn.disabled = !!cam.proxyBusy;
+      btn.onclick = () => convertCamPreviewViaHelper(cam);
+      const x = document.createElement('button'); x.className = 'btn-ghost btn-xs'; x.textContent = '✕'; x.title = 'Hide';
+      x.onclick = () => b.remove();
+      b.append(btn, x);
+      host.appendChild(b);
+    }
+  }
+
+  // ---------- 6. Speaker photos (audio-only) ----------
+  function imageFileToDataUrl(file, maxPx, quality) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const s = Math.min(1, maxPx / Math.max(img.naturalWidth, img.naturalHeight));
+        const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(img.naturalWidth * s)); c.height = Math.max(1, Math.round(img.naturalHeight * s));
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        resolve(c.toDataURL('image/jpeg', quality || 0.86));
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Not a readable picture: ' + file.name)); };
+      img.src = url;
+    });
+  }
+  function dataUrlToImage(dataUrl) {
+    return new Promise(resolve => { const img = new Image(); img.onload = () => resolve(img); img.onerror = () => resolve(null); img.src = dataUrl; });
+  }
+  async function ensurePhotoAssets() {
+    for (const p of state.speakerPhotos) if (!photoAssets[p.id] && p.dataUrl) photoAssets[p.id] = await dataUrlToImage(p.dataUrl);
+  }
+  function micTracksForPhotos() { return state.tracks.filter(t => !t.hidden && !t.isMainMix && !t.isSilent); }
+  async function addSpeakerPhotos(files) {
+    const list = Array.from(files || []).filter(f => f && (/^image\//.test(f.type) || /\.(png|jpe?g|webp|gif|heic)$/i.test(f.name)));
+    if (!list.length) return;
+    poolAdd(list);
+    const mics = micTracksForPhotos();
+    for (const f of list) {
+      try {
+        const dataUrl = await imageFileToDataUrl(f, 1600, 0.86);
+        const id = L.uid('ph');
+        const used = new Set(state.speakerPhotos.map(p => p.trackId).filter(Boolean));
+        // best guess: photo name contains the mic/track name, else the next unassigned mic
+        const base = f.name.replace(/\.[^.]+$/, '');
+        const byName = mics.find(t => !used.has(t.id) && (V.normKey(t.name).includes(V.normKey(base)) || V.normKey(base).includes(V.normKey(t.name))));
+        const next = byName || mics.find(t => !used.has(t.id));
+        state.speakerPhotos.push({ id, name: base.slice(0, 40), trackId: next ? next.id : '', filename: f.name, size: f.size, relativePath: V.relOf(f), dataUrl });
+        photoAssets[id] = await dataUrlToImage(dataUrl);
+      } catch (err) { toast(err.message); }
+    }
+    pushUndo();
+    if (state.photoAuto !== false) regeneratePhotoCuts(true);
+    afterVisualsChanged();
+    toast('Added ' + list.length + ' speaker photo' + (list.length === 1 ? '' : 's') + ' — the picture follows whoever is talking');
+  }
+  function regeneratePhotoCuts(quiet) {
+    const photos = state.speakerPhotos.filter(p => photoAssets[p.id]);
+    if (photos.length <= 1) { state.photoCuts = []; renderPhotoLane(); return []; }
+    state.photoCuts = V.buildPhotoCuts(L, state.tracks, state.buffers, { sampleRate: state.sampleRate, duration: state.duration }, photos, {
+      minHoldSec: Math.min(2.5, Number(state.autoSwitch.minHoldSec) || 1.5), thresholdDb: state.autoSwitch.thresholdDb, maxHoldSec: state.autoSwitch.maxHoldSec || 0
+    });
+    state.photoAuto = true;
+    renderPhotoLane();
+    if (!quiet) toast('Speaker photos follow the mics: ' + state.photoCuts.length + ' switch' + (state.photoCuts.length === 1 ? '' : 'es'));
+    return state.photoCuts;
+  }
+  function speakerPhotoAt(srcT) {
+    const ph = state.speakerPhotos.filter(p => photoAssets[p.id] && photoAssets[p.id].naturalWidth > 0);
+    if (!ph.length) return null;
+    const fallback = ph.find(p => !p.trackId) || ph[0];
+    if (ph.length === 1 || !state.photoCuts.length) return { photo: fallback, img: photoAssets[fallback.id] };
+    const id = V.photoAt(state.photoCuts, srcT, fallback.id);
+    const p = ph.find(x => x.id === id) || fallback;
+    return { photo: p, img: photoAssets[p.id] };
+  }
+  function removeSpeakerPhoto(id) {
+    pushUndo();
+    state.speakerPhotos = state.speakerPhotos.filter(p => p.id !== id);
+    delete photoAssets[id];
+    state.photoCuts = state.photoCuts.filter(c => c.photoId !== id);
+    if (state.photoAuto !== false) regeneratePhotoCuts(true);
+    afterVisualsChanged();
+  }
+
+  // ---------- 7. Timed picture / video inserts (B-roll) ----------
+  function insertById(id) { return state.mediaInserts.find(i => i.id === id) || null; }
+  async function attachInsertFile(ins, file) {
+    if (!file) return false;
+    if (ins.kind === 'video') {
+      const url = URL.createObjectURL(file);
+      const v = document.createElement('video');
+      v.src = url; v.muted = true; v.playsInline = true; v.preload = 'auto';
+      await new Promise(res => { v.onloadeddata = res; v.onerror = res; setTimeout(res, 6000); });
+      v.addEventListener('seeked', () => { if (!state.playing && isStudioStep()) updateMulticamMonitors(false); });
+      insertAssets[ins.id] = { el: v, kind: 'video', url, file, ok: v.videoWidth > 0 };
+      if (!(ins.srcDuration > 0) && isFinite(v.duration)) ins.srcDuration = Math.round(v.duration * 1000) / 1000;
+      if (!ins.filename) ins.filename = file.name;
+      ins.size = file.size; ins.relativePath = V.relOf(file);
+      return true;
+    }
+    if (!ins.dataUrl) ins.dataUrl = await imageFileToDataUrl(file, 1920, 0.88);
+    const img = await dataUrlToImage(ins.dataUrl);
+    insertAssets[ins.id] = { el: img, kind: 'image', ok: !!img };
+    return true;
+  }
+  async function ensureInsertAssets() {
+    for (const ins of state.mediaInserts) {
+      if (insertAssets[ins.id]) continue;
+      if (ins.kind === 'image' && ins.dataUrl) { const img = await dataUrlToImage(ins.dataUrl); insertAssets[ins.id] = { el: img, kind: 'image', ok: !!img }; }
+      else if (ins.kind === 'video') { const f = V.findFileFor({ name: ins.filename, relativePath: ins.relativePath, size: ins.size }, filePool); if (f) await attachInsertFile(ins, f); }
+    }
+  }
+  async function addMediaInserts(files, opts) {
+    opts = opts || {};
+    const list = Array.from(files || []).filter(Boolean);
+    if (!list.length) return [];
+    poolAdd(list);
+    pushUndo();
+    let at = opts.start != null ? Number(opts.start) : (state.playheadSrc || 0);
+    const added = [];
+    for (const f of list) {
+      const isVideo = /^video\//.test(f.type) || /\.(mp4|mov|m4v|webm)$/i.test(f.name);
+      const ins = V.sanitizeInsert({ id: L.uid('ins'), name: f.name.replace(/\.[^.]+$/, '').slice(0, 40), kind: isVideo ? 'video' : 'image', filename: f.name, size: f.size, relativePath: V.relOf(f), start: at, duration: isVideo ? 6 : 5, layout: opts.layout || 'full', fade: 'smooth', fadeSec: 0.4 });
+      try {
+        await attachInsertFile(ins, f);
+        if (isVideo && ins.srcDuration > 0) ins.duration = Math.max(0.5, Math.min(ins.srcDuration, 30));
+        if (ins.start + ins.duration > state.duration) ins.start = Math.max(0, state.duration - ins.duration);
+        state.mediaInserts.push(ins);
+        added.push(ins);
+        at = ins.start + ins.duration;
+      } catch (err) { toast('Insert skipped: ' + err.message); }
+    }
+    state.selectedInsertId = added.length ? added[added.length - 1].id : state.selectedInsertId;
+    afterVisualsChanged();
+    if (added.length) toast('Added ' + added.length + ' insert' + (added.length === 1 ? '' : 's') + ' on B1 at ' + V.fmtTc(added[0].start) + ' — set Start, Duration, Layout and Fade in Media Inserts');
+    return added;
+  }
+  function removeInsert(id) {
+    pushUndo();
+    state.mediaInserts = state.mediaInserts.filter(i => i.id !== id);
+    const a = insertAssets[id]; if (a && a.url) { try { a.el.pause(); URL.revokeObjectURL(a.url); } catch {} }
+    delete insertAssets[id];
+    if (state.selectedInsertId === id) state.selectedInsertId = null;
+    afterVisualsChanged();
+  }
+  function drawMediaFit(ctx, el, x, y, w, h, mode) {
+    const iw = el.videoWidth || el.naturalWidth || 0, ih = el.videoHeight || el.naturalHeight || 0;
+    if (!iw || !ih) return false;
+    const s = mode === 'fit' ? Math.min(w / iw, h / ih) : Math.max(w / iw, h / ih);
+    const dw = iw * s, dh = ih * s;
+    ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+    ctx.drawImage(el, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+    ctx.restore();
+    return true;
+  }
+  function drawInsertsOnCtx(ctx, W, H, srcT) {
+    const act = V.activeInsertsAt(state.mediaInserts, srcT);
+    for (const ins of act) {
+      const a = insertAssets[ins.id];
+      if (!a || !a.el) continue;
+      const alpha = V.insertAlpha(ins, srcT);
+      const r = V.insertRect(ins.layout, W, H);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (ins.layout !== 'full') {
+        ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = Math.round(W * 0.012);
+        ctx.fillStyle = '#000'; ctx.fillRect(r.x, r.y, r.w, r.h);
+        ctx.shadowBlur = 0;
+      } else { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); }
+      drawMediaFit(ctx, a.el, r.x, r.y, r.w, r.h, ins.layout === 'full' && a.kind === 'image' ? 'fit' : 'cover');
+      if (ins.layout !== 'full') { ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = Math.max(2, Math.round(W * 0.002)); ctx.strokeRect(r.x, r.y, r.w, r.h); }
+      ctx.restore();
+    }
+  }
+  /** Keeps B-roll <video> elements in step with the playhead (preview) — export seeks explicitly. */
+  function syncInsertVideos(srcT, forceSeek) {
+    for (const ins of state.mediaInserts) {
+      if (ins.kind !== 'video') continue;
+      const a = insertAssets[ins.id]; if (!a || !a.el) continue;
+      const v = a.el;
+      const active = srcT >= ins.start - 0.3 && srcT < ins.start + ins.duration;
+      const target = L.clamp((ins.srcIn || 0) + (srcT - ins.start), 0, Math.max(0, (v.duration || 0) - 0.03));
+      if (state.playing && active && srcT >= ins.start) {
+        if (v.paused) { try { v.currentTime = target; } catch {} v.playbackRate = state.playbackRate; v.play().catch(() => {}); }
+        else if (Math.abs(v.currentTime - target) > 0.25) { try { v.currentTime = target; } catch {} }
+      } else {
+        if (!v.paused) v.pause();
+        if ((forceSeek || active) && Math.abs(v.currentTime - target) > 0.04 && !v.seeking) { try { v.currentTime = target; } catch {} }
+      }
+    }
+  }
+  async function seekInsertVideosForExport(srcT) {
+    const jobs = [];
+    for (const ins of V.activeInsertsAt(state.mediaInserts, srcT)) {
+      const a = insertAssets[ins.id];
+      if (ins.kind === 'video' && a && a.el) jobs.push(seekVideo(a.el, (ins.srcIn || 0) + (srcT - ins.start)));
+    }
+    if (jobs.length) await Promise.all(jobs);
+  }
+  function hasAudioOnlyVisuals() { return state.cameras.length === 0 && (state.speakerPhotos.length > 0 || state.mediaInserts.length > 0); }
+  function updateAudioOnlyMonitor() {
+    const panel = $('multicamPanel');
+    const show = hasAudioOnlyVisuals();
+    if (panel) panel.hidden = !show;
+    if ($('audioOnlyMonitorHint')) $('audioOnlyMonitorHint').hidden = show;
+    syncInsertVideos(state.playheadSrc, !state.playing);
+    if (show) {
+      const cv = $('pgmCanvas');
+      if (cv) {
+        const outT = masterCache ? (L.mapSourceToOutput(state.playheadSrc, masterCache.segments) || 0) : state.playheadSrc;
+        drawExportCardFrame(cv.getContext('2d'), cv.width, cv.height, outT);
+        const sp = speakerPhotoAt(state.playheadSrc);
+        if ($('pgmBadge')) $('pgmBadge').textContent = 'PGM · ' + (sp ? sp.photo.name : 'Audio Card');
+      }
+    }
+    drawFsPreview();
+  }
+  function afterVisualsChanged() {
+    ensurePhotoAssets().then(() => { renderMediaPanel(); renderPhotoLane(); renderInsertLane(); updateMulticamMonitors(true); if (state.step === 'export') { syncExportModeUI(); renderExportPreview(); } });
+  }
+
+  function renderMediaPanel() {
+    const host = $('speakerPhotoList');
+    if (host) {
+      host.innerHTML = '';
+      const mics = micTracksForPhotos();
+      if (!state.speakerPhotos.length) {
+        const e = document.createElement('div'); e.className = 'gfx-empty'; e.textContent = 'Audio-only episode? Add one picture per speaker — the picture switches to whoever is talking (multitrack mics), with a Wide / Fallback picture for crosstalk and pauses.';
+        host.appendChild(e);
+      }
+      for (const p of state.speakerPhotos) {
+        const row = document.createElement('div'); row.className = 'media-row'; row.dataset.photoId = p.id;
+        const th = document.createElement('img'); th.className = 'media-thumb'; th.src = p.dataUrl || ''; th.alt = '';
+        const name = document.createElement('input'); name.type = 'text'; name.className = 'media-name'; name.value = p.name; name.setAttribute('aria-label', 'Photo name');
+        name.onchange = () => { p.name = name.value.trim() || p.name; renderPhotoLane(); };
+        const sel = document.createElement('select'); sel.className = 'media-speaker-sel'; sel.setAttribute('aria-label', 'Speaker / mic track');
+        sel.innerHTML = '<option value="">Wide / Fallback</option>' + mics.map(t => '<option value="' + t.id + '">🎙 ' + t.name.replace(/[<&>"]/g, '') + '</option>').join('');
+        sel.value = p.trackId || '';
+        sel.onchange = () => { pushUndo(); p.trackId = sel.value; if (state.photoAuto !== false) regeneratePhotoCuts(true); afterVisualsChanged(); };
+        const rm = document.createElement('button'); rm.className = 'btn-ghost btn-xs danger'; rm.textContent = '✕'; rm.title = 'Remove photo';
+        rm.onclick = () => removeSpeakerPhoto(p.id);
+        row.append(th, name, sel, rm);
+        host.appendChild(row);
+      }
+      if ($('photoAutoBtn')) $('photoAutoBtn').disabled = state.speakerPhotos.length < 2;
+      if ($('photoCountLbl')) $('photoCountLbl').textContent = state.speakerPhotos.length ? '(' + state.speakerPhotos.length + ')' : '';
+    }
+    const ih = $('insertList');
+    if (ih) {
+      ih.innerHTML = '';
+      if (!state.mediaInserts.length) {
+        const e = document.createElement('div'); e.className = 'gfx-empty'; e.textContent = 'Show what the podcasters talk about: add pictures (.png/.jpg/.webp) or video clips (.mp4/.mov). Each insert gets a pill on the B1 lane — drag to move, drag the edges to change the duration.';
+        ih.appendChild(e);
+      }
+      for (const ins of state.mediaInserts) {
+        const row = document.createElement('div'); row.className = 'media-row insert-row' + (ins.id === state.selectedInsertId ? ' selected' : ''); row.dataset.insertId = ins.id;
+        const a = insertAssets[ins.id];
+        const th = document.createElement('div'); th.className = 'media-thumb ' + ins.kind;
+        if (ins.kind === 'image' && ins.dataUrl) th.style.backgroundImage = 'url("' + ins.dataUrl + '")';
+        else th.textContent = a ? '🎞' : '⚠';
+        if (ins.kind === 'video' && !a) th.title = 'Video file not linked — use Relink Media';
+        const nm = document.createElement('span'); nm.className = 'media-name-lbl'; nm.textContent = ins.name;
+        const mkNum = (lbl, val, cls, on) => {
+          const w = document.createElement('label'); w.className = 'media-field ' + cls;
+          const s = document.createElement('span'); s.className = 'muted'; s.textContent = lbl;
+          const i = document.createElement('input'); i.type = 'text'; i.value = val; i.className = 'mono';
+          i.onchange = () => on(i.value); w.append(s, i); return w;
+        };
+        const fStart = mkNum('Start', V.fmtTc(ins.start), 'ins-start', v => { const t = V.parseTimecode(v); if (isFinite(t)) { pushUndo(); ins.start = Math.max(0, Math.min(state.duration - 0.2, t)); afterVisualsChanged(); } });
+        const fDur = mkNum('Dur (s)', ins.duration.toFixed(1), 'ins-dur', v => { const t = Number(String(v).replace(',', '.')); if (t > 0) { pushUndo(); ins.duration = Math.max(0.2, Math.min(t, ins.kind === 'video' && ins.srcDuration > 0 ? ins.srcDuration - (ins.srcIn || 0) : 3600)); afterVisualsChanged(); } });
+        const lay = document.createElement('select'); lay.className = 'ins-layout'; lay.setAttribute('aria-label', 'Insert layout');
+        lay.innerHTML = Object.entries(V.INSERT_LAYOUTS).map(([k, v]) => '<option value="' + k + '">' + v + '</option>').join('');
+        lay.value = ins.layout; lay.onchange = () => { pushUndo(); ins.layout = lay.value; afterVisualsChanged(); };
+        const fade = document.createElement('select'); fade.className = 'ins-fade'; fade.setAttribute('aria-label', 'Insert transition');
+        fade.innerHTML = '<option value="smooth">Smooth fade</option><option value="cut">Hard cut</option>';
+        fade.value = ins.fade; fade.onchange = () => { pushUndo(); ins.fade = fade.value; afterVisualsChanged(); };
+        const go = document.createElement('button'); go.className = 'btn-ghost btn-xs'; go.textContent = '⏵'; go.title = 'Jump to this insert';
+        go.onclick = () => { state.selectedInsertId = ins.id; state.playheadSrc = Math.min(state.duration, ins.start + Math.min(0.6, ins.duration / 2)); drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); renderMediaPanel(); renderInsertLane(); };
+        const rm = document.createElement('button'); rm.className = 'btn-ghost btn-xs danger'; rm.textContent = '✕'; rm.title = 'Remove insert';
+        rm.onclick = () => removeInsert(ins.id);
+        row.onclick = e => { if (e.target.closest('input,select,button')) return; state.selectedInsertId = ins.id; renderMediaPanel(); renderInsertLane(); };
+        row.append(th, nm, fStart, fDur, lay, fade, go, rm);
+        ih.appendChild(row);
+      }
+      if ($('insertCountLbl')) $('insertCountLbl').textContent = state.mediaInserts.length ? '(' + state.mediaInserts.length + ')' : '';
+    }
+    if ($('expVisualsNote')) {
+      const n1 = state.speakerPhotos.length, n2 = state.mediaInserts.length;
+      $('expVisualsNote').textContent = (n1 ? n1 + ' speaker photo' + (n1 === 1 ? '' : 's') + (n1 > 1 ? ' (switch with the speaker)' : '') : 'No speaker photos') + ' · ' + (n2 ? n2 + ' picture/video insert' + (n2 === 1 ? '' : 's') : 'no inserts');
+    }
+  }
+  function renderPhotoLane() {
+    const row = $('photoLaneRow'), track = $('photoLaneTrack');
+    if (!row || !track) return;
+    const show = state.duration > 0 && state.cameras.length === 0 && state.speakerPhotos.length > 0;
+    row.hidden = !show;
+    track.innerHTML = '';
+    if (!show) return;
+    const ph = state.speakerPhotos;
+    const segs = state.photoCuts.length ? V.photoSegments(state.photoCuts, state.duration) : [{ start: 0, end: state.duration, photoId: (ph.find(p => !p.trackId) || ph[0]).id }];
+    for (const s of segs) {
+      const p = ph.find(x => x.id === s.photoId);
+      const el = document.createElement('div');
+      el.className = 'p1-seg' + (p && !p.trackId ? ' wide' : '');
+      el.style.left = viewPct(s.start) + '%';
+      el.style.width = Math.max(0.15, ((s.end - s.start) / viewSpan()) * 100) + '%';
+      el.dataset.photoId = s.photoId;
+      el.title = (p ? p.name : '?') + ' · ' + V.fmtTc(s.start) + ' → ' + V.fmtTc(s.end) + ' — click to choose another picture for this stretch';
+      if (p && p.dataUrl) { const th = document.createElement('img'); th.src = p.dataUrl; th.alt = ''; el.appendChild(th); }
+      const lb = document.createElement('span'); lb.textContent = p ? p.name : '?'; el.appendChild(lb);
+      el.onclick = e => { e.stopPropagation(); openPhotoSegMenu(s, e.clientX, e.clientY); };
+      track.appendChild(el);
+    }
+  }
+  function openPhotoSegMenu(seg, x, y) {
+    document.querySelectorAll('.p1-menu').forEach(m => m.remove());
+    const m = document.createElement('div'); m.className = 'ctx-menu p1-menu'; m.setAttribute('role', 'menu');
+    m.style.left = Math.min(window.innerWidth - 220, x) + 'px'; m.style.top = Math.min(window.innerHeight - 220, y + 6) + 'px';
+    for (const p of state.speakerPhotos) {
+      const b = document.createElement('button'); b.textContent = (p.id === seg.photoId ? '✓ ' : '') + p.name + (p.trackId ? '' : ' (Wide)');
+      b.onclick = () => { m.remove(); overridePhotoSegment(seg, p.id); };
+      m.appendChild(b);
+    }
+    document.body.appendChild(m);
+    setTimeout(() => window.addEventListener('pointerdown', ev => { if (!m.contains(ev.target)) m.remove(); }, { once: true }), 0);
+  }
+  function overridePhotoSegment(seg, photoId) {
+    pushUndo();
+    const segs = state.photoCuts.length ? V.photoSegments(state.photoCuts, state.duration) : [{ start: 0, end: state.duration, photoId }];
+    const next = segs.map(s => (Math.abs(s.start - seg.start) < 0.001 ? Object.assign({}, s, { photoId }) : s));
+    const cuts = [];
+    for (const s of next) { const p = cuts[cuts.length - 1]; if (p && p.photoId === s.photoId) continue; cuts.push({ start: s.start, photoId: s.photoId }); }
+    state.photoCuts = cuts;
+    state.photoAuto = false;
+    renderPhotoLane(); updateMulticamMonitors(true);
+    toast('Manual photo override — click “Auto” on P1 to follow the mics again');
+  }
+  function renderInsertLane() {
+    const row = $('insertLaneRow'), track = $('insertLaneTrack');
+    if (!row || !track) return;
+    const show = state.duration > 0 && (state.mediaInserts.length > 0 || state.step === 'words');
+    row.hidden = !show;
+    track.innerHTML = '';
+    if ($('b1Count')) $('b1Count').textContent = state.mediaInserts.length ? '(' + state.mediaInserts.length + ')' : '';
+    if (!show) return;
+    for (const ins of state.mediaInserts) {
+      const pill = document.createElement('div');
+      pill.className = 'b1-pill ' + ins.kind + (ins.id === state.selectedInsertId ? ' selected' : '') + (ins.kind === 'video' && !insertAssets[ins.id] ? ' missing' : '');
+      pill.dataset.insertId = ins.id;
+      pill.style.left = viewPct(ins.start) + '%';
+      pill.style.width = Math.max(0.6, (ins.duration / viewSpan()) * 100) + '%';
+      pill.textContent = (ins.kind === 'video' ? '🎞 ' : '🖼 ') + ins.name + (ins.layout !== 'full' ? ' · PiP' : '');
+      pill.title = V.fmtTc(ins.start) + ' → ' + V.fmtTc(ins.start + ins.duration) + ' · ' + V.INSERT_LAYOUTS[ins.layout] + ' · ' + (ins.fade === 'cut' ? 'hard cut' : 'smooth fade') + ' — drag to move, drag the edges to trim';
+      const lane = track;
+      const startDrag = (e, mode) => {
+        e.stopPropagation(); e.preventDefault();
+        state.selectedInsertId = ins.id;
+        const startX = e.clientX, laneW = Math.max(100, lane.getBoundingClientRect().width), span = viewSpan();
+        const s0 = ins.start, d0 = ins.duration;
+        let moved = false;
+        const onMove = ev => {
+          if (!moved && Math.abs(ev.clientX - startX) < 3) return;
+          if (!moved) { moved = true; pushUndo(); }
+          const dt = ((ev.clientX - startX) / laneW) * span;
+          if (mode === 'move') ins.start = Math.round(L.clamp(s0 + dt, 0, Math.max(0, state.duration - ins.duration)) * 100) / 100;
+          else if (mode === 'l') { const ns = L.clamp(s0 + dt, 0, s0 + d0 - 0.3); ins.start = Math.round(ns * 100) / 100; ins.duration = Math.round((s0 + d0 - ns) * 100) / 100; if (ins.kind === 'video') ins.srcIn = Math.max(0, Math.round(((ins.srcIn || 0) + (ns - s0)) * 100) / 100); }
+          else { const maxD = ins.kind === 'video' && ins.srcDuration > 0 ? ins.srcDuration - (ins.srcIn || 0) : state.duration - s0; ins.duration = Math.round(L.clamp(d0 + dt, 0.3, Math.max(0.3, maxD)) * 100) / 100; }
+          pill.style.left = viewPct(ins.start) + '%'; pill.style.width = Math.max(0.6, (ins.duration / viewSpan()) * 100) + '%';
+          updateMulticamMonitors(true);
+        };
+        const onUp = () => { window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); renderMediaPanel(); renderInsertLane(); };
+        window.addEventListener('pointermove', onMove); window.addEventListener('pointerup', onUp);
+      };
+      pill.onpointerdown = e => { if (e.target !== pill) return; startDrag(e, 'move'); };
+      const hl = document.createElement('div'); hl.className = 'b1-h l'; hl.onpointerdown = e => startDrag(e, 'l');
+      const hr = document.createElement('div'); hr.className = 'b1-h r'; hr.onpointerdown = e => startDrag(e, 'r');
+      pill.append(hl, hr);
+      track.appendChild(pill);
+    }
+  }
+
+  // ---------- 8. Project save / relink ----------
+  function takeMediaManifest() {
+    const out = [];
+    for (const t of (state.takes || [])) {
+      for (const d of (t.files || [])) out.push({ kind: 'audio', role: 'takeAudio', name: d.name, relativePath: d.path || '', size: d.size || 0, duration: d.durationSec || 0, ref: t.id });
+      for (const c of (t.cams || [])) { const f = clipFileOf(c.clip); if (f) out.push({ kind: 'video', role: 'takeCamera', name: f.name, relativePath: f.path || '', size: f.size || 0, duration: f.durationSec || 0, ref: t.id }); }
+    }
+    const seen = new Set();
+    return out.filter(e => { const k = e.role + '|' + (e.relativePath || e.name) + '|' + e.size; if (seen.has(k)) return false; seen.add(k); return true; });
+  }
+  function buildProjectJsonObject() {
+    const o = JSON.parse(L.serializeProject(state));
+    if (isMultiTake()) o.takes = buildTakesProjectObject();
+    o.shootMode = state.shootMode || 'auto';
+    o.media = V.buildMediaManifest(o).concat(isMultiTake() ? takeMediaManifest() : []);
+    return o;
+  }
+  function manifestOf(proj) {
+    if (Array.isArray(proj.media) && proj.media.length) return proj.media;
+    const m = V.buildMediaManifest(proj);
+    return m;
+  }
+  function pendingSummary(proj) {
+    const res = V.resolveManifest(manifestOf(proj), filePool);
+    return res;
+  }
+  function renderRelinkBanner() {
+    const host = $('v62Banners'); if (!host) return;
+    let b = $('relinkBanner');
+    const proj = pendingProject || pendingTakesProject;
+    const missing = proj ? pendingSummary(proj).missing : (state.missingMedia || []);
+    if (!proj && !missing.length) { if (b) b.remove(); return; }
+    if (!b) {
+      b = document.createElement('div'); b.id = 'relinkBanner'; b.className = 'v62-banner relink-banner';
+      b.innerHTML = '<span class="v62-ico">🔗</span><div class="v62-msg"><strong id="relinkTitle"></strong><span id="relinkText" class="muted"></span><span id="relinkList" class="relink-list mono"></span></div>' +
+        '<button id="relinkFolderBtn" class="btn-primary btn-xs">Relink Media Folder…</button><button id="relinkFilesBtn" class="btn-secondary btn-xs">Pick Files…</button><button id="relinkDismissBtn" class="btn-ghost btn-xs" title="Dismiss">✕</button>';
+      host.prepend(b);
+      $('relinkFolderBtn').onclick = () => $('relinkFolderInput').click();
+      $('relinkFilesBtn').onclick = () => $('relinkFilesInput').click();
+      $('relinkDismissBtn').onclick = () => { b.remove(); };
+    }
+    const title = proj ? ('Project “' + (proj.title || 'Untitled') + '” loaded — media needed') : 'Some project media is still missing';
+    $('relinkTitle').textContent = title;
+    const summary = V.summarizeMissing(missing);
+    $('relinkText').textContent = summary ? ('Missing: ' + summary + '. Pick the project folder (subfolders are scanned) or drop the files anywhere — every cut, offset, trim, grade and link is restored.') : 'Pick the project folder to load the media and restore every edit.';
+    $('relinkList').textContent = missing.slice(0, 8).map(m => m.name).join(' · ') + (missing.length > 8 ? ' · +' + (missing.length - 8) + ' more' : '');
+  }
+  async function hydrateProjectMedia(proj) {
+    if (!proj) return [];
+    const missing = [];
+    // a) extra audio tracks (e.g. audio pulled from an MP4) — re-decoded from the folder, resampled, re-linked
+    for (const st of (proj.tracks || []).filter(t => t.isExtra)) {
+      if (state.tracks.some(t => t.id === st.id)) continue;
+      const f = V.findFileFor({ name: st.sourceFile, relativePath: st.relativePath, size: st.sourceSize }, filePool);
+      if (!f) { missing.push({ kind: 'audio', role: 'extraAudio', name: st.sourceFile || st.name }); continue; }
+      try { await addExtraAudioTrack([f], { saved: st, quiet: true }); } catch (err) { console.warn('extra audio relink failed', err); missing.push({ kind: 'audio', role: 'extraAudio', name: st.sourceFile }); }
+    }
+    // b) cameras that are in the project but not loaded yet (single-take sessions)
+    if (!isMultiTake()) {
+      const extraNames = new Set((proj.tracks || []).filter(t => t.isExtra && t.sourceFile).map(t => V.normKey(t.sourceFile)));
+      const insertNames = new Set((proj.mediaInserts || []).filter(i => i.filename).map(i => V.normKey(i.filename)));
+      const projCamNames = new Set((proj.cameras || []).map(c => V.normKey(c.filename || '')));
+      // folder-first loads import every MP4 as a camera: drop the ones this project uses as extra audio / B-roll
+      for (const cam of state.cameras.slice()) {
+        const k = V.normKey(cam.filename || '');
+        if (!projCamNames.has(k) && (extraNames.has(k) || insertNames.has(k))) { removeCamera(cam.id); undoStack.pop(); }
+      }
+      let added = 0;
+      for (const sc of (proj.cameras || [])) {
+        if (state.cameras.some(c => c.id === sc.id && (!sc.filename || V.normKey(c.filename) === V.normKey(sc.filename))) || state.cameras.some(c => sc.filename && V.normKey(c.filename) === V.normKey(sc.filename))) continue;
+        const f = V.findFileFor({ name: sc.filename, relativePath: sc.relativePath, size: sc.size }, filePool);
+        if (!f) { missing.push({ kind: 'video', role: 'camera', name: sc.filename || sc.name }); continue; }
+        if (state.cameras.length >= 5) break;
+        await addCameraFromBlob(f, f.name, { id: state.cameras.some(c => c.id === sc.id) ? undefined : sc.id });
+        added++;
+      }
+      if (added || (proj.cameras || []).length) applySavedCamerasToState(proj.cameras, proj.cameraCuts);
+    }
+    // c) B-roll video inserts
+    await ensureInsertAssets();
+    for (const ins of state.mediaInserts) if (ins.kind === 'video' && !insertAssets[ins.id]) missing.push({ kind: 'video', role: 'insert', name: ins.filename || ins.name });
+    for (const cam of state.cameras) if (cam.linkedAudioTrackId && !state.tracks.some(t => t.id === cam.linkedAudioTrackId)) { /* keep: may arrive with another take */ }
+    reconcileLinkedAudio();
+    state.missingMedia = missing;
+    rebuildMasterCache(true);
+    refreshAutoSwitchMicMap();
+    if (state.cameras.length) { renderCameraImportCards(); updateMulticamVisibility(); }
+    if (isStudioStep()) { renderTimeline(); if (state.cameras.length) { renderMultiviewTiles(); renderCamLane(); renderVideoTracks(); } }
+    afterVisualsChanged();
+    renderTakeTrimUi();
+    renderRelinkBanner();
+    return missing;
+  }
+  /** Order A + B entry point for a loaded .podcast.json */
+  async function openProject(proj, filename) {
+    const label = proj.title || filename || 'project';
+    if (proj.shootMode && ['auto', 'folder', 'time', 'single'].includes(proj.shootMode)) { state.shootMode = proj.shootMode; if ($('takeModeSel')) $('takeModeSel').value = proj.shootMode; }
+    if (proj.takes) {
+      if (isMultiTake()) {
+        const aid = restoreTakesFromProject(proj);
+        await activateTake(aid || state.takes[0].id, { force: true, skipCapture: true });
+        pendingProject = null; pendingTakesProject = null;
+        renderRelinkBanner();
+        toast('Loaded takes project "' + label + '" onto the loaded shoot');
+        return;
+      }
+      pendingTakesProject = proj; pendingProject = proj;
+      if (state.lastShoot && state.lastShoot.rawFiles && state.lastShoot.rawFiles.length) {
+        toast('Re-reading the loaded folder as takes to apply "' + label + '"…');
+        await relinkFromFiles(state.lastShoot.rawFiles);
+        return;
+      }
+      renderRelinkBanner();
+      toast('Takes project "' + label + '" loaded — click “Relink Media Folder” to pick the shoot folder');
+      return;
+    }
+    if (state.tracks.length > 0) {
+      pushUndo();
+      applyLoadedProject(proj);
+      const missing = await hydrateProjectMedia(proj);
+      pendingProject = null;
+      renderRelinkBanner();
+      toast('Loaded project "' + label + '"' + (missing.length ? ' — still missing ' + V.summarizeMissing(missing) : ' — all media matched'));
+      return;
+    }
+    pendingProject = proj;
+    pendingProjectSettings = proj;
+    const res = pendingSummary(proj);
+    if (filePool.length && res.matched.size && manifestOf(proj).some(e => e.role === 'audio' && res.matched.has(e))) { await relinkFromFiles(filePool.slice()); return; }
+    renderRelinkBanner();
+    toast('Project "' + label + '" loaded — now pick its media folder (Relink Media Folder) to restore everything');
+  }
+  /** Order B: .json first, then the folder / files. */
+  async function relinkFromFiles(rawFiles) {
+    const files = Array.from(rawFiles || []).filter(Boolean);
+    poolAdd(files);
+    const proj = pendingProject || pendingTakesProject;
+    if (!proj) { await handleEpisodeBatch(files); return; }
+    const manifest = manifestOf(proj);
+    const res = V.resolveManifest(manifest, files);
+    let batch;
+    if (proj.takes) {
+      batch = files.filter(f => !/\.json$/i.test(f.name));
+    } else {
+      const audio = manifest.filter(e => e.role === 'audio' && res.matched.has(e)).map(e => res.matched.get(e));
+      const cams = manifest.filter(e => e.role === 'camera' && res.matched.has(e)).map(e => res.matched.get(e));
+      const hasAudioEntries = manifest.some(e => e.role === 'audio');
+      if (hasAudioEntries && !audio.length) { renderRelinkBanner(); toast('None of the project\'s audio files are in that selection — pick the folder that holds the recording'); return; }
+      batch = hasAudioEntries ? Array.from(new Set(audio.concat(cams))) : files.filter(f => !/\.json$/i.test(f.name));
+    }
+    pendingProjectSettings = proj.takes ? null : proj;
+    if (proj.takes) pendingTakesProject = proj;
+    relinkInProgress = true;
+    try {
+      await handleEpisodeBatch(batch, { relink: true });
+    } finally { relinkInProgress = false; }
+    if (!proj.takes) {
+      if (pendingProjectSettings === proj && state.tracks.length) { applyLoadedProject(proj); pendingProjectSettings = null; }
+      await hydrateProjectMedia(proj);
+    }
+    pendingProject = null; pendingTakesProject = null;
+    renderRelinkBanner();
+    const missing = state.missingMedia || [];
+    toast('Relinked "' + (proj.title || 'project') + '": ' + (manifest.length - res.missing.length) + '/' + manifest.length + ' media files matched' + (missing.length ? ' · missing ' + V.summarizeMissing(missing) : ' · every edit restored'));
+  }
+  let relinkInProgress = false;
+  /** Adopt saved ids for matched loaded tracks so every saved reference (mic map, links, photos, take state) stays valid. */
+  function adoptSavedTrackIds(savedTracks) {
+    if (!Array.isArray(savedTracks) || !savedTracks.length) return {};
+    const map = V.mapSavedToLoaded(savedTracks.filter(s => !s.isExtra), state.tracks.filter(t => !t.isExtra), V.TRACK_KEYS); // savedId -> loadedId
+    const loadedToSaved = {};
+    for (const [sid, lid] of Object.entries(map)) loadedToSaved[lid] = sid;
+    const finalIds = new Set(Object.keys(map));
+    const renames = [];
+    for (const t of state.tracks) {
+      const want = loadedToSaved[t.id] || (finalIds.has(t.id) ? L.uid('trk') : t.id);
+      if (want !== t.id) renames.push([t, want]);
+    }
+    if (!renames.length) return map;
+    const tmp = renames.map(([t]) => ({ t, buf: state.buffers[t.id], pk: state.peaksCache[t.id], old: t.id }));
+    for (const x of tmp) { delete state.buffers[x.old]; delete state.peaksCache[x.old]; delete state.peakPyramids[x.old]; }
+    renames.forEach(([t, want], i) => { t.id = want; state.buffers[want] = tmp[i].buf; if (tmp[i].pk) state.peaksCache[want] = tmp[i].pk; });
+    if (state.activeTrackId && !state.tracks.some(t => t.id === state.activeTrackId)) state.activeTrackId = (state.tracks.find(t => !t.hidden && !t.isMainMix) || state.tracks[0]).id;
+    liveStems = null;
+    return map;
+  }
+  function adoptSavedCameraIds(savedCams) {
+    if (isMultiTake() || !Array.isArray(savedCams) || !savedCams.length) return;
+    const map = V.mapSavedToLoaded(savedCams, state.cameras.map(c => ({ id: c.id, filename: c.filename, name: c.name, size: c.originalBlob ? c.originalBlob.size : (c.blob && c.blob.size) })), V.CAMERA_KEYS);
+    const loadedToSaved = {};
+    for (const [sid, lid] of Object.entries(map)) loadedToSaved[lid] = sid;
+    const finalIds = new Set(Object.keys(map));
+    const ren = [];
+    for (const c of state.cameras) { const want = loadedToSaved[c.id] || (finalIds.has(c.id) ? L.uid('cam') : c.id); if (want !== c.id) ren.push([c, want]); }
+    const idMap = {};
+    for (const [c, want] of ren) { idMap[c.id] = want; }
+    for (const [c, want] of ren) c.id = want;
+    if (ren.length) state.cameraCuts = state.cameraCuts.map(cc => Object.assign({}, cc, { camId: idMap[cc.camId] || cc.camId }));
+  }
+
+  function v62SnapshotPart() {
+    return {
+      takeTrimIn: state.takeTrimIn, takeTrimOut: state.takeTrimOut,
+      photoCuts: state.photoCuts, photoAuto: state.photoAuto,
+      speakerPhotos: state.speakerPhotos.map(p => ({ id: p.id, name: p.name, trackId: p.trackId })),
+      mediaInserts: state.mediaInserts.map(i => Object.assign({}, i, { dataUrl: '' })),
+      links: state.cameras.map(c => [c.id, c.linkedAudioTrackId || '']),
+      maxHoldSec: state.autoSwitch.maxHoldSec || 0
+    };
+  }
+  function v62ApplySnapshot(p) {
+    if (!p) return;
+    state.takeTrimIn = Number(p.takeTrimIn) || 0; state.takeTrimOut = p.takeTrimOut == null ? null : Number(p.takeTrimOut);
+    state.photoCuts = Array.isArray(p.photoCuts) ? p.photoCuts : []; state.photoAuto = p.photoAuto !== false;
+    if (Array.isArray(p.speakerPhotos)) {
+      const byId = Object.fromEntries(state.speakerPhotos.map(x => [x.id, x]));
+      const keep = (photoCacheAll = Object.assign(photoCacheAll, byId));
+      state.speakerPhotos = p.speakerPhotos.map(s => keep[s.id] ? Object.assign(keep[s.id], s) : null).filter(Boolean);
+    }
+    if (Array.isArray(p.mediaInserts)) {
+      const byId = Object.fromEntries(state.mediaInserts.map(x => [x.id, x]));
+      Object.assign(insertCacheAll, byId);
+      state.mediaInserts = p.mediaInserts.map(s => Object.assign({}, s, { dataUrl: (insertCacheAll[s.id] && insertCacheAll[s.id].dataUrl) || s.dataUrl || '' }));
+    }
+    if (Array.isArray(p.links)) for (const [cid, tid] of p.links) { const c = state.cameras.find(x => x.id === cid); if (c) c.linkedAudioTrackId = tid; }
+    state.autoSwitch.maxHoldSec = Number(p.maxHoldSec) || 0;
+    if ($('maxHoldInput')) $('maxHoldInput').value = state.autoSwitch.maxHoldSec ? String(state.autoSwitch.maxHoldSec) : '';
+    afterVisualsChanged();
+    renderTakeTrimUi();
+  }
+  let photoCacheAll = {};
+  const insertCacheAll = {};
+
+  function toggleTakeTrimPop(force) {
+    const pop = $('takeTrimPop'), btn = $('takeTrimBtn');
+    if (!pop || !btn) return;
+    const open = force == null ? pop.hidden : !!force;
+    pop.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      renderTakeTrimUi();
+      const r = btn.getBoundingClientRect();
+      const w = Math.max(420, pop.offsetWidth || 420);
+      pop.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left)) + 'px';
+      const below = r.bottom + 6, h = pop.offsetHeight || 80;
+      pop.style.top = (below + h > window.innerHeight - 8 ? Math.max(8, r.top - h - 6) : below) + 'px';
+    }
+  }
+  function initV62Ui() {
+    initTakeTrimUi();
+    if ($('takeTrimBtn')) $('takeTrimBtn').onclick = e => { e.stopPropagation(); toggleTakeTrimPop(); };
+    document.addEventListener('pointerdown', e => { const pop = $('takeTrimPop'); if (pop && !pop.hidden && !pop.contains(e.target) && e.target !== $('takeTrimBtn') && !$('takeTrimBtn').contains(e.target)) toggleTakeTrimPop(false); }, true);
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') { const pop = $('takeTrimPop'); if (pop && !pop.hidden) toggleTakeTrimPop(false); } });
+    const onFiles = (inputId, fn) => { const el = $(inputId); if (el) el.onchange = async e => { const files = Array.from(e.target.files || []); e.target.value = ''; if (files.length) { try { await fn(files); } catch (err) { console.error(err); toast(err.message); } } }; };
+    onFiles('relinkFolderInput', relinkFromFiles);
+    onFiles('relinkFilesInput', relinkFromFiles);
+    onFiles('speakerPhotoInput', addSpeakerPhotos);
+    onFiles('insertMediaInput', files => addMediaInserts(files));
+    if ($('addPhotosBtn')) $('addPhotosBtn').onclick = () => $('speakerPhotoInput').click();
+    if ($('addInsertBtn')) $('addInsertBtn').onclick = () => $('insertMediaInput').click();
+    if ($('b1AddBtn')) $('b1AddBtn').onclick = () => $('insertMediaInput').click();
+    if ($('tlAddInsertBtn')) $('tlAddInsertBtn').onclick = () => $('insertMediaInput').click();
+    if ($('expManageVisualsBtn')) $('expManageVisualsBtn').onclick = () => { setStep('words'); setTimeout(() => { const el = $('mediaPanel'); if (el) el.scrollIntoView({ block: 'start' }); }, 80); };
+    if ($('photoAutoBtn')) $('photoAutoBtn').onclick = () => { pushUndo(); regeneratePhotoCuts(false); updateMulticamMonitors(true); };
+    if ($('p1AutoBtn')) $('p1AutoBtn').onclick = () => { pushUndo(); regeneratePhotoCuts(false); updateMulticamMonitors(true); };
+    if ($('maxHoldInput')) $('maxHoldInput').onchange = () => { const v = Number(String($('maxHoldInput').value).replace(',', '.')); state.autoSwitch.maxHoldSec = v > 0 ? v : 0; if (!(v > 0)) $('maxHoldInput').value = ''; };
+    renderMediaPanel();
+    renderTakeTrimUi();
+  }
+
   function init() {
     initTransportBar();
     initGraphicsUi();
     initGradeUi();
+    initV62Ui();
     $('titleInput').oninput = e => { state.title = e.target.value; $('exportTitleInput').value = state.title; if (state.step === 'export') renderExportPreview(); };
     $('exportTitleInput').oninput = e => { state.title = e.target.value; $('titleInput').value = state.title; renderExportPreview(); };
     $('exportSubtitleInput').oninput = e => { state.subtitle = e.target.value; renderExportPreview(); };
@@ -8326,6 +9526,7 @@
         if (cam) {
           e.preventDefault(); pushUndo();
           cam.offsetSec = Math.round((cam.offsetSec + (e.key === 'ArrowRight' ? 0.04 : -0.04)) * 1000) / 1000;
+          afterCamOffsetChange();
           renderMultiviewTiles(); renderVideoTracks(); updateMulticamMonitors(true); renderInspector();
         }
       }
@@ -8347,7 +9548,9 @@
       else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomByStep(1 / 1.5); }
       else if (e.key === 'g' || e.key === 'G') { e.preventDefault(); if (e.shiftKey) cycleFollowMode(); else revealPlayhead(); }
       else if (e.key === 'Tab') { e.preventDefault(); if ($('focusModeBtn')) $('focusModeBtn').click(); }
-      else if (e.key === ']') { e.preventDefault(); const lay = getStepLayout(state.step); if (lay.slots.B) { lay.collapsed.B = !lay.collapsed.B; TV.saveStepLayout(state.step, lay); applyStudioLayout(state.step); renderTimeline(); } }
+      else if (e.key === '[' && !e.metaKey && !e.ctrlKey) { e.preventDefault(); setTakeInAtPlayhead(); }
+      else if (e.key === ']' && !e.metaKey && !e.ctrlKey) { e.preventDefault(); setTakeOutAtPlayhead(); }
+      else if (e.key === '}') { e.preventDefault(); const lay = getStepLayout(state.step); if (lay.slots.B) { lay.collapsed.B = !lay.collapsed.B; TV.saveStepLayout(state.step, lay); applyStudioLayout(state.step); renderTimeline(); } }
       else if (e.key === '\\') { e.preventDefault(); const lay = getStepLayout(state.step); if (lay.slots.D) { lay.collapsed.D = !lay.collapsed.D; TV.saveStepLayout(state.step, lay); applyStudioLayout(state.step); renderTimeline(); } }
       else if (e.key === ',') { e.preventDefault(); stepFrames(-1); revealPlayhead(); }
       else if (e.key === '.') { e.preventDefault(); stepFrames(1); revealPlayhead(); }
@@ -8662,6 +9865,29 @@
       serializeProject: () => L.serializeProject(state),
       applyLoadedProject: json => applyLoadedProject(typeof json === 'string' ? L.deserializeProject(json) : json),
       seekSrc: t => { state.playheadSrc = L.clamp(t, 0, state.duration); drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); },
+      v62: {
+        setTakeTrim: (a, b) => setTakeTrim(a, b), takeTrim, toggleTakeTrimPop,
+        setTrackGain: (id, db) => { const t = state.tracks.find(x => x.id === id); if (t) { t.gainDb = db; rebuildMasterCache(true); } return !!t; },
+        setCamOffset: (id, sec) => { const c = state.cameras.find(x => x.id === id); if (c) { c.offsetSec = sec; c.syncConfidence = 'Manual'; afterCamOffsetChange(); renderVideoTracks(); } return !!c; },
+        renderCamDragTest: () => !!document.querySelector('#videoTracksContainer .vclip-bar'),
+        probeTrack: id => { const ch = state.buffers[id] && state.buffers[id][0]; if (!ch) return null; const sr = state.sampleRate; let first = -1, last = -1, zc = 0;
+          for (let i = 0; i < ch.length; i++) { if (Math.abs(ch[i]) > 0.02) { if (first < 0) first = i; last = i; } if (i && ch[i - 1] < 0 && ch[i] >= 0) zc++; }
+          const act = first >= 0 ? (last - first) / sr : 0; return { activeSec: act, freqHz: act > 0 ? zc / act : 0 }; }, renderCuts, resetTakeTrim,
+        snapCamToZero, linkCamToTrack: (c, t, o) => linkCamToTrack(c, t, o), addExtraAudioFiles: (files, o) => addExtraAudioTrack(files, o),
+        addSpeakerPhotos, regeneratePhotoCuts, addMediaInserts, removeInsert, speakerPhotoAt: t => { const sp = speakerPhotoAt(t); return sp ? sp.photo.id : null; },
+        openProjectText: async (text, name) => { const parsed = applySmartLoadedText(text, name || 'project.podcast.json'); if (parsed && parsed.done) await parsed.done; return parsed.kind; },
+        relinkFromFiles, handleEpisodeBatch: (files, o) => handleEpisodeBatch(files, o), projectJson: () => JSON.stringify(buildProjectJsonObject()),
+        pending: () => !!(pendingProject || pendingTakesProject), poolSize: () => filePool.length, missing: () => (state.missingMedia || []).slice(),
+        helperPlan: () => { rebuildMasterCache(true); return buildHelperRenderPlan(); }, runAutoSwitch: () => runAutoSwitch(),
+        convertCamPreview: id => convertCamPreviewViaHelper(state.cameras.find(c => c.id === id)),
+        state: () => ({ takeTrimIn: state.takeTrimIn, takeTrimOut: state.takeTrimOut, photoCuts: state.photoCuts, photoAuto: state.photoAuto,
+          speakerPhotos: state.speakerPhotos.map(p => ({ id: p.id, name: p.name, trackId: p.trackId })),
+          mediaInserts: state.mediaInserts.map(i => Object.assign({}, i, { dataUrl: i.dataUrl ? 'data' : '', linked: !!insertAssets[i.id] })),
+          autoSwitch: Object.assign({}, state.autoSwitch), micToCam: Object.assign({}, state.micToCam), cameraCuts: state.cameraCuts.slice(), shootMode: state.shootMode,
+          cameras: state.cameras.map(c => ({ id: c.id, filename: c.filename, offsetSec: c.offsetSec, linkedAudioTrackId: c.linkedAudioTrackId || '', needsProxy: !!c.needsProxy, proxied: !!c.proxied, grade: c.grade || null, width: c.width })),
+          tracks: state.tracks.map(t => ({ id: t.id, name: t.name, sourceFile: t.sourceFile, isExtra: !!t.isExtra, isMainMix: !!t.isMainMix, offsetSec: t.offsetSec || 0, gainDb: t.gainDb, clips: t.clips || null, frames: state.buffers[t.id] && state.buffers[t.id][0] ? state.buffers[t.id][0].length : 0, resampledFrom: t.resampledFrom || null })),
+          cuts: state.cuts.slice(), sampleRate: state.sampleRate, duration: state.duration, outDuration: masterCache ? masterCache.duration : 0, segments: masterCache ? masterCache.segments : [] })
+      },
       exportMp4,
       exportWav
     };

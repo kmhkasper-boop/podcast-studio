@@ -1,4 +1,4 @@
-# Podcast Studio Helper (v4.2.0 — Optional Local Companion)
+# Podcast Studio Helper (v4.3.0 — Optional Local Companion)
 
 Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
@@ -42,6 +42,10 @@ Restart Podcast Studio Helper after installing and click **Transcribe Dutch** in
 python3 server.py --port 8789
 ```
 
+
+## v4.3.0 — Podcast Studio v6.2 renders
+
+`POST /api/render` now honours the trimmed take (`videoStartSec`, `duration`) and draws timed `overlays` (speaker photos for audio-only episodes and picture/video inserts, full-frame or PiP, with alpha fades) sent as `media_<id>` files. `/api/proxy` also makes browser previews of ProRes/HEVC `.mov` files.
 
 ## v4.2.0 — ProRes 4444 Alpha captions (Storyboard Studio)
 

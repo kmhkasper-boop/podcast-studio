@@ -8,7 +8,7 @@
   'use strict';
 
   const SCHEMA_VERSION = 'podcast-studio-v4';
-  const SUPPORTED_SCHEMAS = ['podcast-studio-v1', 'podcast-studio-v2', 'podcast-studio-v3', 'podcast-studio-v4'];
+  const SUPPORTED_SCHEMAS = ['podcast-studio-v1', 'podcast-studio-v2', 'podcast-studio-v3', 'podcast-studio-v4', 'podcast-studio-v5'];
   const TRACK_COLORS = ['#ffb84d', '#6aa8ff', '#4fd18b', '#b67cff', '#ff7b9c', '#5ce1e6', '#ff9f68', '#a3e635', '#f472b6', '#94a3b8'];
   const CAM_COLORS = ['#ff6b6b', '#6aa8ff', '#4fd18b', '#ffb84d', '#b67cff'];
 
@@ -1496,13 +1496,21 @@
     const sampleRate = state.sampleRate || 48000;
     const duration = state.duration || 0;
     const micToCam = opts.micToCam || {};
-    const wideCamId = opts.wideCamId || null;
+    const camIds = Array.isArray(opts.camIds) && opts.camIds.length ? opts.camIds.slice() : null;
+    const validCam = id => !!id && (!camIds || camIds.includes(id));
+    const wideCamId = validCam(opts.wideCamId) ? opts.wideCamId : null;
     const minHoldSec = clamp(Number(opts.minHoldSec ?? 2.5), 0.5, 15);
+    const rawMax = Number(opts.maxHoldSec) || 0;
+    const maxHoldSec = rawMax > 0 ? Math.max(rawMax, minHoldSec, 1) : 0;
     const thresholdDb = Number(opts.thresholdDb ?? -42);
     const overlapSec = clamp(Number(opts.overlapSec ?? 0.8), 0.3, 5);
     const silenceWideSec = clamp(Number(opts.silenceWideSec ?? 2.0), 0.5, 10);
+    const MIX_NAME = /(main|stereo|program|pgm)[\s_-]*mix|mix[\s_-]*down|\bmaster\b|stereo[\s_-]*only/i;
 
-    const mappedTracks = (tracks || []).filter(t => !t.hidden && !t.muted && micToCam[t.id] && buffersByTrackId[t.id]);
+    // v6.2: only real speaker mics compete — never Main/Stereo Mix, silent, hidden, muted or unmapped tracks,
+    // and never a mapping that points at a camera that no longer exists.
+    const mappedTracks = (tracks || []).filter(t => !t.hidden && !t.muted && !t.isMainMix && !t.isSilent && !MIX_NAME.test(t.name || '') &&
+      validCam(micToCam[t.id]) && buffersByTrackId[t.id] && buffersByTrackId[t.id][0]);
     const fallbackCam = wideCamId || (mappedTracks[0] ? micToCam[mappedTracks[0].id] : null);
     if (!fallbackCam || duration <= 0) return [];
 
@@ -1510,35 +1518,64 @@
     const hopSamples = Math.max(1, Math.round(sampleRate * hopSec));
     const numFrames = Math.ceil(duration / hopSec);
 
-    // Precompute per-frame dBFS for each mapped mic track
+    // Per-frame dBFS (gain + mute/duck regions applied), smoothed over ~300 ms in the power domain
     const levels = mappedTracks.map(trk => {
-      const ch = buffersByTrackId[trk.id][0];
-      const arr = new Float32Array(numFrames);
+      const chs = buffersByTrackId[trk.id];
+      const ch = chs[0], ch2 = chs.length > 1 && chs[1] !== chs[0] ? chs[1] : null;
+      const pow = new Float64Array(numFrames);
       const gainLin = dbToLin(trk.gainDb || 0);
       for (let f = 0; f < numFrames; f++) {
         const s0 = f * hopSamples;
         const s1 = Math.min(ch.length, s0 + hopSamples);
-        if (s1 <= s0) { arr[f] = -120; continue; }
+        if (s1 <= s0) { pow[f] = 0; continue; }
         const tMid = (s0 + s1) * 0.5 / sampleRate;
         const regG = regionGainAtSample(Math.floor(tMid * sampleRate), sampleRate, trk.regions);
-        let sumSq = 0;
+        let sumSq = 0, n = 0;
         for (let i = s0; i < s1; i += 2) {
-          const v = ch[i] * gainLin * regG;
-          sumSq += v * v;
+          let v = ch[i];
+          if (ch2) v = 0.5 * (v + ch2[i]);
+          v *= gainLin * regG;
+          sumSq += v * v; n++;
         }
-        arr[f] = linToDb(Math.sqrt(sumSq / Math.max(1, (s1 - s0) / 2)));
+        pow[f] = sumSq / Math.max(1, n);
+      }
+      const arr = new Float32Array(numFrames);
+      for (let f = 0; f < numFrames; f++) {
+        const a = pow[f > 0 ? f - 1 : f], b = pow[f], c = pow[f + 1 < numFrames ? f + 1 : f];
+        arr[f] = linToDb(Math.sqrt(0.25 * a + 0.5 * b + 0.25 * c));
       }
       return arr;
     });
 
-    // Pick initial camera from the first active speaker in the opening 2.0s (avoids starting on Wide just for 0.5s pre-roll)
+    // Per-mic noise floor (15th percentile) and own speech level (90th percentile of frames well above the floor).
+    // Comparing SNR (gain-invariant) + closeness to each mic's own speaking level means a hotter mic's room bleed
+    // can no longer beat the mic of the person who is actually talking.
+    const pct = (arr, p) => { if (!arr.length) return -120; const s = Array.from(arr).sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.max(0, Math.floor(p * (s.length - 1))))]; };
+    const stats = levels.map(arr => {
+      const floor = Math.max(-100, pct(arr, 0.15));
+      const loud = Array.from(arr).filter(v => v > floor + 10);
+      const speech = loud.length >= 5 ? pct(loud, 0.9) : Math.max(floor + 20, pct(arr, 0.98));
+      return { floor, speech };
+    });
+    const MIN_SNR = 8, MAX_BELOW_SPEECH = 16;
+    const scoreAt = (k, f) => {
+      const db = levels[k][f], st = stats[k];
+      const snr = db - st.floor, rel = db - st.speech;
+      const active = db >= thresholdDb && snr >= MIN_SNR && rel >= -MAX_BELOW_SPEECH;
+      return { active, score: Math.min(snr, 30) + rel };
+    };
+
+    const camOrder = camIds || Array.from(new Set(mappedTracks.map(t => micToCam[t.id]).concat(wideCamId ? [wideCamId] : [])));
+
+    // Pick initial camera from the first active speaker in the opening 2.0s
     let initCam = fallbackCam;
     for (let f = 0; f < Math.min(numFrames, 20); f++) {
-      let bestIdx = -1, bestDb = -120;
+      let bestIdx = -1, bestScore = -1e9;
       for (let k = 0; k < mappedTracks.length; k++) {
-        if (levels[k][f] > bestDb) { bestDb = levels[k][f]; bestIdx = k; }
+        const s = scoreAt(k, f);
+        if (s.active && s.score > bestScore) { bestScore = s.score; bestIdx = k; }
       }
-      if (bestDb >= thresholdDb && bestIdx >= 0) { initCam = micToCam[mappedTracks[bestIdx].id]; break; }
+      if (bestIdx >= 0) { initCam = micToCam[mappedTracks[bestIdx].id]; break; }
     }
 
     const cuts = [{ id: uid('cc'), start: 0, camId: initCam }];
@@ -1550,18 +1587,38 @@
     let pendingCam = initCam;
     let pendingRun = 0;
     const confirmSec = 0.4;
+    const SWITCH_MARGIN = 3; // dB of score a new speaker needs over a still-talking current speaker
+
+    const pickAlternate = (ranked) => {
+      for (const r of ranked) { const c = micToCam[mappedTracks[r.k].id]; if (c && c !== currentCam) return c; }
+      if (wideCamId && wideCamId !== currentCam) return wideCamId;
+      if (camOrder.length > 1) { const i = camOrder.indexOf(currentCam); return camOrder[(i + 1 + camOrder.length) % camOrder.length] === currentCam ? camOrder[(i + 2) % camOrder.length] : camOrder[(i + 1 + camOrder.length) % camOrder.length]; }
+      return null;
+    };
+    const doCut = (at, cam) => {
+      currentCam = cam;
+      cuts.push({ id: uid('cc'), start: Math.round(at * 100) / 100, camId: cam });
+      lastSwitchTime = Math.round(at * 100) / 100;
+      pendingCam = cam; pendingRun = 0;
+    };
 
     for (let f = 0; f < numFrames; f++) {
       const t = f * hopSec;
-      let bestIdx = -1, bestDb = -120, secondDb = -120;
+      const ranked = [];
       for (let k = 0; k < mappedTracks.length; k++) {
-        const db = levels[k][f];
-        if (db > bestDb) { secondDb = bestDb; bestDb = db; bestIdx = k; }
-        else if (db > secondDb) { secondDb = db; }
+        const s = scoreAt(k, f);
+        if (s.active) ranked.push({ k, score: s.score });
       }
+      ranked.sort((a, b) => b.score - a.score);
+      const best = ranked[0] || null, second = ranked[1] || null;
+      const activeBest = !!best;
+      const activeSecond = !!(best && second && (best.score - second.score) <= 6 && micToCam[mappedTracks[second.k].id] !== micToCam[mappedTracks[best.k].id]);
 
-      const activeBest = bestDb >= thresholdDb;
-      const activeSecond = secondDb >= thresholdDb && (bestDb - secondDb) <= 10.0;
+      // v6.2 Max Hold: no single shot may run longer than maxHoldSec
+      if (maxHoldSec > 0 && (t - lastSwitchTime) >= maxHoldSec - 1e-6) {
+        const alt = pickAlternate(ranked);
+        if (alt) { doCut(lastSwitchTime + maxHoldSec, alt); overlapRun = 0; overlapStartTime = -1; silenceRun = 0; continue; }
+      }
 
       if (activeBest && activeSecond) {
         if (overlapRun === 0) overlapStartTime = t;
@@ -1590,18 +1647,31 @@
       } else if (wideCamId && silenceRun >= silenceWideSec) {
         desiredCam = wideCamId;
         confirmed = true;
-      } else if (activeBest && bestIdx >= 0) {
-        const cand = micToCam[mappedTracks[bestIdx].id];
-        if (cand === pendingCam) pendingRun += hopSec;
-        else { pendingCam = cand; pendingRun = hopSec; }
-        if (pendingRun >= confirmSec) { desiredCam = cand; confirmed = true; }
+      } else if (activeBest) {
+        const cand = micToCam[mappedTracks[best.k].id];
+        // hysteresis: if the current camera's speaker is still clearly talking, the newcomer must be clearly louder
+        const curRank = ranked.find(r => micToCam[mappedTracks[r.k].id] === currentCam);
+        const beats = cand === currentCam || !curRank || (best.score - curRank.score) >= SWITCH_MARGIN;
+        if (beats) {
+          if (cand === pendingCam) pendingRun += hopSec;
+          else { pendingCam = cand; pendingRun = hopSec; }
+          if (pendingRun >= confirmSec - 1e-6) { desiredCam = cand; confirmed = true; }
+        } else {
+          pendingRun = Math.max(0, pendingRun - hopSec);
+        }
       }
 
       const holdNeeded = allowEarlyWide ? Math.min(minHoldSec, 0.8) : minHoldSec;
       if (confirmed && desiredCam !== currentCam && (cutAtTime - lastSwitchTime) >= holdNeeded) {
-        currentCam = desiredCam;
-        cuts.push({ id: uid('cc'), start: Math.round(cutAtTime * 100) / 100, camId: currentCam });
-        lastSwitchTime = cutAtTime;
+        doCut(cutAtTime, desiredCam);
+      }
+    }
+    if (maxHoldSec > 0) {
+      let guard = 0;
+      while (duration - lastSwitchTime > maxHoldSec + 1e-6 && guard++ < 10000) {
+        const alt = pickAlternate([]);
+        if (!alt) break;
+        doCut(lastSwitchTime + maxHoldSec, alt);
       }
     }
 
@@ -2986,6 +3056,12 @@
         sourceChannel1Based: t.sourceChannel1Based || undefined,
         channels: Array.isArray(t.channels) ? t.channels.slice() : undefined,
         isCustom: !!t.isCustom || undefined,
+        isExtra: !!t.isExtra || undefined,
+        isMainMix: !!t.isMainMix || undefined,
+        offsetSec: t.isExtra ? Math.round((Number(t.offsetSec) || 0) * 1000) / 1000 : undefined,
+        sourceSize: Number(t.sourceSize) || undefined,
+        relativePath: t.relativePath || undefined,
+        sourceDuration: Number(t.sourceDuration) ? Math.round(Number(t.sourceDuration) * 1000) / 1000 : undefined,
         regions: (t.regions || []).map(r => ({
           id: r.id, start: Math.round(r.start * 1000) / 1000, end: Math.round(r.end * 1000) / 1000, depthDb: Number(r.depthDb)
         })),
@@ -3019,6 +3095,9 @@
         duration: c.duration || 0, syncConfidence: c.syncConfidence || null,
         hasAudio: c.hasAudio !== false, syncMethod: c.syncMethod || null,
         color: c.color,
+        size: Number(c.size || (c.blob && c.blob.size)) || undefined,
+        relativePath: c.relativePath || undefined,
+        linkedAudioTrackId: c.linkedAudioTrackId || undefined,
         grade: c.grade && typeof c.grade === 'object' ? JSON.parse(JSON.stringify(c.grade)) : undefined,
         detected: c.detected && typeof c.detected === 'object' ? { id: c.detected.id, label: c.detected.label, confidence: c.detected.confidence, reason: c.detected.reason } : undefined
       })),
@@ -3052,8 +3131,26 @@
         wideCamId: state.autoSwitch?.wideCamId || '',
         minHoldSec: Number(state.autoSwitch?.minHoldSec ?? 2.5),
         thresholdDb: Number(state.autoSwitch?.thresholdDb ?? -42),
-        overlapSec: Number(state.autoSwitch?.overlapSec ?? 1.0)
+        overlapSec: Number(state.autoSwitch?.overlapSec ?? 1.0),
+        maxHoldSec: Number(state.autoSwitch?.maxHoldSec) > 0 ? Number(state.autoSwitch.maxHoldSec) : 0
       },
+      appVersion: 'v6.2',
+      shootMode: state.shootMode || undefined,
+      takeTrimIn: Math.round((Number(state.takeTrimIn) || 0) * 1000) / 1000,
+      takeTrimOut: state.takeTrimOut == null ? null : Math.round(Number(state.takeTrimOut) * 1000) / 1000,
+      speakerPhotos: Array.isArray(state.speakerPhotos) ? state.speakerPhotos.map(p => ({
+        id: p.id, name: p.name || '', trackId: p.trackId || '', filename: p.filename || '', size: Number(p.size) || 0,
+        relativePath: p.relativePath || '', dataUrl: typeof p.dataUrl === 'string' ? p.dataUrl : ''
+      })) : [],
+      photoCuts: Array.isArray(state.photoCuts) ? state.photoCuts.map(c => ({ start: Math.round((Number(c.start) || 0) * 1000) / 1000, photoId: c.photoId })) : [],
+      photoAuto: state.photoAuto !== false,
+      mediaInserts: Array.isArray(state.mediaInserts) ? state.mediaInserts.map(i => ({
+        id: i.id, name: i.name || '', kind: i.kind === 'video' ? 'video' : 'image', filename: i.filename || '', relativePath: i.relativePath || '',
+        size: Number(i.size) || 0, start: Math.round((Number(i.start) || 0) * 1000) / 1000, duration: Math.round((Number(i.duration) || 0) * 1000) / 1000,
+        srcIn: Math.round((Number(i.srcIn) || 0) * 1000) / 1000, srcDuration: Math.round((Number(i.srcDuration) || 0) * 1000) / 1000,
+        layout: i.layout || 'full', fade: i.fade === 'cut' ? 'cut' : 'smooth', fadeSec: Number(i.fadeSec ?? 0.4),
+        dataUrl: i.kind !== 'video' && typeof i.dataUrl === 'string' ? i.dataUrl : ''
+      })) : [],
       visual: {
         bgPreset: state.visual?.bgPreset || 'midnight',
         bgFit: state.visual?.bgFit || 'cover',
@@ -3087,6 +3184,12 @@
         sourceChannel1Based: t.sourceChannel1Based || undefined,
         channels: Array.isArray(t.channels) ? t.channels.slice() : undefined,
         isCustom: !!t.isCustom || undefined,
+        isExtra: !!t.isExtra || undefined,
+        isMainMix: !!t.isMainMix || undefined,
+        offsetSec: Number(t.offsetSec) || 0,
+        sourceSize: Number(t.sourceSize) || 0,
+        relativePath: String(t.relativePath || ''),
+        sourceDuration: Number(t.sourceDuration) || 0,
         regions: Array.isArray(t.regions) ? t.regions.map(r => ({
           id: r.id || uid('reg'), start: Number(r.start) || 0, end: Number(r.end) || 0, depthDb: Number(r.depthDb ?? -60)
         })) : [],
@@ -3126,6 +3229,9 @@
         hasAudio: c.hasAudio !== false,
         syncMethod: c.syncMethod || null,
         color: c.color || CAM_COLORS[idx % CAM_COLORS.length],
+        size: Number(c.size) || 0,
+        relativePath: String(c.relativePath || ''),
+        linkedAudioTrackId: c.linkedAudioTrackId ? String(c.linkedAudioTrackId) : '',
         grade: c.grade && typeof c.grade === 'object' ? c.grade : undefined,
         detected: c.detected && typeof c.detected === 'object' ? c.detected : undefined
       })) : [],
@@ -3160,8 +3266,21 @@
         wideCamId: String(obj.autoSwitch?.wideCamId || ''),
         minHoldSec: Number(obj.autoSwitch?.minHoldSec ?? 2.5),
         thresholdDb: Number(obj.autoSwitch?.thresholdDb ?? -42),
-        overlapSec: Number(obj.autoSwitch?.overlapSec ?? 1.0)
+        overlapSec: Number(obj.autoSwitch?.overlapSec ?? 1.0),
+        maxHoldSec: Number(obj.autoSwitch?.maxHoldSec) > 0 ? Number(obj.autoSwitch.maxHoldSec) : 0
       },
+      appVersion: String(obj.appVersion || ''),
+      shootMode: obj.shootMode || undefined,
+      takeTrimIn: Math.max(0, Number(obj.takeTrimIn) || 0),
+      takeTrimOut: obj.takeTrimOut == null || !(Number(obj.takeTrimOut) > 0) ? null : Number(obj.takeTrimOut),
+      speakerPhotos: Array.isArray(obj.speakerPhotos) ? obj.speakerPhotos.filter(p => p && p.id).map(p => ({
+        id: String(p.id), name: String(p.name || ''), trackId: String(p.trackId || ''), filename: String(p.filename || ''),
+        size: Number(p.size) || 0, relativePath: String(p.relativePath || ''), dataUrl: typeof p.dataUrl === 'string' ? p.dataUrl : ''
+      })) : [],
+      photoCuts: Array.isArray(obj.photoCuts) ? obj.photoCuts.map(c => ({ start: Math.max(0, Number(c.start) || 0), photoId: String(c.photoId || '') })).filter(c => c.photoId) : [],
+      photoAuto: obj.photoAuto !== false,
+      mediaInserts: Array.isArray(obj.mediaInserts) ? obj.mediaInserts.filter(i => i && i.id).map(i => JSON.parse(JSON.stringify(i))) : [],
+      media: Array.isArray(obj.media) ? obj.media : null,
       visual: {
         bgPreset: obj.visual?.bgPreset || 'midnight',
         bgFit: obj.visual?.bgFit || 'cover',
