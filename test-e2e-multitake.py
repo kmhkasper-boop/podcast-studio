@@ -41,7 +41,7 @@ def run(url):
             pg.on("dialog", lambda d: d.dismiss())
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2")
             ok("v4.6 shell loaded")
 
             # 1. Drop the whole unsorted dump (incl. stale single-take project + MXF twin)

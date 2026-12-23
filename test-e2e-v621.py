@@ -16,6 +16,7 @@ from playwright.sync_api import sync_playwright
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SHOT = os.environ.get('PS_SHOT', '/workspace/ps-v621-transcript.png')
+SHOT2 = os.environ.get('PS_SHOT2', '/workspace/ps-v622-transcript-fix.png')
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -52,6 +53,37 @@ def ffprobe(path):
     return float(o['format']['duration']), o['streams']
 
 
+
+TOOLBAR_JS = """() => {
+    const body = document.querySelector('#panelWords .panel-body-words'), tp = document.getElementById('transcriptPanel');
+    const br = body.getBoundingClientRect(), tr = tp.getBoundingClientRect();
+    const vis = e => !e.closest('[hidden]') && e.getClientRects().length > 0;
+    const els = [...document.querySelectorAll('#transcriptPanel .tr-head button, #transcriptPanel .tr-head select, #transcriptPanel .tr-head label.chk, #transcriptPanel .tr-findbar button, #transcriptPanel .tr-findbar input')].filter(vis);
+    const stt = document.getElementById('trSttRow'), fl = document.getElementById('trWordsFlow');
+    const head = tp.querySelector('.tr-head').getBoundingClientRect(), find = tp.querySelector('.tr-findbar').getBoundingClientRect(), flow = fl.getBoundingClientRect();
+    const sr = stt.hidden ? null : stt.getBoundingClientRect();
+    const bad = [];
+    for (const e of els) {
+        const r = e.getBoundingClientRect(), id = e.id || e.textContent.trim().slice(0, 16);
+        if (r.height < 18 || r.width < 12) bad.push(id + ' squashed ' + Math.round(r.width) + 'x' + Math.round(r.height));
+        if (r.top < br.top - 0.5 || r.bottom > br.bottom + 0.5 || r.left < br.left - 0.5 || r.right > br.right + 0.5) bad.push(id + ' clipped by panel');
+        if (r.top < tr.top - 0.5 || r.bottom > tr.bottom + 0.5) bad.push(id + ' outside #transcriptPanel');
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        if (!hit || !(hit === e || e.contains(hit) || hit.contains(e) || (e.closest('label') && e.closest('label') === hit.closest('label')))) bad.push(id + ' covered by ' + (hit ? (hit.id || hit.className) : 'nothing'));
+    }
+    if (sr && !(head.bottom <= sr.top + 0.5 && sr.bottom <= find.top + 0.5)) bad.push('stt row overlaps toolbars');
+    if (!(find.bottom <= flow.top + 0.5)) bad.push('find bar overlaps transcript');
+    if (head.top < br.top - 0.5) bad.push('toolbar above panel top');
+    return { n: els.length, bad, sttOpen: !!sr, headH: Math.round(head.height), sttH: sr ? Math.round(sr.height) : 0, flowH: Math.round(flow.height) };
+}"""
+
+
+def assert_toolbars(pg, label):
+    rep = pg.evaluate(TOOLBAR_JS)
+    assert rep["n"] >= 12 and not rep["bad"], (label, rep)
+    return rep
+
+
 def main():
     httpd, port = start_server()
     url = "http://127.0.0.1:%d/index.html" % port
@@ -72,7 +104,7 @@ def main():
             pg.on("pageerror", lambda e: errors.append("pageerror: %s" % e))
             pg.on("console", lambda m: errors.append("console.error: %s" % m.text) if m.type == "error" else None)
             pg.goto(url, wait_until="networkidle")
-            assert pg.locator("#verPill").text_content().strip() == "v6.2.1"
+            assert pg.locator("#verPill").text_content().strip() in ("v6.2.1", "v6.2.2")
             # audio-only (no cameras yet): photos drawer starts open
             pg.evaluate("() => { const s = %s; }" % S)
             open0 = pg.evaluate("() => { document.getElementById('mediaPanel').dataset.autoMode = ''; return null; }")
@@ -115,6 +147,33 @@ def main():
             assert geo['flowH'] >= 280 and geo['flowH'] / geo['bodyH'] >= 0.6, geo
             assert geo['sttHidden'], 'Whisper settings row should collapse once a transcript exists'
             ok("1. Transcript above Speaker Photos & Inserts (drawer collapsed in multicam, open in audio-only); transcript viewport %.0f px = %.0f%% of the %.0f px panel" % (geo['flowH'], 100 * geo['flowH'] / geo['bodyH'], geo['bodyH']))
+            # ---------------------------------------------------------- 1b. v6.2.2 toolbars never clipped (Whisper settings open)
+            saved = pg.evaluate("() => JSON.parse(JSON.stringify(%s.transcript()))" % S)
+            reps = []
+            for vw, vh in ((1440, 900), (1280, 800)):
+                pg.set_viewport_size({"width": vw, "height": vh}); pg.wait_for_timeout(400)
+                pg.evaluate("() => %s.setTranscript({ language: 'nl', words: [] })" % S); pg.wait_for_timeout(250)
+                r1 = assert_toolbars(pg, "%dx%d before transcribing" % (vw, vh))
+                assert r1["sttOpen"], r1
+                pg.evaluate("w => %s.setTranscript(w)" % S, saved); pg.wait_for_timeout(250)
+                assert pg.evaluate("() => document.getElementById('trSttRow').hidden")
+                pg.click("#trSettingsBtn"); pg.wait_for_timeout(250)
+                r2 = assert_toolbars(pg, "%dx%d settings opened after transcribing" % (vw, vh))
+                assert r2["sttOpen"] and r2["flowH"] >= 140, r2
+                if (vw, vh) == (1440, 900):
+                    pg.screenshot(path=SHOT2)
+                pg.click("#trSettingsBtn"); pg.wait_for_timeout(200)
+                r3 = assert_toolbars(pg, "%dx%d settings closed" % (vw, vh))
+                reps.append("%dx%d: %d controls ok (settings open: toolbar %dpx, settings %dpx, transcript %dpx)" % (vw, vh, r2["n"], r2["headH"], r2["sttH"], r2["flowH"]))
+            # very short panel (splitter dragged up): scrolls from the top, toolbar still fully there
+            pg.evaluate("() => { document.getElementById('trSettingsBtn').click(); const b = document.querySelector('#panelWords .panel-body-words'); b.style.height = '220px'; b.style.flex = 'none'; b.scrollTop = 0; }")
+            pg.wait_for_timeout(200)
+            short = pg.evaluate("""() => { const b = document.querySelector('#panelWords .panel-body-words'); const h = document.querySelector('#transcriptPanel .tr-head').getBoundingClientRect(); const br = b.getBoundingClientRect();
+                return { scrolls: b.scrollHeight > b.clientHeight, headTop: h.top - br.top, headH: h.height, oy: getComputedStyle(b).overflowY }; }""")
+            assert short["scrolls"] and short["oy"] == "auto" and 0 <= short["headTop"] < 12 and short["headH"] >= 28, short
+            pg.evaluate("() => { document.getElementById('trSettingsBtn').click(); const b = document.querySelector('#panelWords .panel-body-words'); b.style.height = ''; b.style.flex = ''; }")
+            pg.set_viewport_size({"width": 1440, "height": 900}); pg.wait_for_timeout(400)
+            ok("1b. Toolbars never clipped: " + "; ".join(reps) + "; a 220 px panel scrolls from the top with the toolbar intact")
             pg.screenshot(path=SHOT)
 
             # ---------------------------------------------------------- 2. blocks

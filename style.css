@@ -2419,3 +2419,13 @@ button:disabled,button[disabled]{opacity:.74}
 .tr-sel-info { max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
 .export-sub-btns #exportHelperBtn.helper-render-btn { flex: 1 1 100%; grid-column: 1 / -1; width: 100%; height: auto; min-height: 46px; justify-content: flex-start; padding: 6px 12px; }
 .export-sub-btns #exportHelperBtn .hrb-sub { max-width: none; }
+/* v6.2.2: toolbars never shrink/clip. Root cause in v6.2.1: .tr-head had overflow-x:auto, which drops its flex
+   min-height to 0, so with flex-shrink:1 the column squeezed it to a few px (and .panel-body-words overflow:hidden
+   cut off the Find bar) whenever #trSttRow was open. Now every toolbar is flex-shrink:0, only #trWordsFlow flexes,
+   and a very short panel scrolls from the top instead of clipping. */
+.panel-body-words { overflow-x: hidden; overflow-y: auto; justify-content: flex-start; }
+.panel-body-words .transcript-panel.tx-pro { flex: 1 0 auto; min-height: 0; justify-content: flex-start; }
+.tx-pro > .tr-head, .tx-pro > .tr-stt-row, .tx-pro > .tr-prog, .tx-pro > .tr-findbar, .tx-pro > .tr-fillers { flex-shrink: 0; }
+.tx-pro .tr-head { min-height: 30px; overflow-y: hidden; }
+.panel-body-words .tx-pro > .tr-words-flow.tr-doc { flex: 1 1 auto; min-height: 140px; }
+.tx-pro .tr-head { flex-wrap: wrap; overflow: visible; row-gap: 6px; }
