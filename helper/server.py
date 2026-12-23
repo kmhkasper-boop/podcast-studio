@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.3.4"
+VERSION = "4.3.5"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -245,7 +245,7 @@ def locate_media_files(items):
     does not have to copy tens of GB through localhost into a temp folder. v4.3.3: Spotlight first, then a bounded walk
     of /Volumes/* for drives Spotlight does not index (exFAT T7/T7 Shield) and names Spotlight cannot query."""
     found = {}; reqs = []
-    for it in items[:32]:
+    for it in items[:64]:  # v4.3.5: cameras + mic WAVs (Resolve .otio/.fcpxml absolute paths)
         if not isinstance(it, dict):
             continue
         key = str(it.get("key") or ""); name = str(it.get("name") or "")
@@ -253,7 +253,7 @@ def locate_media_files(items):
             size = int(it.get("size") or 0)
         except (TypeError, ValueError):
             continue
-        if not re.fullmatch(r"cam_\d{1,3}", key) or size <= 0 or not name or len(name) > 255 or "/" in name or "\x00" in name:
+        if not re.fullmatch(r"(cam|aud)_\d{1,3}", key) or size <= 0 or not name or len(name) > 255 or "/" in name or "\x00" in name:
             continue
         reqs.append((key, name, size))
     def accept(key, cand, size):

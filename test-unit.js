@@ -429,14 +429,15 @@ test('exportResolveOtio & exportResolveFcpxml produce valid timelines with exact
   assert.strictEqual(v1TotalFrames, 450);
   const cam2Clip = vTracks[0].children.find(c => c.metadata.camId === 'cam2');
   assert.strictEqual(cam2Clip.source_range.start_time.value, 170);
-  assert.ok(vTracks[0].markers.some(m => m.color === 'YELLOW'));
-  assert.ok(vTracks[0].markers.some(m => m.color === 'BLUE'));
+  // v6.2.5: captions are clip markers (Resolve imports OTIO markers per clip); splits are timeline (stack) markers
+  assert.ok(vTracks[0].children.some(c => (c.markers || []).some(m => m.OTIO_SCHEMA === 'Marker.2' && m.color === 'YELLOW')));
+  assert.ok(otio.tracks.markers.some(m => m.OTIO_SCHEMA === 'Marker.2' && m.color === 'BLUE'));
   assert.ok(aTracks[0].children.some(c => c.markers.some(m => m.color === 'ORANGE')));
 
   const xml = L.exportResolveFcpxml(mockState, { includeCameraStack: true });
   assert.ok(xml.includes('<fcpxml version="1.10">'));
   assert.ok(xml.includes('FFVideoFormat1080p25'));
-  assert.ok(xml.includes('duration="450/25s"'));
+  assert.ok(xml.includes('duration="18s"'));  // v6.2.5: reduced rationals (450/25s)
   assert.ok(xml.includes('lane="1"') && xml.includes('enabled="0"'));
   assert.ok(xml.includes('role="dialogue"'));
   assert.ok(xml.includes('<marker '));
@@ -519,7 +520,7 @@ test('Resolve .otio & .fcpxml relink to real PolyWAV, include 1-based channel ma
   assert.strictEqual(a1.children[0].media_reference.target_url, 'Koffie-en-Kabels_RODECaster_16ch.wav');
   assert.strictEqual(a1.children[0].media_reference.metadata.source_channel_1based, 3);
   assert.strictEqual(a1.children[1].enabled, false, 'Muted sub-clip must have enabled=false');
-  assert.strictEqual(a1.children[1].metadata.Resolve_OTIO.VolumeDb, -60);
+  assert.strictEqual(a1.children[1].metadata.gainDb, -60);
 
   const xml = L.exportResolveFcpxml(st);
   assert.ok(xml.includes('Koffie-en-Kabels_RODECaster_16ch.wav'));
@@ -653,8 +654,9 @@ test('v4.1 Resolve .otio & .fcpxml export split audio clips, trimmed/hidden vide
   const otio = JSON.parse(L.exportResolveOtio(st, { includeCameraStack: true }));
   const v1 = otio.tracks.children.find(t => t.kind === 'Video');
   const a1 = otio.tracks.children.find(t => t.kind === 'Audio');
-  assert.ok(v1.markers.some(m => m.name === 'Nieuwe C1 tekst!' && m.color === 'YELLOW'), 'OTIO must export edited C1 caption as YELLOW marker');
-  assert.ok(!v1.markers.some(m => m.name === 'Oud'), 'OTIO must prefer edited customCues over old transcript');
+  const v1Markers = v1.children.flatMap(c => c.markers || []).concat(otio.tracks.markers || []);
+  assert.ok(v1Markers.some(m => m.name === 'Nieuwe C1 tekst!' && m.color === 'YELLOW'), 'OTIO must export edited C1 caption as YELLOW marker');
+  assert.ok(!v1Markers.some(m => m.name === 'Oud'), 'OTIO must prefer edited customCues over old transcript');
   const aClips = a1.children.filter(c => c.OTIO_SCHEMA === 'Clip.1');
   const aGaps = a1.children.filter(c => c.OTIO_SCHEMA === 'Gap.1');
   assert.strictEqual(aClips.length, 2, 'OTIO A1 should contain 2 split audio clips');

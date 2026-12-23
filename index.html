@@ -43,7 +43,7 @@
     <div class="tb-right">
     <button id="presetsBtn" class="btn-ghost" title="Reusable Show Presets (logo, Clean Limiter, captions, cameras)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1.1 5.9L12 16.9l-5.3 2.8 1.1-5.9L3.5 9.7l5.9-.8z"/></svg>Presets</button>
     <button id="helperBtn" class="btn-ghost helper-pill" title="Optional Local Mac Helper (ffmpeg proxies, Dutch Whisper STT, 4K local folder render)"><span class="status-led" id="helperLed"></span>Mac Helper</button>
-    <span class="pill ver" id="verPill">v6.2.4</span>
+    <span class="pill ver" id="verPill">v6.2.5</span>
     <button id="helpBtn" class="btn-ghost" title="Quick-Start Guide &amp; Keyboard Shortcuts">? Help</button>
     </div>
   </header>
@@ -1016,7 +1016,7 @@
               <button id="exportFcpxmlBtn"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export Resolve .fcpxml</button>
               <button id="exportSplitWavsBtn" title="Downloads full-length unedited source mic WAVs for DaVinci Resolve relinking"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>Split Source Mic WAVs (for Resolve)</button>
             </div>
-            <p class="muted tiny">In DaVinci Resolve: import your source media folder into the Media Pool, then <strong>File → Import → Timeline</strong> and select the <code>.otio</code> or <code>.fcpxml</code> file. Relinks directly to your source PolyWAV/audio with channel mapping, mute automation, camera sync offsets, and caption markers.</p>
+            <p class="muted tiny">In DaVinci Resolve: <strong>File → Import → Timeline…</strong> and pick the <code>.otio</code> (recommended) or <code>.fcpxml</code>. In the import dialog leave <em>Automatically import source clips into media pool</em> ticked (or import your media folder into the Media Pool first). Clips relink by file name <em>and</em> the cameras' embedded start timecode (read from the file header, e.g. 01:23:45:12), with your cuts, sync offsets, mic WAVs, mute/duck markers and caption markers. Camera scratch audio is never included. With the Mac Helper running the files also carry the full path to every original.</p>
           </div>
           </div>
         </div>

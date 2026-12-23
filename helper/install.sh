@@ -1,5 +1,5 @@
 #!/bin/bash
-# Podcast Studio Helper (v4.3.4) — Self-Contained macOS Installer (Apple Silicon native)
+# Podcast Studio Helper (v4.3.5) — Self-Contained macOS Installer (Apple Silicon native)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -7,7 +7,7 @@ APP_PARENT="${INSTALL_APP_DIR:-/Applications}"
 APP_DST="$APP_PARENT/Podcast Studio Helper.app"
 TOKEN_FILE="$HOME/Library/Application Support/PodcastStudioHelper/token"
 
-echo "Installing Podcast Studio Helper (v4.3.4)..."
+echo "Installing Podcast Studio Helper (v4.3.5)..."
 if [ ! -d "$HERE/Podcast Studio Helper.app" ]; then
   echo "Error: Podcast Studio Helper.app not found next to install.sh" >&2
   exit 1

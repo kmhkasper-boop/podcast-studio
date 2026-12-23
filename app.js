@@ -260,6 +260,8 @@
           if ('syncMethod' in co) cam.syncMethod = co.syncMethod || null;
           if ('grade' in co) { cam.grade = co.grade ? G.clampGrade(co.grade) : undefined; if (cam.grade) state.gradeBySlot[cam.id] = JSON.parse(JSON.stringify(cam.grade)); }
           if (co.detected) cam.detected = co.detected;
+          if (co.srcTc && !cam.srcTcProbed) cam.srcTc = co.srcTc;
+          if (co.srcRate && !cam.srcTcProbed) cam.srcRate = co.srcRate;
           nextCams.push(cam);
         }
       }
@@ -1252,6 +1254,8 @@
         if ('syncMethod' in sc) cam.syncMethod = sc.syncMethod || null;
         if (sc.grade && typeof sc.grade === 'object') { cam.grade = G.clampGrade(sc.grade); state.gradeBySlot[cam.id] = JSON.parse(JSON.stringify(cam.grade)); }
         if (sc.detected && typeof sc.detected === 'object') cam.detected = sc.detected;
+        if (sc.srcTc && !cam.srcTcProbed) cam.srcTc = sc.srcTc;
+        if (sc.srcRate && !cam.srcTcProbed) cam.srcRate = sc.srcRate;
         if ('linkedAudioTrackId' in sc) cam.linkedAudioTrackId = sc.linkedAudioTrackId || '';
       }
     }
@@ -7166,13 +7170,71 @@
       + 'For real subtitles keep <em>“Also download captions as .srt”</em> ticked and in Resolve use <strong>File ▸ Import ▸ Subtitle…</strong> (18+; older: import the .srt in the Media Pool and drag it onto a subtitle track). If they land an hour off, move the subtitle clip to the timeline start.';
   }
 
-  function exportResolveOtioFile() {
+  // v6.2.5: DaVinci Resolve relink. Resolve conforms clips to media by name AND by the file's embedded timecode, so before
+  // writing .otio/.fcpxml we read each camera's start timecode + frame rate straight from the local file header
+  // (MP4/MOV tmcd track, MXF timecode component; a few hundred KB, never the media) and, when the Local Helper runs,
+  // ask it where the originals live on this Mac so the files carry absolute file:// paths.
+  function blobReadSrc(blob) {
+    return { size: blob.size, read: async (o, n) => new Uint8Array(await blob.slice(o, Math.min(blob.size, o + n)).arrayBuffer()) };
+  }
+  async function probeCameraSourceMeta(cam) {
+    const blob = cam.originalBlob || cam.blob;
+    if (!blob || !blob.size) return;
+    if (cam.srcTcProbed === blob.size) return;
+    const name = String(blob.name || cam.filename || '').toLowerCase();
+    let info = null;
+    try {
+      if (/\.mxf$/.test(name) && window.PodcastMxf && window.PodcastMxf.probeMxfTimecode) info = await window.PodcastMxf.probeMxfTimecode(blobReadSrc(blob));
+      else info = await L.probeMp4SourceInfo(blobReadSrc(blob));
+    } catch (e) { console.warn('timecode probe failed for', cam.filename, e); }
+    if (info) {
+      cam.srcTc = info.timecode ? { frames: info.timecode.frames, num: info.timecode.num, den: info.timecode.den, base: info.timecode.base, drop: !!info.timecode.drop, text: info.timecode.text } : undefined;
+      if (info.video) cam.srcRate = { num: info.video.num, den: info.video.den };
+    }
+    cam.srcTcProbed = blob.size;
+  }
+  async function prepareResolveExport() {
+    for (const cam of state.cameras) await probeCameraSourceMeta(cam);
+    const mediaPaths = {};
+    const caps = (state.helper && state.helper.connected && state.helper.info && state.helper.info.capabilities) || {};
+    if (caps.locate_media) {
+      const files = [];
+      const keyFor = {};
+      for (const cam of state.cameras) {
+        const blob = cam.originalBlob || cam.blob;
+        const size = Number(cam.size || (blob && blob.size)) || 0;
+        const name = (blob && blob.name) || cam.filename;
+        if (/^cam_\d{1,3}$/.test(cam.id) && size > 0 && name) { files.push({ key: cam.id, name, size }); keyFor[cam.id] = cam.id; }
+      }
+      let a = 0;
+      for (const t of state.tracks) {
+        if (t.hidden || t.muted || !t.sourceFile || !(Number(t.sourceSize) > 0) || files.some(f => f.name === t.sourceFile && f.size === Number(t.sourceSize))) continue;
+        const key = 'aud_' + (++a);
+        files.push({ key, name: t.sourceFile, size: Number(t.sourceSize) });
+        keyFor[key] = 'audio:' + t.sourceFile;
+      }
+      if (files.length) {
+        try {
+          const lr = await fetch(state.helper.url + '/api/locate-media', { method: 'POST', headers: helperHeaders(true), body: JSON.stringify({ files }) });
+          const lj = await lr.json();
+          if (lr.ok && lj && lj.ok && lj.found) for (const [k, pth] of Object.entries(lj.found)) if (keyFor[k] && typeof pth === 'string') mediaPaths[keyFor[k]] = pth;
+        } catch (e) { console.warn('locate-media for Resolve export failed', e); }
+      }
+    }
+    if (window.__podcastStudio) window.__podcastStudio.lastResolveExport = {
+      cams: state.cameras.map(c => ({ id: c.id, filename: c.filename, tc: c.srcTc ? c.srcTc.text : '', rate: c.srcRate ? c.srcRate.num + '/' + c.srcRate.den : '', path: !!mediaPaths[c.id] })),
+      audioPaths: Object.keys(mediaPaths).filter(k => k.startsWith('audio:')).length
+    };
+    return { mediaPaths };
+  }
+  async function exportResolveOtioFile() {
     if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
     const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
-    const otio = L.exportResolveOtio(state, { includeCameraStack });
+    const { mediaPaths } = await prepareResolveExport();
+    const otio = L.exportResolveOtio(state, { includeCameraStack, mediaPaths });
     const safeName = exportBaseName();
     triggerDownload(new Blob([otio], { type: 'application/json;charset=utf-8' }), safeName + '.otio');
-    toast('Downloaded ' + safeName + '.otio for DaVinci Resolve!' + resolveSrtCompanion(safeName));
+    toast('Downloaded ' + safeName + '.otio for DaVinci Resolve (File > Import > Timeline…)' + resolveSrtCompanion(safeName));
     return otio;
   }
 
@@ -7191,15 +7253,17 @@
     return active.length;
   }
 
-  function exportResolveFcpxmlFile() {
+  async function exportResolveFcpxmlFile() {
     if (state.duration <= 0) { toast('Load audio first before exporting a Resolve timeline'); return ''; }
     const includeCameraStack = $('resolveStackChk') ? $('resolveStackChk').checked : true;
-    const xml = L.exportResolveFcpxml(state, { includeCameraStack });
+    const { mediaPaths } = await prepareResolveExport();
+    const xml = L.exportResolveFcpxml(state, { includeCameraStack, mediaPaths });
     const safeName = exportBaseName();
     triggerDownload(new Blob([xml], { type: 'application/xml;charset=utf-8' }), safeName + '.fcpxml');
     toast('Downloaded ' + safeName + '.fcpxml for DaVinci Resolve!' + resolveSrtCompanion(safeName));
     return xml;
   }
+
 
   // =========================================================================
   // v4.0: Pro NLE Multi-Layer Timeline (Workspace Modes, Video Tracks V1-V5,

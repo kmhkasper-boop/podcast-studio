@@ -2491,22 +2491,57 @@
     return (raw === 24 || raw === 25 || raw === 30) ? raw : 25;
   }
 
-  function otioRT(frames, fps) {
-    return { OTIO_SCHEMA: 'RationalTime.1', value: Math.round(frames), rate: fps };
+  // ---- v6.2.5: source timecode + frame-grid helpers shared by the .otio and .fcpxml exporters ----
+  // DaVinci Resolve conforms a timeline clip to its media by NAME and by the file's embedded TIMECODE range.
+  // Canon MP4/MOV (tmcd track) and MXF files start at e.g. 01:23:45:12, so a clip that says "source starts at 0"
+  // can never link. Every media time below is therefore written in the file's own timecode space.
+  function gcdInt(a, b) { a = Math.abs(a); b = Math.abs(b); while (b) { const t = a % b; a = b; b = t; } return a || 1; }
+  /** FCPXML rational time string, reduced ("0s", "25s", "125637/25s"). */
+  function fcpRat(n, d) {
+    n = Math.round(n); d = Math.round(d) || 1;
+    if (n === 0) return '0s';
+    const g = gcdInt(n, d); n /= g; d /= g;
+    return d === 1 ? n + 's' : n + '/' + d + 's';
+  }
+  /** Video frame rate of a camera file as {num, den} (25/1, 30000/1001…); the timeline fps when it was not probed. */
+  function mediaRateOf(cam, fps) {
+    const r = cam && cam.srcRate;
+    if (r && Number(r.num) > 0 && Number(r.den) > 0) return { num: Math.round(r.num), den: Math.round(r.den) };
+    const tc = cam && cam.srcTc;
+    if (tc && Number(tc.num) > 0 && Number(tc.den) > 0) return { num: Math.round(tc.num), den: Math.round(tc.den) };
+    return { num: fps, den: 1 };
+  }
+  /** Embedded start timecode of a camera file, in frames of its own video rate (0 = no timecode). */
+  function mediaStartFramesOf(cam, rate) {
+    const tc = cam && cam.srcTc;
+    const f = tc ? Number(tc.frames) : 0;
+    if (!(f > 0) || !Number.isFinite(f)) return 0;
+    const tn = Number(tc.num) > 0 ? Number(tc.num) : rate.num, td = Number(tc.den) > 0 ? Number(tc.den) : rate.den;
+    if (tn * rate.den === rate.num * td) return Math.round(f);
+    return Math.round(f * td / tn * rate.num / rate.den);
+  }
+  /** "HH:MM:SS:FF" for a frame count at a nominal integer timecode base (non-drop). */
+  function framesToTc(frames, base) {
+    base = Math.max(1, Math.round(base || 25));
+    frames = Math.max(0, Math.round(frames || 0));
+    const ff = frames % base, s = Math.floor(frames / base);
+    const p2 = n => String(n).padStart(2, '0');
+    return p2(Math.floor(s / 3600) % 24) + ':' + p2(Math.floor(s / 60) % 60) + ':' + p2(s % 60) + ':' + p2(ff);
+  }
+  /** file:// URL for an absolute path (each segment percent-encoded), else the fallback string. */
+  function fileUrlOf(absPath, fallback) {
+    if (typeof absPath === 'string' && absPath.startsWith('/')) return 'file://' + absPath.split('/').map(s => encodeURIComponent(s)).join('/');
+    return fallback;
   }
 
-  function otioTR(startFrames, durFrames, fps) {
-    return {
-      OTIO_SCHEMA: 'TimeRange.1',
-      start_time: otioRT(startFrames, fps),
-      duration: otioRT(Math.max(1, durFrames), fps)
-    };
-  }
-
-  function exportResolveOtio(state, opts) {
+  /**
+   * One exact plan for both Resolve exporters. Every timeline position is an integer frame of the timeline fps,
+   * computed from absolute times (no per-clip rounding drift, no 1-frame overlaps between V1 clips).
+   */
+  function buildResolvePlan(state, opts) {
     opts = opts || {};
     const fps = resolveFps(state, opts);
-    const includeCameraStack = opts.includeCameraStack !== false;
+    const F = s => Math.round(s * fps);
     const duration = Math.max(0.1, Number(state.duration || 0));
     const cuts = normalizeCuts(state.cuts || [], duration);
     const allCameras = Array.isArray(state.cameras) ? state.cameras : [];
@@ -2515,323 +2550,248 @@
     const camById = Object.fromEntries(allCameras.map(c => [c.id, c]));
     const fallbackCamId = cameras[0] ? cameras[0].id : null;
     const { segments: keptAudioSegs, outputDuration } = computeKeptSegments(duration, cuts);
-    const cues = (Array.isArray(state.customCues) && state.customCues.length > 0)
+    const cues = ((Array.isArray(state.customCues) && state.customCues.length > 0)
       ? state.customCues.slice().sort((a, b) => a.start - b.start)
-      : buildCaptionCues(state.transcript?.words || [], cuts, duration);
+      : buildCaptionCues(state.transcript?.words || [], cuts, duration))
+      .filter(c => c && Number.isFinite(Number(c.start)) && Number.isFinite(Number(c.end)) && String(c.text || '').trim());
+    const paths = opts.mediaPaths || {};
+    const totalFrames = Math.max(1, F(outputDuration));
 
-    const v1Markers = [];
-    for (const cue of cues) {
-      const fStart = Math.round(cue.start * fps);
-      const fDur = Math.max(1, Math.round((cue.end - cue.start) * fps));
-      v1Markers.push({
-        OTIO_SCHEMA: 'Marker.1',
-        name: cue.text,
-        color: 'YELLOW',
-        marked_range: otioTR(fStart, fDur, fps),
-        metadata: { podcastStudioType: 'caption', language: state.transcript?.language || 'nl' }
-      });
+    const camInfo = {};
+    for (const cam of cameras) {
+      const rate = mediaRateOf(cam, fps);
+      const startFrames = mediaStartFramesOf(cam, rate);
+      const mediaFrames = Math.max(1, Math.round((Number(cam.duration) || duration) * rate.num / rate.den));
+      const tcBase = Math.max(1, Math.round(rate.num / rate.den));
+      camInfo[cam.id] = { rate, startFrames, mediaFrames, tcText: framesToTc(startFrames, tcBase), path: paths[cam.id] || '' };
     }
-    for (const sp of (state.splits || [])) {
-      const outT = mapSourceToOutput(sp.time, keptAudioSegs);
-      if (outT == null) continue;
-      v1Markers.push({
-        OTIO_SCHEMA: 'Marker.1',
-        name: sp.label || 'Split',
-        color: 'BLUE',
-        marked_range: otioTR(Math.round(outT * fps), 1, fps),
-        metadata: { podcastStudioType: 'split' }
-      });
-    }
+    const camWindow = cam => {
+      const tIn = Number(cam.trimIn) || 0, tOut = Number(cam.trimOut) || 0, off = Number(cam.offsetSec) || 0;
+      return { tIn, tOut, off, visStart: off + tIn, visEnd: off + Math.max(0.1, (Number(cam.duration) || duration) - tOut) };
+    };
+    // items -> [{kind:'gap'|'clip', t0, t1, ...}] in timeline frames, contiguous from 0
+    const pushItem = (list, it) => {
+      if (it.t1 <= it.t0) return;
+      const last = list[list.length - 1];
+      if (it.kind === 'gap' && last && last.kind === 'gap' && last.t1 === it.t0) { last.t1 = it.t1; return; }
+      list.push(it);
+    };
+    const camItemsFor = (segs, pickCam) => {
+      const items = [];
+      for (const seg of segs) {
+        const segEnd = seg.outStart + (seg.sourceEnd - seg.sourceStart);
+        const cam = pickCam(seg);
+        const g0 = F(seg.outStart), g1 = F(segEnd);
+        if (!cam) { pushItem(items, { kind: 'gap', t0: g0, t1: g1 }); continue; }
+        const w = camWindow(cam);
+        const effS0 = Math.max(seg.sourceStart, w.visStart);
+        const effS1 = Math.min(seg.sourceEnd, w.visEnd);
+        if (effS1 - effS0 < 1e-3) { pushItem(items, { kind: 'gap', t0: g0, t1: g1 }); continue; }
+        const c0 = Math.max(g0, F(seg.outStart + (effS0 - seg.sourceStart)));
+        const c1 = Math.min(g1, F(seg.outStart + (effS1 - seg.sourceStart)));
+        pushItem(items, { kind: 'gap', t0: g0, t1: c0 });
+        // source second at the clip's first timeline frame (exact frame grid, not the rounded cut time)
+        const srcSec = Math.max(w.tIn, effS0 - w.off + (c0 / fps - (seg.outStart + (effS0 - seg.sourceStart))));
+        pushItem(items, { kind: 'clip', cam, t0: c0, t1: c1, srcSec });
+        pushItem(items, { kind: 'gap', t0: c1, t1: g1 });
+      }
+      return items;
+    };
 
-    const tracks = [];
-
+    let v1 = [];
+    const stacks = [];
     if (cameras.length > 0) {
       const { segments: camSegs } = getEffectiveCameraSegments(duration, cuts, state.cameraCuts || [], fallbackCamId);
-      const v1Children = [];
-      for (const seg of camSegs) {
+      v1 = camItemsFor(camSegs, seg => {
         let cam = camById[seg.camId] || cameras[0];
-        if (cam.hidden && cameras[0]) cam = cameras[0];
-        const tIn = Number(cam.trimIn) || 0, tOut = Number(cam.trimOut) || 0;
-        const off = Number(cam.offsetSec) || 0;
-        const camVisStart = off + tIn;
-        const camVisEnd = off + Math.max(0.1, (cam.duration || duration) - tOut);
-        const effS0 = Math.max(seg.sourceStart, camVisStart);
-        const effS1 = Math.min(seg.sourceEnd, camVisEnd);
-        const leadGap = effS0 - seg.sourceStart;
-        const trailGap = seg.sourceEnd - effS1;
-        if (effS1 - effS0 < 1e-3) {
-          v1Children.push({
-            OTIO_SCHEMA: 'Gap.1',
-            name: 'Trimmed Gap',
-            source_range: otioTR(0, Math.max(1, Math.round(seg.duration * fps)), fps),
-            effects: [], markers: [], metadata: {}
-          });
-          continue;
-        }
-        if (leadGap > 1e-3) {
-          v1Children.push({
-            OTIO_SCHEMA: 'Gap.1',
-            name: 'Trim Lead Gap',
-            source_range: otioTR(0, Math.max(1, Math.round(leadGap * fps)), fps),
-            effects: [], markers: [], metadata: {}
-          });
-        }
-        const effDur = effS1 - effS0;
-        const durFrames = Math.max(1, Math.round(effDur * fps));
-        const srcStartSec = Math.max(tIn, effS0 - off);
-        const srcStartFrames = Math.round(srcStartSec * fps);
-        const availFrames = Math.max(srcStartFrames + durFrames, Math.round((cam.duration || duration) * fps));
-        v1Children.push({
-          OTIO_SCHEMA: 'Clip.1',
-          name: cam.name || cam.filename || 'Camera',
-          source_range: otioTR(srcStartFrames, durFrames, fps),
-          media_reference: {
-            OTIO_SCHEMA: 'ExternalReference.1',
-            target_url: cam.filename || (cam.name + '.mp4'),
-            available_range: otioTR(0, availFrames, fps),
-            metadata: { offsetSec: off, trimIn: tIn, trimOut: tOut }
-          },
-          effects: [],
-          markers: [],
-          metadata: {
-            camId: cam.id,
-            outStart: seg.outStart + leadGap,
-            outEnd: seg.outStart + leadGap + effDur,
-            trimIn: tIn, trimOut: tOut,
-            fadeIn: Number(cam.fadeIn) || 0,
-            fadeOut: Number(cam.fadeOut) || 0
-          }
-        });
-        if (trailGap > 1e-3) {
-          v1Children.push({
-            OTIO_SCHEMA: 'Gap.1',
-            name: 'Trim Trail Gap',
-            source_range: otioTR(0, Math.max(1, Math.round(trailGap * fps)), fps),
-            effects: [], markers: [], metadata: {}
-          });
-        }
-      }
-      tracks.push({
-        OTIO_SCHEMA: 'Track.1',
-        name: 'V1 — Multicam Cut',
-        kind: 'Video',
-        enabled: true,
-        children: v1Children,
-        effects: [],
-        markers: v1Markers,
-        metadata: {}
+        if (cam && cam.hidden && cameras[0]) cam = cameras[0];
+        return cam;
       });
-
-      if (includeCameraStack) {
-        cameras.forEach((cam, idx) => {
-          const stackChildren = [];
-          const tIn = Number(cam.trimIn) || 0, tOut = Number(cam.trimOut) || 0;
-          const off = Number(cam.offsetSec) || 0;
-          const camVisStart = off + tIn;
-          const camVisEnd = off + Math.max(0.1, (cam.duration || duration) - tOut);
-          for (const seg of keptAudioSegs) {
-            const effS0 = Math.max(seg.sourceStart, camVisStart);
-            const effS1 = Math.min(seg.sourceEnd, camVisEnd);
-            const leadGap = effS0 - seg.sourceStart;
-            const trailGap = seg.sourceEnd - effS1;
-            if (effS1 - effS0 < 1e-3) {
-              stackChildren.push({ OTIO_SCHEMA: 'Gap.1', name: 'Trimmed Gap', source_range: otioTR(0, Math.max(1, Math.round(seg.duration * fps)), fps), effects: [], markers: [], metadata: {} });
-              continue;
-            }
-            if (leadGap > 1e-3) {
-              stackChildren.push({ OTIO_SCHEMA: 'Gap.1', name: 'Trim Lead Gap', source_range: otioTR(0, Math.max(1, Math.round(leadGap * fps)), fps), effects: [], markers: [], metadata: {} });
-            }
-            const durFrames = Math.max(1, Math.round((effS1 - effS0) * fps));
-            const srcStartSec = Math.max(tIn, effS0 - off);
-            const srcStartFrames = Math.round(srcStartSec * fps);
-            const availFrames = Math.max(srcStartFrames + durFrames, Math.round((cam.duration || duration) * fps));
-            stackChildren.push({
-              OTIO_SCHEMA: 'Clip.1',
-              name: cam.name || ('Cam ' + (idx + 1)),
-              source_range: otioTR(srcStartFrames, durFrames, fps),
-              media_reference: {
-                OTIO_SCHEMA: 'ExternalReference.1',
-                target_url: cam.filename || (cam.name + '.mp4'),
-                available_range: otioTR(0, availFrames, fps),
-                metadata: { offsetSec: off, trimIn: tIn, trimOut: tOut }
-              },
-              effects: [],
-              markers: [],
-              metadata: { camId: cam.id, stackLayer: idx + 2, trimIn: tIn, trimOut: tOut, fadeIn: Number(cam.fadeIn) || 0, fadeOut: Number(cam.fadeOut) || 0 }
-            });
-            if (trailGap > 1e-3) {
-              stackChildren.push({ OTIO_SCHEMA: 'Gap.1', name: 'Trim Trail Gap', source_range: otioTR(0, Math.max(1, Math.round(trailGap * fps)), fps), effects: [], markers: [], metadata: {} });
-            }
-          }
-          tracks.push({
-            OTIO_SCHEMA: 'Track.1',
-            name: 'V' + (idx + 2) + ' — ' + (cam.name || ('Cam ' + (idx + 1))),
-            kind: 'Video',
-            enabled: false,
-            children: stackChildren,
-            effects: [],
-            markers: [],
-            metadata: { role: 'camera-stack' }
-          });
-        });
+      if (opts.includeCameraStack !== false) {
+        cameras.forEach((cam, idx) => stacks.push({ cam, idx, items: camItemsFor(keptAudioSegs, () => cam) }));
       }
-    } else {
-      tracks.push({
-        OTIO_SCHEMA: 'Track.1',
-        name: 'V1 — Podcast Visual',
-        kind: 'Video',
-        enabled: true,
-        children: [{
-          OTIO_SCHEMA: 'Gap.1',
-          name: 'Visual Card',
-          source_range: otioTR(0, Math.max(1, Math.round(outputDuration * fps)), fps),
-          effects: [],
-          markers: [],
-          metadata: {}
-        }],
-        effects: [],
-        markers: v1Markers,
-        metadata: {}
-      });
     }
 
-    function splitSegByRegions(seg, regions) {
-      const pts = [seg.sourceStart, seg.sourceEnd];
-      for (const reg of (regions || [])) {
-        if (reg.start > seg.sourceStart + 1e-4 && reg.start < seg.sourceEnd - 1e-4) pts.push(reg.start);
-        if (reg.end > seg.sourceStart + 1e-4 && reg.end < seg.sourceEnd - 1e-4) pts.push(reg.end);
-      }
-      pts.sort((a, b) => a - b);
-      const subs = [];
-      for (let i = 0; i < pts.length - 1; i++) {
-        const s0 = pts[i], s1 = pts[i + 1];
-        if (s1 - s0 < 1e-3) continue;
-        const mid = (s0 + s1) * 0.5;
-        let regionMode = null;
-        for (const reg of (regions || [])) {
-          if (mid >= reg.start && mid <= reg.end) {
-            regionMode = (reg.mode === 'duck' && regionMode !== 'mute') ? 'duck' : 'mute';
-          }
-        }
-        subs.push({
-          sourceStart: s0,
-          sourceEnd: s1,
-          outStart: seg.outStart + (s0 - seg.sourceStart),
-          outEnd: seg.outStart + (s1 - seg.sourceStart),
-          duration: s1 - s0,
-          regionMode
-        });
-      }
-      return subs;
-    }
-
+    // ---- audio (the separate mic WAVs; camera scratch audio is sync-only and never exported) ----
     const activeAudioTracks = (state.tracks || []).filter(t => !t.hidden && !t.muted);
     const defaultAudioFile = state.sourceFileName || 'master.wav';
-    const audioTracksToExport = activeAudioTracks.length > 0 ? activeAudioTracks : [{ id: 'a1', name: 'Master Audio', sourceFile: defaultAudioFile, sourceChannel1Based: 1, regions: [] }];
-    audioTracksToExport.forEach((trk, idx) => {
-      const targetUrl = trk.sourceFile || defaultAudioFile;
-      const srcCh1 = trk.sourceChannel1Based || (Array.isArray(trk.channels) && trk.channels.length ? (trk.channels[0] + 1) : (idx + 1));
-      const availFrames = Math.max(1, Math.round(duration * fps));
-      const aChildren = [];
+    const audioTracks = activeAudioTracks.length > 0 ? activeAudioTracks : [{ id: 'a1', name: 'Master Audio', sourceFile: defaultAudioFile, sourceChannel1Based: 1, regions: [] }];
+    const audio = audioTracks.map((trk, idx) => {
+      const file = trk.sourceFile || defaultAudioFile;
+      const srcCh1 = trk.sourceChannel1Based || (Array.isArray(trk.channels) && trk.channels.length ? (trk.channels[0] + 1) : 1);
+      const items = [];
       const trkClips = ensureTrackClips(trk, duration).slice().sort((a, b) => a.start - b.start);
-      let cursorOut = 0;
       for (const seg of keptAudioSegs) {
         for (const cl of trkClips) {
-          const ov0 = Math.max(seg.sourceStart, Number(cl.start) || 0);
-          const ov1 = Math.min(seg.sourceEnd, (Number(cl.start) || 0) + (Number(cl.duration) || 0));
+          const cs = Number(cl.start) || 0;
+          const ov0 = Math.max(seg.sourceStart, cs);
+          const ov1 = Math.min(seg.sourceEnd, cs + (Number(cl.duration) || 0));
           if (ov1 - ov0 < 1e-3) continue;
-          const subSeg = {
-            sourceStart: ov0,
-            sourceEnd: ov1,
-            outStart: seg.outStart + (ov0 - seg.sourceStart),
-            outEnd: seg.outStart + (ov1 - seg.sourceStart),
-            duration: ov1 - ov0
-          };
-          const subs = splitSegByRegions(subSeg, trk.regions || []);
-          for (const sub of subs) {
-            if (sub.outStart > cursorOut + 1e-3) {
-              aChildren.push({
-                OTIO_SCHEMA: 'Gap.1',
-                name: 'Audio Gap',
-                source_range: otioTR(0, Math.max(1, Math.round((sub.outStart - cursorOut) * fps)), fps),
-                effects: [], markers: [], metadata: {}
-              });
+          const pts = [ov0, ov1];
+          for (const reg of (trk.regions || [])) {
+            if (reg.start > ov0 + 1e-4 && reg.start < ov1 - 1e-4) pts.push(reg.start);
+            if (reg.end > ov0 + 1e-4 && reg.end < ov1 - 1e-4) pts.push(reg.end);
+          }
+          pts.sort((a, b) => a - b);
+          for (let i = 0; i < pts.length - 1; i++) {
+            const s0 = pts[i], s1 = pts[i + 1];
+            if (s1 - s0 < 1e-3) continue;
+            const mid = (s0 + s1) * 0.5;
+            let regionMode = null;
+            for (const reg of (trk.regions || [])) {
+              if (mid >= reg.start && mid <= reg.end) regionMode = (reg.mode === 'duck' && regionMode !== 'mute') ? 'duck' : 'mute';
             }
-            const srcStartSec = Math.max(0, (Number(cl.srcStart) || 0) + (sub.sourceStart - (Number(cl.start) || 0)));
-            const sFrames = Math.round(srcStartSec * fps);
-            const dFrames = Math.max(1, Math.round(sub.duration * fps));
-            const isMuted = sub.regionMode === 'mute';
-            const isDucked = sub.regionMode === 'duck';
-            const effGainDb = isMuted ? -60 : (isDucked ? -18 : ((Number(trk.gainDb) || 0) + (Number(cl.gainDb) || 0)));
-            const clipMarkers = [];
-            if (isMuted || isDucked) {
-              clipMarkers.push({
-                OTIO_SCHEMA: 'Marker.1',
-                name: (isDucked ? 'Duck -18 dB' : 'Mute -60 dB') + ' (' + trk.name + ')',
-                color: 'ORANGE',
-                marked_range: otioTR(sFrames, dFrames, fps),
-                metadata: { mode: sub.regionMode }
-              });
-            }
-            aChildren.push({
-              OTIO_SCHEMA: 'Clip.1',
-              name: trk.name || ('Audio ' + (idx + 1)),
-              enabled: !isMuted,
-              source_range: otioTR(sFrames, dFrames, fps),
-              media_reference: {
-                OTIO_SCHEMA: 'ExternalReference.1',
-                target_url: targetUrl,
-                available_range: otioTR(0, availFrames, fps),
-                metadata: {
-                  source_channel_1based: srcCh1,
-                  Resolve_OTIO: { ChannelMapping: srcCh1 }
-                }
-              },
-              effects: [],
-              markers: clipMarkers,
-              metadata: {
-                trackId: trk.id,
-                clipId: cl.id,
-                gainDb: effGainDb,
-                fadeIn: Number(cl.fadeIn) || 0,
-                fadeOut: Number(cl.fadeOut) || 0,
-                source_channel_1based: srcCh1,
-                Resolve_OTIO: { VolumeDb: effGainDb, ChannelMapping: srcCh1 }
-              }
-            });
-            cursorOut = sub.outEnd;
+            const t0 = F(seg.outStart + (s0 - seg.sourceStart)), t1 = F(seg.outStart + (s1 - seg.sourceStart));
+            const last = items[items.length - 1];
+            const a0 = Math.max(t0, last ? last.t1 : 0);
+            if (t1 <= a0) continue;
+            const srcSec = Math.max(0, (Number(cl.srcStart) || 0) + (s0 - cs) + (a0 - t0) / fps);
+            items.push({ kind: 'clip', t0: a0, t1, srcSec, regionMode, cl,
+              gainDb: regionMode === 'mute' ? -60 : (regionMode === 'duck' ? -18 : ((Number(trk.gainDb) || 0) + (Number(cl.gainDb) || 0))) });
           }
         }
       }
-      tracks.push({
-        OTIO_SCHEMA: 'Track.1',
-        name: 'A' + (idx + 1) + ' — ' + (trk.name || ('Audio ' + (idx + 1))),
-        kind: 'Audio',
-        enabled: true,
-        children: aChildren,
-        effects: [],
-        markers: [],
-        metadata: { source_channel_1based: srcCh1 }
-      });
+      // fill holes with gaps
+      const filled = [];
+      let cur = 0;
+      for (const it of items) { if (it.t0 > cur) filled.push({ kind: 'gap', t0: cur, t1: it.t0 }); filled.push(it); cur = it.t1; }
+      return { trk, idx, file, srcCh1, items: filled, path: paths['audio:' + file] || '', sourceDuration: Number(trk.sourceDuration) || duration };
     });
+
+    return { fps, F, duration, outputDuration, totalFrames, cameras, camInfo, keptAudioSegs, cues, v1, stacks, audio, paths };
+  }
+
+  function exportResolveOtio(state, opts) {
+    opts = opts || {};
+    const P = buildResolvePlan(state, opts);
+    const fps = P.fps;
+    // OpenTimelineIO JSON exactly as OTIO 0.15-0.18 (and Resolve's built-in OTIO reader) expect:
+    // Marker.2 (Marker.1 is the legacy schema whose "range" key the upgrader reads -> null -> whole import fails).
+    const RT = (value, rate) => ({ OTIO_SCHEMA: 'RationalTime.1', rate, value });
+    const TR = (start, dur, rate, durRate) => ({ OTIO_SCHEMA: 'TimeRange.1', duration: RT(dur, durRate || rate), start_time: RT(start, rate) });
+    const gap = frames => ({ OTIO_SCHEMA: 'Gap.1', metadata: {}, name: '', source_range: TR(0, frames, fps), effects: [], markers: [], enabled: true });
+    const marker = (name, color, range, meta) => ({ OTIO_SCHEMA: 'Marker.2', metadata: meta || {}, name: String(name), color, marked_range: range, comment: '' });
+    const camRef = cam => {
+      const ci = P.camInfo[cam.id];
+      const fn = cam.filename || ((cam.name || 'camera') + '.mp4');
+      return {
+        OTIO_SCHEMA: 'ExternalReference.1',
+        metadata: { podcastStudio: { sourceTimecode: ci.tcText, mediaRate: ci.rate.num / ci.rate.den } },
+        name: fn,
+        available_range: TR(ci.startFrames, ci.mediaFrames, ci.rate.num / ci.rate.den),
+        available_image_bounds: null,
+        target_url: fileUrlOf(ci.path, fn)
+      };
+    };
+    const camClip = (it, extraMeta, markers) => {
+      const cam = it.cam, ci = P.camInfo[cam.id];
+      const mRate = ci.rate.num / ci.rate.den;
+      const srcF = ci.startFrames + Math.round(it.srcSec * mRate);
+      return {
+        OTIO_SCHEMA: 'Clip.1',
+        metadata: Object.assign({ camId: cam.id, podcastStudio: { camId: cam.id, sourceTimecode: framesToTc(srcF, Math.round(mRate)) } }, extraMeta || {}),
+        name: cam.name || cam.filename || 'Camera',
+        source_range: TR(srcF, it.t1 - it.t0, mRate, fps),
+        effects: [],
+        markers: markers || [],
+        enabled: true,
+        media_reference: camRef(cam)
+      };
+    };
+    const track = (name, kind, children, enabled, meta) => ({
+      OTIO_SCHEMA: 'Track.1', metadata: meta || {}, name, source_range: null, effects: [], markers: [], enabled: enabled !== false, children, kind
+    });
+
+    const tracks = [];
+    const usedCue = new Set();
+    if (P.cameras.length > 0) {
+      const children = P.v1.map(it => {
+        if (it.kind === 'gap') return gap(it.t1 - it.t0);
+        // captions become clip markers (Resolve imports OTIO markers per clip, in the clip's source time)
+        const ci = P.camInfo[it.cam.id];
+        const mRate = ci.rate.num / ci.rate.den;
+        const srcF0 = ci.startFrames + Math.round(it.srcSec * mRate);
+        const ms = [];
+        P.cues.forEach((cue, i) => {
+          const cf = P.F(cue.start);
+          if (usedCue.has(i) || cf < it.t0 || cf >= it.t1) return;
+          usedCue.add(i);
+          ms.push(marker(cue.text, 'YELLOW', TR(srcF0 + Math.round((cf - it.t0) / fps * mRate), Math.max(1, P.F(cue.end) - cf), mRate, fps),
+            { podcastStudio: { type: 'caption', language: state.transcript?.language || 'nl' } }));
+        });
+        return camClip(it, null, ms);
+      });
+      tracks.push(track('V1 - Multicam Cut', 'Video', children, true));
+      for (const st of P.stacks) {
+        tracks.push(track('V' + (st.idx + 2) + ' - ' + (st.cam.name || ('Cam ' + (st.idx + 1))), 'Video',
+          st.items.map(it => it.kind === 'gap' ? gap(it.t1 - it.t0) : camClip(it, { podcastStudioStackLayer: st.idx + 2 })), false, { podcastStudio: { role: 'camera-stack' } }));
+      }
+    } else {
+      tracks.push(track('V1 - Podcast Visual', 'Video', [gap(P.totalFrames)], true));
+    }
+
+    for (const a of P.audio) {
+      const availFrames = Math.max(1, Math.round(a.sourceDuration * fps));
+      const children = a.items.map(it => {
+        if (it.kind === 'gap') return gap(it.t1 - it.t0);
+        const sF = Math.round(it.srcSec * fps);
+        const ms = [];
+        if (it.regionMode) ms.push(marker((it.regionMode === 'duck' ? 'Duck -18 dB' : 'Mute -60 dB') + ' (' + (a.trk.name || '') + ')', 'ORANGE', TR(sF, it.t1 - it.t0, fps), { podcastStudio: { mode: it.regionMode } }));
+        return {
+          OTIO_SCHEMA: 'Clip.1',
+          metadata: { trackId: a.trk.id, clipId: (it.cl && it.cl.id) || '', gainDb: it.gainDb, fadeIn: Number(it.cl && it.cl.fadeIn) || 0, fadeOut: Number(it.cl && it.cl.fadeOut) || 0, source_channel_1based: a.srcCh1 },
+          name: a.trk.name || ('Audio ' + (a.idx + 1)),
+          source_range: TR(sF, it.t1 - it.t0, fps),
+          effects: [],
+          markers: ms,
+          enabled: it.regionMode !== 'mute',
+          media_reference: {
+            OTIO_SCHEMA: 'ExternalReference.1',
+            metadata: { source_channel_1based: a.srcCh1 },
+            name: a.file,
+            available_range: TR(0, availFrames, fps),
+            available_image_bounds: null,
+            target_url: fileUrlOf(a.path, a.file)
+          }
+        };
+      });
+      tracks.push(track('A' + (a.idx + 1) + ' - ' + (a.trk.name || ('Audio ' + (a.idx + 1))), 'Audio', children, true, { podcastStudio: { sourceChannel: a.srcCh1 } }));
+    }
+
+    // captions that fell in a V1 gap (or audio-only projects) + splits -> timeline (stack) markers
+    const stackMarkers = [];
+    P.cues.forEach((cue, i) => {
+      if (usedCue.has(i)) return;
+      const cf = P.F(cue.start);
+      stackMarkers.push(marker(cue.text, 'YELLOW', TR(cf, Math.max(1, P.F(cue.end) - cf), fps), { podcastStudio: { type: 'caption' } }));
+    });
+    for (const sp of (state.splits || [])) {
+      const outT = mapSourceToOutput(sp.time, P.keptAudioSegs);
+      if (outT == null) continue;
+      stackMarkers.push(marker(sp.label || 'Split', 'BLUE', TR(P.F(outT), 1, fps), { podcastStudio: { type: 'split' } }));
+    }
 
     const timeline = {
       OTIO_SCHEMA: 'Timeline.1',
+      metadata: {
+        podcastStudio: {
+          generator: 'Podcast Studio v6.2.5',
+          fps,
+          resolution: Number(state.visual?.resolution || 1080),
+          mastering: state.mastering || { masterMode: 'limiter', truePeakCeilingDb: -1.0, highPass80: true }
+        }
+      },
       name: String(state.title || 'Podcast Studio Timeline'),
-      global_start_time: otioRT(3600 * fps, fps),
+      global_start_time: RT(3600 * fps, fps),
       tracks: {
         OTIO_SCHEMA: 'Stack.1',
+        metadata: {},
         name: 'tracks',
-        children: tracks,
+        source_range: null,
         effects: [],
-        markers: [],
-        metadata: {}
-      },
-      metadata: {
-        generator: 'Podcast Studio v4.1',
-        fps,
-        resolution: Number(state.visual?.resolution || 1080),
-        mastering: state.mastering || { masterMode: 'limiter', truePeakCeilingDb: -1.0, highPass80: true }
+        markers: stackMarkers,
+        enabled: true,
+        children: tracks
       }
     };
     return JSON.stringify(timeline, null, 2);
@@ -2839,178 +2799,118 @@
 
   function exportResolveFcpxml(state, opts) {
     opts = opts || {};
-    const fps = resolveFps(state, opts);
-    const includeCameraStack = opts.includeCameraStack !== false;
-    const duration = Math.max(0.1, Number(state.duration || 0));
+    const P = buildResolvePlan(state, opts);
+    const fps = P.fps;
     const resH = Number(state.visual?.resolution || 1080);
     const resW = resH === 2160 ? 3840 : (resH === 720 ? 1280 : 1920);
-    const cuts = normalizeCuts(state.cuts || [], duration);
-    const allCameras = Array.isArray(state.cameras) ? state.cameras : [];
-    const visibleCameras = allCameras.filter(c => !c.hidden);
-    const cameras = visibleCameras.length > 0 ? visibleCameras : allCameras;
-    const camById = Object.fromEntries(allCameras.map(c => [c.id, c]));
-    const fallbackCamId = cameras[0] ? cameras[0].id : null;
-    const { segments: keptAudioSegs, outputDuration } = computeKeptSegments(duration, cuts);
-    const cues = (Array.isArray(state.customCues) && state.customCues.length > 0)
-      ? state.customCues.slice().sort((a, b) => a.start - b.start)
-      : buildCaptionCues(state.transcript?.words || [], cuts, duration);
+    const tlStart = 3600 * fps;                       // sequence tcStart 01:00:00:00 (frames)
+    const T = frames => fcpRat(frames, fps);          // timeline frames -> rational seconds
+    const camStartRat = (cam, srcSec) => {           // asset-local time: embedded TC + offset, on the media frame grid
+      const ci = P.camInfo[cam.id];
+      return { num: (ci.startFrames + Math.round(srcSec * ci.rate.num / ci.rate.den)) * ci.rate.den, den: ci.rate.num };
+    };
 
-    const fStr = sec => Math.max(0, Math.round(sec * fps)) + '/' + fps + 's';
-    const dStr = sec => Math.max(1, Math.round(sec * fps)) + '/' + fps + 's';
-    const tcStartFrames = 3600 * fps;
-    const tcStr = sec => (tcStartFrames + Math.round(sec * fps)) + '/' + fps + 's';
-
+    const formats = ['    <format id="r1" name="FFVideoFormat' + resH + 'p' + fps + '" frameDuration="' + fcpRat(1, fps) + '" width="' + resW + '" height="' + resH + '"/>'];
+    const formatKey = {};
+    let nextId = 2;
     const assetsXml = [];
     const camAssetRef = {};
-    let nextId = 2;
-    for (const cam of cameras) {
+    for (const cam of P.cameras) {
+      const ci = P.camInfo[cam.id];
+      const w = Number(cam.width) || resW, h = Number(cam.height) || resH;
+      const fk = ci.rate.num + '/' + ci.rate.den + '@' + w + 'x' + h;
+      if (!formatKey[fk]) {
+        formatKey[fk] = 'r' + (nextId++);
+        formats.push('    <format id="' + formatKey[fk] + '" frameDuration="' + fcpRat(ci.rate.den, ci.rate.num) + '" width="' + w + '" height="' + h + '"/>');
+      }
       const rid = 'r' + (nextId++);
       camAssetRef[cam.id] = rid;
-      const fn = cam.filename || (cam.name + '.mp4');
-      assetsXml.push(
-        '    <asset id="' + rid + '" name="' + xmlEscape(cam.name || fn) + '" src="file://./' + xmlEscape(encodeURIComponent(fn)) + '" start="0s" duration="' + dStr(cam.duration || duration) + '" hasVideo="1" hasAudio="1" format="r1"/>'
-      );
+      const fn = cam.filename || ((cam.name || 'camera') + '.mp4');
+      // asset name = the file name (Resolve's media-pool conform is name based); start = the file's own timecode
+      assetsXml.push('    <asset id="' + rid + '" name="' + xmlEscape(fn) + '" start="' + fcpRat(ci.startFrames * ci.rate.den, ci.rate.num) + '" duration="' + fcpRat(ci.mediaFrames * ci.rate.den, ci.rate.num) + '" hasVideo="1" format="' + formatKey[fk] + '" hasAudio="1" videoSources="1" audioSources="1">\n'
+        + '      <media-rep kind="original-media" src="' + xmlEscape(fileUrlOf(ci.path, 'file://./' + encodeURIComponent(fn))) + '"/>\n'
+        + '    </asset>');
+    }
+    const audioAssetByFile = {};
+    const audioChannelsByFile = {};
+    for (const a of P.audio) {
+      if (audioAssetByFile[a.file]) continue;
+      const rid = 'r' + (nextId++);
+      audioAssetByFile[a.file] = rid;
+      audioChannelsByFile[a.file] = Number(a.trk.sourceTotalChannels || (a.file === state.sourceFileName ? state.sourceChannelCount : 0) || a.trk.channelCount || 0);
+      const chs = Number(a.trk.sourceTotalChannels || (a.file === state.sourceFileName ? state.sourceChannelCount : 0) || a.trk.channelCount || 0);
+      assetsXml.push('    <asset id="' + rid + '" name="' + xmlEscape(a.file) + '" start="0s" duration="' + T(Math.max(1, Math.round(a.sourceDuration * fps))) + '" hasVideo="0" hasAudio="1" audioSources="1"'
+        + (chs > 0 ? ' audioChannels="' + chs + '"' : '') + ' audioRate="' + (state.sampleRate || 48000) + '">\n'
+        + '      <media-rep kind="original-media" src="' + xmlEscape(fileUrlOf(a.path, 'file://./' + encodeURIComponent(a.file))) + '"/>\n'
+        + '    </asset>');
     }
 
-    const activeAudioTracks = (state.tracks || []).filter(t => !t.hidden && !t.muted);
-    const audioTracksToExport = activeAudioTracks.length > 0 ? activeAudioTracks : [{ id: 'a1', name: 'Master Audio', sourceFile: state.sourceFileName || 'master.wav', regions: [] }];
-    const audioAssetByFile = {};
-    for (const trk of audioTracksToExport) {
-      const fn = trk.sourceFile || state.sourceFileName || 'master.wav';
-      if (!audioAssetByFile[fn]) {
-        const rid = 'r' + (nextId++);
-        audioAssetByFile[fn] = rid;
-        assetsXml.push(
-          '    <asset id="' + rid + '" name="' + xmlEscape(fn) + '" src="file://./' + xmlEscape(encodeURIComponent(fn)) + '" start="0s" duration="' + dStr(duration) + '" hasVideo="0" hasAudio="1" audioSources="1" audioChannels="' + (state.sourceChannelCount || trk.sourceTotalChannels || trk.channelCount || 2) + '" audioRate="' + (state.sampleRate || 48000) + '"/>'
-        );
+    // Everything that is not on V1 is a connected clip of the FIRST spine item. A connected clip's offset is in its
+    // parent's local time: parentStart + (timeline frame - parent's first frame).
+    const first = P.cameras.length > 0 ? (P.v1[0] || { kind: 'gap', t0: 0, t1: P.totalFrames }) : { kind: 'gap', t0: 0, t1: P.totalFrames };
+    const parentStart = first.kind === 'clip' ? camStartRat(first.cam, first.srcSec) : { num: 0, den: 1 };
+    const childOffset = tlFrame => fcpRat(parentStart.num * fps + (tlFrame - first.t0) * parentStart.den, parentStart.den * fps);
+
+    const nested = [];
+    if (P.cameras.length === 0) {
+      for (const cue of P.cues) nested.push('            <marker start="' + childOffset(P.F(cue.start)) + '" duration="' + T(Math.max(1, P.F(cue.end) - P.F(cue.start))) + '" value="' + xmlEscape(cue.text) + '"/>');
+    }
+    for (const st of P.stacks) {
+      for (const it of st.items) {
+        if (it.kind !== 'clip') continue;
+        const s = camStartRat(it.cam, it.srcSec);
+        nested.push('            <asset-clip ref="' + camAssetRef[it.cam.id] + '" lane="' + (st.idx + 1) + '" offset="' + childOffset(it.t0) + '" name="' + xmlEscape(it.cam.name || ('Cam ' + (st.idx + 1))) + '" start="' + fcpRat(s.num, s.den) + '" duration="' + T(it.t1 - it.t0) + '" srcEnable="video" enabled="0"/>');
+      }
+    }
+    for (const a of P.audio) {
+      const arid = audioAssetByFile[a.file];
+      for (const it of a.items) {
+        if (it.kind !== 'clip') continue;
+        const inner = [];
+        // PolyWAV: pick the mic's channel. Mono WAVs get no channel element (Resolve: 'Invalid audio source reference').
+        if (a.srcCh1 > 1 || Number(audioChannelsByFile[a.file]) > 1) inner.push('              <audio-channel-source srcCh="' + a.srcCh1 + '" role="dialogue"/>');
+        if (it.regionMode === 'mute' || it.regionMode === 'duck') {
+          inner.push('              <adjust-volume amount="' + (it.regionMode === 'mute' ? '-60dB' : '-18dB') + '"/>');
+        } else if (Math.abs(it.gainDb) > 0.05) {
+          inner.push('              <adjust-volume amount="' + (Math.round(it.gainDb * 10) / 10) + 'dB"/>');
+        }
+        const sF = Math.round(it.srcSec * fps);
+        if (it.regionMode) inner.push('              <marker start="' + T(sF) + '" duration="' + T(it.t1 - it.t0) + '" value="' + (it.regionMode === 'duck' ? 'Duck -18 dB' : 'Mute -60 dB') + ' (' + xmlEscape(a.trk.name) + ')"/>');
+        const fi = Number(it.cl && it.cl.fadeIn) || 0, fo = Number(it.cl && it.cl.fadeOut) || 0;
+        if (fi > 0.01) inner.push('              <fadeIn type="easeInOut" duration="' + T(Math.max(1, P.F(fi))) + '"/>');
+        if (fo > 0.01) inner.push('              <fadeOut type="easeInOut" duration="' + T(Math.max(1, P.F(fo))) + '"/>');
+        const open = '            <asset-clip ref="' + arid + '" lane="' + (-(a.idx + 1)) + '" offset="' + childOffset(it.t0) + '" name="' + xmlEscape(a.trk.name || ('Audio ' + (a.idx + 1))) + '" start="' + T(sF) + '" duration="' + T(it.t1 - it.t0) + '" role="dialogue"' + (it.regionMode === 'mute' ? ' enabled="0"' : '');
+        nested.push(inner.length ? open + '>\n' + inner.join('\n') + '\n            </asset-clip>' : open + '/>');
       }
     }
 
     const spineItems = [];
-    if (cameras.length > 0) {
-      const { segments: camSegs } = getEffectiveCameraSegments(duration, cuts, state.cameraCuts || [], fallbackCamId);
-      camSegs.forEach((seg, idx) => {
-        let cam = camById[seg.camId] || cameras[0];
-        if (cam.hidden && cameras[0]) cam = cameras[0];
-        const rid = camAssetRef[cam.id];
-        const tIn = Number(cam.trimIn) || 0, tOut = Number(cam.trimOut) || 0;
-        const off = Number(cam.offsetSec) || 0;
-        const camVisStart = off + tIn;
-        const camVisEnd = off + Math.max(0.1, (cam.duration || duration) - tOut);
-        const effS0 = Math.max(seg.sourceStart, camVisStart);
-        const effS1 = Math.min(seg.sourceEnd, camVisEnd);
-        const leadGap = Math.max(0, effS0 - seg.sourceStart);
-        const effDur = Math.max(0.04, effS1 - effS0);
-        const srcStartSec = Math.max(tIn, effS0 - off);
-        const nested = [];
-
-        for (const cue of cues) {
-          if (cue.start >= seg.outStart - 1e-3 && cue.start < seg.outEnd - 1e-3) {
-            const relStart = srcStartSec + (cue.start - (seg.outStart + leadGap));
-            nested.push('            <marker start="' + fStr(Math.max(0, relStart)) + '" duration="' + dStr(cue.end - cue.start) + '" value="' + xmlEscape(cue.text) + '"/>');
-          }
-        }
-
-        if (idx === 0) {
-          if (includeCameraStack) {
-            cameras.forEach((scam, sIdx) => {
-              const srid = camAssetRef[scam.id];
-              const sIn = Number(scam.trimIn) || 0, sOut = Number(scam.trimOut) || 0;
-              const sOff = Number(scam.offsetSec) || 0;
-              const sVisStart = sOff + sIn;
-              const sVisEnd = sOff + Math.max(0.1, (scam.duration || duration) - sOut);
-              for (const kseg of keptAudioSegs) {
-                const sv0 = Math.max(kseg.sourceStart, sVisStart);
-                const sv1 = Math.min(kseg.sourceEnd, sVisEnd);
-                if (sv1 - sv0 < 1e-3) continue;
-                const sStart = Math.max(sIn, sv0 - sOff);
-                const sLead = sv0 - kseg.sourceStart;
-                nested.push(
-                  '            <asset-clip ref="' + srid + '" lane="' + (sIdx + 1) + '" offset="' + fStr(Math.max(0, srcStartSec + kseg.outStart + sLead - leadGap)) + '" name="' + xmlEscape(scam.name || ('Cam ' + (sIdx + 1))) + '" start="' + fStr(sStart) + '" duration="' + dStr(sv1 - sv0) + '" enabled="0"/>'
-                );
-              }
-            });
-          }
-          audioTracksToExport.forEach((trk, aIdx) => {
-            const fn = trk.sourceFile || state.sourceFileName || 'master.wav';
-            const arid = audioAssetByFile[fn];
-            const srcCh1 = trk.sourceChannel1Based || (Array.isArray(trk.channels) && trk.channels.length ? (trk.channels[0] + 1) : (aIdx + 1));
-            const trkClips = ensureTrackClips(trk, duration).slice().sort((a, b) => a.start - b.start);
-            for (const kseg of keptAudioSegs) {
-              for (const cl of trkClips) {
-                const ov0 = Math.max(kseg.sourceStart, Number(cl.start) || 0);
-                const ov1 = Math.min(kseg.sourceEnd, (Number(cl.start) || 0) + (Number(cl.duration) || 0));
-                if (ov1 - ov0 < 1e-3) continue;
-                const pts = [ov0, ov1];
-                for (const reg of (trk.regions || [])) {
-                  if (reg.start > ov0 + 1e-4 && reg.start < ov1 - 1e-4) pts.push(reg.start);
-                  if (reg.end > ov0 + 1e-4 && reg.end < ov1 - 1e-4) pts.push(reg.end);
-                }
-                pts.sort((a, b) => a - b);
-                for (let pi = 0; pi < pts.length - 1; pi++) {
-                  const s0 = pts[pi], s1 = pts[pi + 1];
-                  if (s1 - s0 < 1e-3) continue;
-                  const mid = (s0 + s1) * 0.5;
-                  let regMode = null;
-                  for (const reg of (trk.regions || [])) {
-                    if (mid >= reg.start && mid <= reg.end) regMode = (reg.mode === 'duck' && regMode !== 'mute') ? 'duck' : 'mute';
-                  }
-                  const srcMediaStart = Math.max(0, (Number(cl.srcStart) || 0) + (s0 - (Number(cl.start) || 0)));
-                  const outOff = srcStartSec + kseg.outStart + (s0 - kseg.sourceStart) - leadGap;
-                  const enabledAttr = regMode === 'mute' ? ' enabled="0"' : '';
-                  const inner = ['              <audio-channel-source srcCh="' + srcCh1 + '" role="dialogue"/>'];
-                  if (regMode === 'mute') {
-                    inner.push('              <adjust-volume amount="-60dB"/>');
-                    inner.push('              <marker start="' + fStr(srcMediaStart) + '" duration="' + dStr(s1 - s0) + '" value="Mute -60 dB (' + xmlEscape(trk.name) + ')"/>');
-                  } else if (regMode === 'duck') {
-                    inner.push('              <adjust-volume amount="-18dB"/>');
-                    inner.push('              <marker start="' + fStr(srcMediaStart) + '" duration="' + dStr(s1 - s0) + '" value="Duck -18 dB (' + xmlEscape(trk.name) + ')"/>');
-                  } else if (Math.abs((Number(trk.gainDb) || 0) + (Number(cl.gainDb) || 0)) > 0.05) {
-                    const gDb = Math.round(((Number(trk.gainDb) || 0) + (Number(cl.gainDb) || 0)) * 10) / 10;
-                    inner.push('              <adjust-volume amount="' + gDb + 'dB"/>');
-                  }
-                  if ((Number(cl.fadeIn) || 0) > 0.01) {
-                    inner.push('              <fadeIn type="easeInOut" duration="' + dStr(cl.fadeIn) + '"/>');
-                  }
-                  if ((Number(cl.fadeOut) || 0) > 0.01) {
-                    inner.push('              <fadeOut type="easeInOut" duration="' + dStr(cl.fadeOut) + '"/>');
-                  }
-                  nested.push(
-                    '            <asset-clip ref="' + arid + '" lane="' + (-(aIdx + 1)) + '" role="dialogue" offset="' + fStr(Math.max(0, outOff)) + '" name="' + xmlEscape(trk.name || ('Audio ' + (aIdx + 1))) + '" start="' + fStr(srcMediaStart) + '" duration="' + dStr(s1 - s0) + '"' + enabledAttr + '>\n' + inner.join('\n') + '\n            </asset-clip>'
-                  );
-                }
-              }
-            }
+    if (P.cameras.length > 0) {
+      const usedCue = new Set();
+      P.v1.forEach((it, idx) => {
+        const kids = [];
+        if (it.kind === 'clip') {
+          const s = camStartRat(it.cam, it.srcSec);
+          P.cues.forEach((cue, i) => {
+            const cf = P.F(cue.start);
+            if (usedCue.has(i) || cf < it.t0 || cf >= it.t1) return;
+            usedCue.add(i);
+            kids.push('            <marker start="' + fcpRat(s.num * fps + (cf - it.t0) * s.den, s.den * fps) + '" duration="' + T(Math.max(1, P.F(cue.end) - cf)) + '" value="' + xmlEscape(cue.text) + '"/>');
           });
         }
-
-        if (nested.length > 0) {
-          spineItems.push(
-            '          <asset-clip ref="' + rid + '" offset="' + tcStr(seg.outStart + leadGap) + '" name="' + xmlEscape(cam.name || 'Camera') + '" start="' + fStr(srcStartSec) + '" duration="' + dStr(effDur) + '">\n' + nested.join('\n') + '\n          </asset-clip>'
-          );
+        if (idx === 0) kids.push(...nested);
+        let open;
+        if (it.kind === 'clip') {
+          const s = camStartRat(it.cam, it.srcSec);
+          open = '          <asset-clip ref="' + camAssetRef[it.cam.id] + '" offset="' + T(tlStart + it.t0) + '" name="' + xmlEscape(it.cam.name || 'Camera') + '" start="' + fcpRat(s.num, s.den) + '" duration="' + T(it.t1 - it.t0) + '" srcEnable="video"';
+          spineItems.push(kids.length ? open + '>\n' + kids.join('\n') + '\n          </asset-clip>' : open + '/>');
         } else {
-          spineItems.push(
-            '          <asset-clip ref="' + rid + '" offset="' + tcStr(seg.outStart + leadGap) + '" name="' + xmlEscape(cam.name || 'Camera') + '" start="' + fStr(srcStartSec) + '" duration="' + dStr(effDur) + '"/>'
-          );
+          open = '          <gap name="Gap" offset="' + T(tlStart + it.t0) + '" start="' + (idx === 0 ? '0s' : T(tlStart + it.t0)) + '" duration="' + T(it.t1 - it.t0) + '"';
+          spineItems.push(kids.length ? open + '>\n' + kids.join('\n') + '\n          </gap>' : open + '/>');
         }
       });
     } else {
-      const nested = [];
-      for (const cue of cues) {
-        nested.push('            <marker start="' + fStr(cue.start) + '" duration="' + dStr(cue.end - cue.start) + '" value="' + xmlEscape(cue.text) + '"/>');
-      }
-      audioTracksToExport.forEach((trk, aIdx) => {
-        const fn = trk.sourceFile || state.sourceFileName || 'master.wav';
-        const arid = audioAssetByFile[fn];
-        for (const kseg of keptAudioSegs) {
-          nested.push(
-            '            <asset-clip ref="' + arid + '" lane="' + (-(aIdx + 1)) + '" role="dialogue" offset="' + fStr(kseg.outStart) + '" name="' + xmlEscape(trk.name || ('Audio ' + (aIdx + 1))) + '" start="' + fStr(kseg.sourceStart) + '" duration="' + dStr(kseg.duration) + '"/>'
-          );
-        }
-      });
-      spineItems.push(
-        '          <gap name="Podcast Timeline" offset="' + tcStr(0) + '" start="0s" duration="' + dStr(outputDuration) + '">\n' + nested.join('\n') + '\n          </gap>'
-      );
+      spineItems.push('          <gap name="Podcast Timeline" offset="' + T(tlStart) + '" start="0s" duration="' + T(P.totalFrames) + '">\n' + nested.join('\n') + '\n          </gap>');
     }
 
     const title = xmlEscape(state.title || 'Podcast Studio Timeline');
@@ -3019,13 +2919,13 @@
       '<!DOCTYPE fcpxml>',
       '<fcpxml version="1.10">',
       '  <resources>',
-      '    <format id="r1" name="FFVideoFormat' + resH + 'p' + fps + '" frameDuration="1/' + fps + 's" width="' + resW + '" height="' + resH + '"/>',
+      ...formats,
       ...assetsXml,
       '  </resources>',
       '  <library>',
       '    <event name="' + title + '">',
       '      <project name="' + title + '">',
-      '        <sequence format="r1" tcStart="' + tcStartFrames + '/' + fps + 's" tcFormat="NDF" duration="' + dStr(outputDuration) + '" audioLayout="stereo" audioRate="' + ((state.sampleRate || 48000) >= 48000 ? '48k' : '44.1k') + '">',
+      '        <sequence format="r1" tcStart="' + T(tlStart) + '" tcFormat="NDF" duration="' + T(P.totalFrames) + '" audioLayout="stereo" audioRate="' + ((state.sampleRate || 48000) >= 48000 ? '48k' : '44.1k') + '">',
       '          <spine>',
       ...spineItems,
       '          </spine>',
@@ -3038,9 +2938,108 @@
     ].join('\n');
   }
 
+  // ---- v6.2.5: embedded timecode of MP4 / MOV camera files, read from the moov header only (zero-copy) ----
+  // src = { size, read(offset, length) -> Promise<Uint8Array> }. Returns
+  // { video: {num, den, fps}, timecode: {frames, num, den, base, drop, text} | null } or null when not ISO-BMFF.
+  async function probeMp4SourceInfo(src) {
+    const be32 = (b, o) => ((b[o] * 16777216) + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3]);
+    const be64 = (b, o) => be32(b, o) * 4294967296 + be32(b, o + 4);
+    const fourcc = (b, o) => String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+    let pos = 0, moov = null, guard = 0;
+    while (pos + 8 <= src.size && guard++ < 10000) {
+      const h = await src.read(pos, 16);
+      if (h.length < 8) break;
+      let size = be32(h, 0); const type = fourcc(h, 4); let hdr = 8;
+      if (size === 1) { if (h.length < 16) break; size = be64(h, 8); hdr = 16; } else if (size === 0) size = src.size - pos;
+      if (guard === 1 && !/^(ftyp|wide|free|mdat|moov|skip|pnot|uuid)$/.test(type)) return null;
+      if (size < hdr) break;
+      if (type === 'moov') {
+        if (size > 256 * 1024 * 1024) throw new Error('moov too large');
+        moov = await src.read(pos + hdr, size - hdr);
+        break;
+      }
+      pos += size;
+    }
+    if (!moov) return null;
+    const boxes = (b, s, e) => {
+      const out = [];
+      let p = s;
+      while (p + 8 <= e) {
+        let size = be32(b, p); const type = fourcc(b, p + 4); let hdr = 8;
+        if (size === 1) { size = be64(b, p + 8); hdr = 16; } else if (size === 0) size = e - p;
+        if (size < hdr || p + size > e) break;
+        out.push({ type, s: p + hdr, e: p + size });
+        p += size;
+      }
+      return out;
+    };
+    const child = (b, box, type) => box && boxes(b, box.s, box.e).find(x => x.type === type);
+    let video = null, tcTrack = null;
+    for (const trak of boxes(moov, 0, moov.length).filter(x => x.type === 'trak')) {
+      const mdia = child(moov, trak, 'mdia');
+      const mdhd = child(moov, mdia, 'mdhd'), hdlr = child(moov, mdia, 'hdlr');
+      if (!mdhd || !hdlr) continue;
+      const handler = fourcc(moov, hdlr.s + 8);
+      const timescale = moov[mdhd.s] === 1 ? be32(moov, mdhd.s + 20) : be32(moov, mdhd.s + 12);
+      const stbl = child(moov, child(moov, mdia, 'minf'), 'stbl');
+      if (!stbl) continue;
+      if (handler === 'vide' && !video) {
+        const stts = child(moov, stbl, 'stts');
+        if (stts && be32(moov, stts.s + 4) > 0) {
+          // dominant sample delta (VFR-safe): the entry covering the most samples
+          let best = 0, delta = 0;
+          const n = be32(moov, stts.s + 4);
+          for (let i = 0; i < n && stts.s + 16 + i * 8 <= stts.e; i++) {
+            const cnt = be32(moov, stts.s + 8 + i * 8), d = be32(moov, stts.s + 12 + i * 8);
+            if (cnt > best && d > 0) { best = cnt; delta = d; }
+          }
+          if (timescale > 0 && delta > 0) {
+            let num = timescale, den = delta;
+            const g = gcdInt(num, den); num /= g; den /= g;
+            const fpsF = num / den;
+            for (const [n2, d2] of [[24000, 1001], [30000, 1001], [60000, 1001]]) { if (Math.abs(fpsF - n2 / d2) < 0.0005) { num = n2; den = d2; } }
+            video = { num, den, fps: num / den };
+          }
+        }
+      } else if (handler === 'tmcd' && !tcTrack) {
+        const stsd = child(moov, stbl, 'stsd');
+        if (!stsd || stsd.s + 8 + 33 > stsd.e) continue;   // tmcd entry is 34 bytes (Canon)
+        const ent = stsd.s + 8;                           // first sample entry
+        if (fourcc(moov, ent + 4) !== 'tmcd') continue;
+        const flags = be32(moov, ent + 20), tScale = be32(moov, ent + 24), fDur = be32(moov, ent + 28), nFrames = moov[ent + 32];
+        const stco = child(moov, stbl, 'stco'), co64 = child(moov, stbl, 'co64');
+        let off = -1;
+        if (stco && be32(moov, stco.s + 4) > 0) off = be32(moov, stco.s + 8);
+        else if (co64 && be32(moov, co64.s + 4) > 0) off = be64(moov, co64.s + 8);
+        if (off < 0 || off + 4 > src.size || !(tScale > 0) || !(fDur > 0)) continue;
+        const sample = await src.read(off, 4);
+        if (sample.length < 4) continue;
+        let num = tScale, den = fDur; const g = gcdInt(num, den); num /= g; den /= g;
+        const base = nFrames || Math.round(num / den);
+        tcTrack = { frames: be32(sample, 0), num, den, base, drop: !!(flags & 1) };
+      }
+    }
+    let timecode = null;
+    if (tcTrack) timecode = Object.assign(tcTrack, { text: framesToTc(tcTrack.frames, tcTrack.base) + (tcTrack.drop ? ' DF' : '') });
+    return { kind: 'mp4', video, timecode };
+  }
+
   // =========================================================================
   // 9. Project Serialization (.podcast.json v2, backward-compatible with v1)
   // =========================================================================
+  /** v6.2.5: embedded camera timecode {frames, num, den, base, drop, text} kept in the project for Resolve exports. */
+  function sanitizeSrcTc(tc) {
+    if (!tc || typeof tc !== 'object') return undefined;
+    const frames = Math.round(Number(tc.frames)), num = Math.round(Number(tc.num)), den = Math.round(Number(tc.den));
+    if (!(frames >= 0) || !(num > 0) || !(den > 0)) return undefined;
+    return { frames, num, den, base: Math.round(Number(tc.base)) || Math.round(num / den), drop: !!tc.drop, text: String(tc.text || '').slice(0, 20) };
+  }
+  function sanitizeSrcRate(r) {
+    if (!r || typeof r !== 'object') return undefined;
+    const num = Math.round(Number(r.num)), den = Math.round(Number(r.den));
+    return (num > 0 && den > 0) ? { num, den } : undefined;
+  }
+
   function serializeProject(state) {
     return JSON.stringify({
       schema: SCHEMA_VERSION,
@@ -3099,7 +3098,9 @@
         relativePath: c.relativePath || undefined,
         linkedAudioTrackId: c.linkedAudioTrackId || undefined,
         grade: c.grade && typeof c.grade === 'object' ? JSON.parse(JSON.stringify(c.grade)) : undefined,
-        detected: c.detected && typeof c.detected === 'object' ? { id: c.detected.id, label: c.detected.label, confidence: c.detected.confidence, reason: c.detected.reason } : undefined
+        detected: c.detected && typeof c.detected === 'object' ? { id: c.detected.id, label: c.detected.label, confidence: c.detected.confidence, reason: c.detected.reason } : undefined,
+        srcTc: sanitizeSrcTc(c.srcTc),
+        srcRate: sanitizeSrcRate(c.srcRate)
       })),
       cameraCuts: (state.cameraCuts || []).map(cc => ({
         id: cc.id, start: Math.round(cc.start * 1000) / 1000, camId: cc.camId
@@ -3233,6 +3234,8 @@
         relativePath: String(c.relativePath || ''),
         linkedAudioTrackId: c.linkedAudioTrackId ? String(c.linkedAudioTrackId) : '',
         grade: c.grade && typeof c.grade === 'object' ? c.grade : undefined,
+        srcTc: sanitizeSrcTc(c.srcTc),
+        srcRate: sanitizeSrcRate(c.srcRate),
         detected: c.detected && typeof c.detected === 'object' ? c.detected : undefined
       })) : [],
       cameraCuts: Array.isArray(obj.cameraCuts) ? obj.cameraCuts.map(cc => ({
@@ -3789,6 +3792,10 @@
     classifyEpisodeFiles,
     exportResolveOtio,
     exportResolveFcpxml,
+    buildResolvePlan,
+    probeMp4SourceInfo,
+    framesToTc,
+    fcpRat,
     ensureTrackClips,
     splitClipAtTime,
     moveClip,

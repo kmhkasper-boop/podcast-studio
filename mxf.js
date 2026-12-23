@@ -397,8 +397,55 @@
     return { channels, sampleRate: probe.sampleRate, startSec: f0 / fps, samples, channelRmsDb, activeChannels, bytesPerSample: bps, channelsPerElement: chPerElem };
   }
 
+
+  /** v6.2.5: TimecodeComponent sets (06.0e.2b.34.02.53.01.01.0d.01.01.01.01.01.14.00) in header metadata:
+   *  0x1501 StartTimecode (frames), 0x1502 RoundedTimecodeBase, 0x1503 DropFrame. */
+  function parseTimecodeComponents(buf) {
+    const out = [];
+    let p = 0;
+    while (p + 17 <= buf.length) {
+      const k = parseKlvAt(buf, p);
+      if (!k) break;
+      const valOff = p + k.hdr;
+      if (k.key[4] === 0x02 && k.key[5] === 0x53 && k.key[8] === 0x0d && k.key[9] === 0x01 && k.key[10] === 0x01 && k.key[11] === 0x01 &&
+          k.key[12] === 0x01 && k.key[13] === 0x01 && k.key[14] === 0x14 && valOff + k.len <= buf.length) {
+        const tags = parseLocalSet(buf, valOff, k.len);
+        if (tags[0x1501] && tags[0x1501].length >= 8 && tags[0x1502]) {
+          out.push({ frames: u64(tags[0x1501], 0), base: u16(tags[0x1502], 0), drop: !!(tags[0x1503] && tags[0x1503][0]) });
+        }
+      }
+      p = valOff + k.len;
+    }
+    return out;
+  }
+
+  /** v6.2.5: start timecode of an MXF file from its header partition only (a few hundred KB, zero-copy). */
+  async function probeMxfTimecode(src) {
+    const runIn = await findHeader(src);
+    if (runIn < 0) return null;
+    const h = await src.read(runIn, 17 + 8 + 4 * 16 + 80);
+    const k = parseKlvAt(h, 0);
+    if (!k || !isPartitionKey(k.key)) return null;
+    const full = k.hdr + k.len <= h.length ? h : await src.read(runIn, k.hdr + k.len);
+    const pp = parsePartitionPack(full.subarray(k.hdr, k.hdr + k.len), k.hdr);
+    if (!pp.headerByteCount) return null;
+    const metaStart = await skipFill(src, runIn + k.hdr + k.len);
+    const meta = await src.read(metaStart, Math.min(pp.headerByteCount, 8 * 1024 * 1024));
+    const tcs = parseTimecodeComponents(meta);
+    if (!tcs.length) return null;
+    const tc = tcs.find(t => t.frames > 0) || tcs[0];
+    const base = tc.base || 25;
+    // 30/60 with drop-frame (or rounded 30/60 bases from NTSC cameras) are 1001-rate; everything else integer
+    const ntsc = tc.drop;
+    const num = ntsc ? base * 1000 : base, den = ntsc ? 1001 : 1;
+    const p2 = n => String(n).padStart(2, '0');
+    const s = Math.floor(tc.frames / base);
+    const text = p2(Math.floor(s / 3600) % 24) + ':' + p2(Math.floor(s / 60) % 60) + ':' + p2(s % 60) + ':' + p2(tc.frames % base) + (tc.drop ? ' DF' : '');
+    return { kind: 'mxf', video: { num, den, fps: num / den }, timecode: { frames: tc.frames, num, den, base, drop: tc.drop, text } };
+  }
+
   /** Same-stem .MXF original next to an .mp4/.mov (used as the audio source when the mp4 has none). */
   function sidecarStem(name) { return String(name || '').replace(/\.[^.\/\\]+$/, '').toLowerCase(); }
 
-  return { probeMxf, readMxfAudioWindow, readFrameSound, essenceFileOffset, decodePcm, parseHeaderMetadata, parseIndexSegment, findHeader, sidecarStem };
+  return { probeMxf, probeMxfTimecode, parseTimecodeComponents, readMxfAudioWindow, readFrameSound, essenceFileOffset, decodePcm, parseHeaderMetadata, parseIndexSegment, findHeader, sidecarStem };
 });

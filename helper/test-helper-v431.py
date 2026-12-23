@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helper v4.3.1-4.3.4 tests: zero cumulative A/V drift over many camera switches, caption PNG burn-in, ENOSPC -> 507, /Volumes walk fallback, Finder-accurate disk space, realistic space estimate, orphan cleanup, zero-copy render, streamed multipart uploads + /api/render (audio-only, photos/inserts, multicam switching,
+"""Helper v4.3.1-4.3.5 tests: zero cumulative A/V drift over many camera switches, caption PNG burn-in, ENOSPC -> 507, /Volumes walk fallback, Finder-accurate disk space, realistic space estimate, orphan cleanup, zero-copy render, streamed multipart uploads + /api/render (audio-only, photos/inserts, multicam switching,
 take-trim offsets, >2 GiB upload without RAM spike, clean JSON errors)."""
 import http.client, json, os, subprocess, sys, tempfile, time, importlib.util, uuid
 from pathlib import Path
@@ -11,7 +11,7 @@ def check(c, m):
     results.append(bool(c)); print(('PASS ' if c else 'FAIL ') + m, flush=True)
 
 spec = importlib.util.spec_from_file_location('srv', HELPER); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
-check(srv.VERSION == '4.3.4', 'VERSION is 4.3.4')
+check(srv.VERSION == '4.3.5', 'VERSION is 4.3.5')
 G = 1 << 30
 check(srv.render_space_needed(79 * 10**9) == 79 * 10**9 + 8 * G and srv.render_space_needed(10**9) == 10**9 + 2 * G and srv.render_space_needed(20 * G) == 25 * G,
       'render_space_needed = upload x1.0 + MP4 room (25%%, 2..8 GiB), not 2x: 79 GB upload -> %.1f GB' % (srv.render_space_needed(79 * 10**9) / 1e9))
@@ -102,7 +102,7 @@ try:
     for i in range(80):
         try: s, d = get('/api/health'); break
         except Exception: time.sleep(0.1)
-    check(s == 200 and json.loads(d)['version'] == '4.3.4' and json.loads(d).get('diskFreeBytes', 0) > 0, 'health reports 4.3.4 + diskFreeBytes')
+    check(s == 200 and json.loads(d)['version'] == '4.3.5' and json.loads(d).get('diskFreeBytes', 0) > 0, 'health reports 4.3.5 + diskFreeBytes')
 
     # 1. audio-only, no photos/inserts
     plan = {'resolution': 720, 'fps': 25, 'ceilingDb': -1.0, 'highPass80': False, 'makeupDb': 0, 'duration': 20.0, 'videoPieces': [], 'overlays': []}
@@ -330,6 +330,10 @@ t0 = time.time()
 fnd = srv.locate_media_files([{'key': 'cam_0', 'name': "C0001 'take'.MP4", 'size': 12345}, {'key': 'cam_1', 'name': 'C0002.MP4', 'size': 999},
                                {'key': 'cam_2', 'name': 'C0003.MP4', 'size': 51}, {'key': 'cam_3', 'name': 'C0004.MP4', 'size': 10}])
 check(fnd == {'cam_0': os.path.realpath(deep / "C0001 'take'.MP4")} and time.time() - t0 < 5, f'9. walk fallback finds the T7 file (apostrophe name) in {time.time()-t0:.2f}s; .Trashes, wrong size and too-deep ignored: {fnd}')
+# 9b. v4.3.5: mic WAVs (aud_N keys) are found too (Resolve .otio/.fcpxml absolute paths); other key shapes still refused
+(deep / 'Track1-Mic 1.wav').write_bytes(b'w' * 4321)
+fnd2 = srv.locate_media_files([{'key': 'aud_1', 'name': 'Track1-Mic 1.wav', 'size': 4321}, {'key': 'mic_1', 'name': 'Track1-Mic 1.wav', 'size': 4321}, {'key': 'aud_2', 'name': '../x.wav', 'size': 1}])
+check(fnd2 == {'aud_1': os.path.realpath(deep / 'Track1-Mic 1.wav')}, f'9b. aud_N mic WAV located, mic_1 / path names refused: {fnd2}')
 
 log = (base / 'helper.log').read_text()
 check('Traceback' not in log, 'no Python tracebacks in the helper log')

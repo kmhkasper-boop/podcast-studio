@@ -108,7 +108,7 @@ def run(url, real_dir=None):
             pg.route("http://127.0.0.1:8789/api/transcribe", transcribe)
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5")
             ok("v4.6 shell loaded")
             for f in ("whisper-worker.js", "mxf.js", "livemix.js"):
                 assert urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode() == 200, f
@@ -295,7 +295,9 @@ def run(url, real_dir=None):
             pg.uncheck("#resolveSrtChk"); pg.click("#exportOtioBtn"); pg.wait_for_timeout(1000)
             assert [d.suggested_filename for d in downloads if d.suggested_filename.endswith(".srt")] == []
             otio = json.load(open([d for d in downloads if d.suggested_filename.endswith(".otio")][0].path(), encoding="utf-8"))
-            caps = [m for t in otio["tracks"]["children"] for m in t.get("markers", []) if m.get("metadata", {}).get("podcastStudioType") == "caption"]
+            # v6.2.5: captions are clip markers (Marker.2) on the V1 clips, timeline markers only where V1 has a gap
+            all_markers = [m for t in otio["tracks"]["children"] for c in t.get("children", []) for m in c.get("markers", [])] + otio["tracks"].get("markers", [])
+            caps = [m for m in all_markers if m.get("metadata", {}).get("podcastStudio", {}).get("type") == "caption"]
             assert len(caps) >= 2 and caps[0]["color"] == "YELLOW"
             ok("Resolve export: captions are markers in .fcpxml/.otio (%d cue markers) and a matching .srt downloads alongside (untick to skip); the card explains the Import ▸ Subtitle step" % len(caps))
             pg.check("#resolveSrtChk")

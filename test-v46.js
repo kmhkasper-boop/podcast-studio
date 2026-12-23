@@ -180,7 +180,7 @@ test('.fcpxml and .otio carry captions as MARKERS (one per cue, caption text as 
   assert.ok(!/<caption[ >]|<title[ >]/.test(xml), 'no subtitle/title elements are emitted');
   const otio = JSON.parse(L.exportResolveOtio(baseState));
   const v1 = otio.tracks.children.find(t => t.kind === 'Video');
-  const caps = v1.markers.filter(m => m.metadata && m.metadata.podcastStudioType === 'caption');
+  const caps = v1.children.flatMap(c => c.markers || []).concat(otio.tracks.markers || []).filter(m => m.metadata && m.metadata.podcastStudio && m.metadata.podcastStudio.type === 'caption');
   assert.strictEqual(caps.length, pkg.cueCount); assert.ok(caps.every(m => m.color === 'YELLOW' && m.name));
   assert.deepStrictEqual(caps.map(m => m.name), pkg.cues.map(c => c.text));
   assert.ok(!JSON.stringify(otio).includes('"Subtitle'));

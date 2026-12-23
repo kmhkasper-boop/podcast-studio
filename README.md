@@ -1,8 +1,15 @@
-# Podcast Studio (v6.2)
+# Podcast Studio (v6.2.5)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
+
+## What's New in v6.2.5 — DaVinci Resolve import fixed (.otio loads, Canon cameras relink)
+- **.otio loads in Resolve again:** markers are written as the stock OpenTimelineIO `Marker.2` schema. The old `Marker.1` label made OTIO's upgrader look for a legacy `range` key, every marker range became empty and Resolve stopped with "failed to import OTIO timeline".
+- **Cameras with embedded timecode relink (.fcpxml and .otio):** the app reads each camera's start timecode and frame rate straight from the file header (MP4/MOV `tmcd` track, MXF timecode component — a few hundred KB, never the media) and writes every source time in that timecode space (e.g. a Canon MP4 that starts at 01:23:45:12). Before, clips said "starts at 00:00:00:00" and Resolve refused to link them ("Mismatch between specified target timecodes … and located file timecodes").
+- Each camera gets its own FCPXML format (e.g. 25p on a 24p timeline), asset names are the real file names, V1 sits on the exact timeline frame grid (no 1-frame overlaps), camera clips are video-only (scratch audio never exported), mono mic WAVs carry no bogus channel mapping, captions are clip markers.
+- With the Mac Helper (v4.3.5) running, `.otio`/`.fcpxml` carry absolute `file://` paths to the camera originals and mic WAVs.
+- Tests: `node test-v625.js` (9, incl. synthetic MP4/MOV/MXF timecode fixtures and a parse with the real OpenTimelineIO library).
 
 ## What's New in v6.2 — take length, linked audio, speaker pictures, reliable save/load
 - **Take length (In/Out):** yellow IN/OUT handles on the ruler (dimmed outside), `[`/`]` set In/Out at the playhead, the ⟦⟧ button left of the ruler opens exact timecodes, and Export has Start/End with ±1-frame nudges. Browser export, captions and Mac Helper renders start exactly at Take In. (Collapse panel B moved to `}`.)
