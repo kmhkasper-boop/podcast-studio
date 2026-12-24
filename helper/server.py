@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.3.5"
+VERSION = "4.4.0"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -1253,7 +1253,7 @@ class HelperHandler(BaseHTTPRequestHandler):
                 "zeroCopyRender": sys.platform == "darwin",
                 "storyboardPreviews": True,
                 "captionsProres4444": True,
-                "capabilities": {"captions_prores4444": True, "storyboard_previews": True, "local_folder_mode": True, "locate_media": sys.platform == "darwin"},
+                "capabilities": {"captions_prores4444": True, "captions_prores4444_binary": True, "storyboard_previews": True, "local_folder_mode": True, "locate_media": sys.platform == "darwin"},
             })
             return
         if protected and not self._check_token():
@@ -1296,8 +1296,10 @@ class HelperHandler(BaseHTTPRequestHandler):
             return
         try:
             if path in self.JSON_POSTS:
-                if not self._check_json_ct():
-                    return
+                # v4.4.0: Storyboard Studio may send large / 4K caption frames as binary multipart instead of base64 JSON
+                if not (path == "/api/captions-prores4444" and self._is_multipart()):
+                    if not self._check_json_ct():
+                        return
                 if not self._check_token():
                     return
                 if path == "/api/proxy-local":
@@ -1756,9 +1758,16 @@ class HelperHandler(BaseHTTPRequestHandler):
         self._send_json(202, {"ok": True, "jobId": job_id, "total": len(clips)})
 
 
+    def _is_multipart(self):
+        return (self.headers.get("Content-Type", "") or "").lower().startswith("multipart/form-data")
+
     def _handle_captions_prores(self):
         if not has_tool("ffmpeg"):
             raise HttpError(500, "ffmpeg not found on PATH")
+        if self._is_multipart():
+            job_id, total, uniq = start_captions_prores_multipart_job(self)
+            self._send_json(202, {"ok": True, "jobId": job_id, "total": total, "uniqueFrames": uniq})
+            return
         body = self._read_json_body(limit=CAPTION_BODY_LIMIT)
         job_id, total, uniq = start_captions_prores_job(body)
         self._send_json(202, {"ok": True, "jobId": job_id, "total": total, "uniqueFrames": uniq})
@@ -1909,6 +1918,77 @@ def start_captions_prores_job(body):
         JOBS[job_id] = {"jobId": job_id, "kind": "captions-prores4444", "status": "running", "done": 0, "total": total,
                         "progress": 0.0, "skipped": 0, "created": 0, "errors": [], "currentFile": os.path.basename(out),
                         "outputPath": out, "frames": total, "uniqueFrames": uniq, "fps": fps_num, "startedAt": time.time()}
+    threading.Thread(target=run_captions_prores_job, args=(job_id, seq_dir, fps_arg, out, tmp), daemon=True).start()
+    return job_id, total, uniq
+
+
+def _register_captions_job(out, total, uniq, fps_num):
+    job_id = uuid.uuid4().hex
+    with JOBS_LOCK:
+        old = [k for k, j in JOBS.items() if j["status"] != "running" and time.time() - j.get("finishedAt", time.time()) > 3600]
+        for k in old:
+            JOBS.pop(k, None)
+        JOBS[job_id] = {"jobId": job_id, "kind": "captions-prores4444", "status": "running", "done": 0, "total": total,
+                        "progress": 0.0, "skipped": 0, "created": 0, "errors": [], "currentFile": os.path.basename(out),
+                        "outputPath": out, "frames": total, "uniqueFrames": uniq, "fps": fps_num, "startedAt": time.time()}
+    return job_id
+
+
+def start_captions_prores_multipart_job(handler):
+    """v4.4.0: binary upload. Parts: 'meta' = JSON {title, fps, outputDir, frameOrder:[ids]}, plus one file part per
+    unique frame whose field name is the frame id and whose filename ends in .png. Streamed to disk (1 MiB reads),
+    so 4K caption sequences of several GB work without base64 or a JSON body limit."""
+    tmp = tempfile.mkdtemp(prefix="sb-captions-")  # same as the JSON path; the job thread removes it
+    try:
+        os.chmod(tmp, 0o700)
+        fields, files = parse_multipart_to_dir(handler, tmp, max_field_bytes=64 << 20)
+        try:
+            meta = json.loads(fields.get("meta") or "{}")
+        except ValueError:
+            raise HttpError(400, "meta is not valid JSON")
+        if not isinstance(meta, dict):
+            raise HttpError(400, "meta must be a JSON object")
+        fps_arg, fps_num = parse_caption_fps(meta.get("fps"))
+        out_dir = caption_output_dir(meta.get("outputDir"))
+        order = meta.get("frameOrder")
+        if not files:
+            raise HttpError(400, "Missing unique PNG frames (or pngDir)")
+        if not isinstance(order, list) or not order:
+            raise HttpError(400, "Missing frameOrder")
+        if len(files) > CAPTION_MAX_UNIQUE:
+            raise HttpError(413, "Too many unique frames")
+        if len(order) > CAPTION_MAX_FRAMES:
+            raise HttpError(413, "Too many frames")
+        sizes = set()
+        for fid, (_fn, fp) in files.items():
+            if not FRAME_ID_RE.match(str(fid)):
+                raise HttpError(400, "Invalid frame id")
+            with open(fp, "rb") as f:
+                head = f.read(33)
+            if not head.startswith(PNG_SIG) or len(head) < 33:
+                raise HttpError(400, f"Frame {fid} is not a PNG image")
+            sizes.add(png_size(head))
+        for fid in order:
+            if not isinstance(fid, str) or fid not in files:
+                raise HttpError(400, "frameOrder references unknown frame id")
+        if len(sizes) != 1:
+            raise HttpError(400, "All caption frames must have the same width and height")
+        w, h = sizes.pop()
+        if not (16 <= w <= 8192 and 16 <= h <= 8192):
+            raise HttpError(400, "Caption frame size out of range")
+        seq_dir = os.path.join(tmp, "seq")
+        os.mkdir(seq_dir)
+        for k, fid in enumerate(order, 1):
+            os.symlink(files[fid][1], os.path.join(seq_dir, f"caption_{k:06d}.png"))
+        out = pick_caption_output(out_dir, meta.get("title") or "", fps_num)
+        total, uniq = len(order), len(files)
+        job_id = _register_captions_job(out, total, uniq, fps_num)
+    except HttpError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     threading.Thread(target=run_captions_prores_job, args=(job_id, seq_dir, fps_arg, out, tmp), daemon=True).start()
     return job_id, total, uniq
 

@@ -11,7 +11,7 @@ def check(c, m):
     results.append(bool(c)); print(('PASS ' if c else 'FAIL ') + m, flush=True)
 
 spec = importlib.util.spec_from_file_location('srv', HELPER); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
-check(srv.VERSION == '4.3.5', 'VERSION is 4.3.5')
+check(srv.VERSION == '4.4.0', 'VERSION is 4.4.0')
 G = 1 << 30
 check(srv.render_space_needed(79 * 10**9) == 79 * 10**9 + 8 * G and srv.render_space_needed(10**9) == 10**9 + 2 * G and srv.render_space_needed(20 * G) == 25 * G,
       'render_space_needed = upload x1.0 + MP4 room (25%%, 2..8 GiB), not 2x: 79 GB upload -> %.1f GB' % (srv.render_space_needed(79 * 10**9) / 1e9))
@@ -102,7 +102,7 @@ try:
     for i in range(80):
         try: s, d = get('/api/health'); break
         except Exception: time.sleep(0.1)
-    check(s == 200 and json.loads(d)['version'] == '4.3.5' and json.loads(d).get('diskFreeBytes', 0) > 0, 'health reports 4.3.5 + diskFreeBytes')
+    check(s == 200 and json.loads(d)['version'] == '4.4.0' and json.loads(d).get('diskFreeBytes', 0) > 0, 'health reports 4.4.0 + diskFreeBytes')
 
     # 1. audio-only, no photos/inserts
     plan = {'resolution': 720, 'fps': 25, 'ceilingDb': -1.0, 'highPass80': False, 'makeupDb': 0, 'duration': 20.0, 'videoPieces': [], 'overlays': []}

@@ -1,4 +1,4 @@
-# Podcast Studio Helper (v4.3.5 — Optional Local Companion)
+# Podcast Studio Helper (v4.4.0 — Optional Local Companion)
 
 Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
@@ -43,6 +43,14 @@ python3 server.py --port 8789
 ```
 
 
+## v4.4.0 — Large / 4K caption exports from Storyboard Studio
+
+- `POST /api/captions-prores4444` also accepts the caption frames as binary `multipart/form-data`
+  (part `meta` = JSON with title, fps, outputDir and frameOrder, plus one PNG part per unique frame), streamed
+  straight to disk. Storyboard Studio v5.7.1 uses this for large / 4K ProRes 4444 caption exports, which used to
+  fail in the browser with "Invalid string length" (one giant base64 JSON upload). `/api/health` reports
+  `capabilities.captions_prores4444_binary: true`. The old JSON upload (128 MB limit) still works for older app versions.
+
 ## v4.3.5 — DaVinci Resolve export finds your mic WAVs too (Podcast Studio v6.2.5)
 
 - /api/locate-media also accepts aud_N keys, so the app can write absolute file:// paths for the mic WAVs
@@ -82,7 +90,7 @@ python3 server.py --port 8789
 - Uses the Apple Silicon hardware H.264 encoder (h264_videotoolbox) when it works on this Mac, with automatic libx264 fallback.
 - Every failure now returns a clear JSON error message (shown in Podcast Studio) instead of a bare 500.
 - Updating: double-click **install.command** (if macOS blocks it: right-click → Open). It replaces the old helper and
-  restarts it; check http://127.0.0.1:8789/api/health shows "version": "4.3.5".
+  restarts it; check http://127.0.0.1:8789/api/health shows "version": "4.4.0".
 
 ## v4.3.0 — Podcast Studio v6.2 renders
 
