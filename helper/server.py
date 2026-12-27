@@ -11,6 +11,8 @@ Provides:
   POST /api/render-local         - Native render straight from local files (token required, source fps preserved)
   POST /api/storyboard-previews  - Storyboard Studio: background job making <clip dir>/_previews/<stem>.preview.mp4
   POST /api/captions-prores4444 - Storyboard Studio: alpha captions -> ProRes 4444 (yuva444p10le) .mov job
+  POST /api/reveal               - Storyboard Studio v5.8: show a board file in Finder (open -R) by absolute path, or by
+                                   name + byte size + relative path inside the opened project folder (token required)
   GET  /api/job/<id>             - Progress of a background job (token required)
   GET  /api/proxy-file?name=...  - Download a cached proxy (token required)
 
@@ -25,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.4.0"
+VERSION = "4.4.1"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -285,6 +287,191 @@ def locate_media_files(items):
             size = next(z for k, n, z in missing if k == key)
             accept(key, cand, size)
     return found
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# v4.4.1: Reveal in Finder for Storyboard Studio. A browser (File System Access API / webkitdirectory) only knows a file's
+# name, byte size, its path relative to the opened folder and that folder's name, never the absolute path. Find the file
+# (remembered project folder, then Spotlight by exact name, then a bounded walk of /Volumes for exFAT drives Spotlight does
+# not index), accept only exact byte-size matches inside $HOME / /Volumes / /tmp, prefer the longest matching path tail
+# (<folderName>/<relPath>), and run  open -R <file>.
+REVEAL_ROOT_CACHE = {}  # folderName -> [absolute project folders found earlier, newest first] (the next reveal in the same project is instant)
+REVEAL_LOCK = threading.Lock()
+
+
+def reveal_roots():
+    roots = list(allowed_roots())
+    for extra in ("/tmp", tempfile.gettempdir()):
+        try:
+            r = os.path.realpath(extra)
+        except OSError:
+            continue
+        if r not in roots:
+            roots.append(r)
+    return roots
+
+
+def reveal_path_ok(real):
+    if not any(_inside(real, r) for r in reveal_roots()):
+        return False
+    home = os.path.realpath(os.path.expanduser("~"))
+    for d in SENSITIVE_HOME_DIRS:
+        sens = os.path.join(home, d)
+        if _inside(real, sens) or _inside(real, os.path.realpath(sens)):
+            return False
+    tok_dir = os.path.realpath(os.path.dirname(token_file_path()))
+    if _inside(real, tok_dir):
+        return False
+    return True
+
+
+def _rel_parts(rel):
+    rel = str(rel or "").replace("\\", "/")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if any(p == ".." or "\x00" in p for p in parts):
+        raise HttpError(400, "relPath must stay inside the project folder")
+    return parts
+
+
+def _tail_score(cand, tail):
+    """How many trailing path components of cand match tail (compared case-insensitively, NFC)."""
+    import unicodedata
+    cp = [unicodedata.normalize("NFC", x).lower() for x in cand.split(os.sep) if x]
+    tp = [unicodedata.normalize("NFC", x).lower() for x in tail]
+    n = 0
+    while n < len(cp) and n < len(tp) and cp[-1 - n] == tp[-1 - n]:
+        n += 1
+    return n
+
+
+def _size_ok(p, size):
+    try:
+        return os.path.isfile(p) and (size is None or os.path.getsize(p) == size)
+    except OSError:
+        return False
+
+
+def _reveal_walk(name, size, folder, rel, roots, budget_s=6.0, max_depth=8):
+    """Bounded walk: returns (direct_hit, name_matches). A folder named like the project folder is checked directly."""
+    hits = []; t_end = time.time() + budget_s
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        base_depth = root.rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            if time.time() > t_end:
+                return None, hits
+            depth = dirpath.count(os.sep) - base_depth
+            if folder and rel and os.path.basename(dirpath) == folder:
+                cand = os.path.join(dirpath, *rel)
+                if _size_ok(cand, size):
+                    return cand, hits
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in WALK_SKIP and not d.endswith((".app", ".photoslibrary", ".fcpbundle", ".lrdata", ".lrcat-data"))] if depth < max_depth else []
+            if name in filenames:
+                fp = os.path.join(dirpath, name)
+                if _size_ok(fp, size):
+                    hits.append(fp)
+    return None, hits
+
+
+def find_reveal_target(body):
+    """Returns (abs_path, method, ambiguous_count). Raises HttpError(404/400/403)."""
+    if not isinstance(body, dict):
+        raise HttpError(400, "Expected a JSON object")
+    raw = body.get("path")
+    if raw:
+        p = os.path.expanduser(str(raw).strip())
+        if "\x00" in p or not os.path.isabs(p):
+            raise HttpError(400, "path must be an absolute path")
+        real = os.path.realpath(p)
+        if not reveal_path_ok(real):
+            raise HttpError(403, "path is outside the allowed folders ($HOME, /Volumes, /tmp)")
+        if not os.path.exists(real):
+            raise HttpError(404, "Not found: " + str(raw))
+        return real, "path", 0
+    name = str(body.get("name") or "").strip()
+    rel = _rel_parts(body.get("relPath"))
+    if not name and rel:
+        name = rel[-1]
+    if not name or len(name) > 255 or "/" in name or "\x00" in name:
+        raise HttpError(400, "Send either an absolute path or name (+ size, relPath, folderName)")
+    if rel and rel[-1] != name:
+        rel = rel + [name]
+    if not rel:
+        rel = [name]
+    size = body.get("size")
+    try:
+        size = int(size) if size is not None and str(size) != "" else None
+    except (TypeError, ValueError):
+        raise HttpError(400, "size must be a number of bytes")
+    if size is not None and size < 0:
+        raise HttpError(400, "size must be >= 0")
+    folder = str(body.get("folderName") or "").strip()
+    if "/" in folder or "\x00" in folder or folder in (".", ".."):
+        folder = ""
+    tail = ([folder] if folder else []) + rel
+    # 1) the project folder found earlier
+    with REVEAL_LOCK:
+        cached = list(REVEAL_ROOT_CACHE.get(folder) or []) if folder else []
+    for root in cached:
+        cand = os.path.realpath(os.path.join(root, *rel))
+        if reveal_path_ok(cand) and _size_ok(cand, size):
+            return cand, "cache", 0
+    cands = []
+    seen = set()
+    def add(c):
+        try:
+            real = os.path.realpath(c)
+        except OSError:
+            return
+        if real in seen or not reveal_path_ok(real) or not _size_ok(real, size):
+            return
+        seen.add(real); cands.append(real)
+    method = "spotlight"
+    # 2) Spotlight, exact file name
+    if sys.platform == "darwin" and has_tool("mdfind") and not any(c in name for c in "'\"\\*\n"):
+        try:
+            r = subprocess.run(["mdfind", "-0", "kMDItemFSName == '%s'" % name], capture_output=True, timeout=10)
+            for c in [x.decode("utf-8", "replace") for x in r.stdout.split(b"\0") if x]:
+                add(c)
+        except Exception:
+            pass
+    best = max((_tail_score(c, tail) for c in cands), default=0)
+    # 3) bounded walk (external exFAT drives are not in Spotlight; on other systems the allowed roots)
+    if best < len(tail):
+        roots = _walk_roots() if (sys.platform == "darwin" or os.environ.get("PODCAST_HELPER_WALK_ROOTS")) else reveal_roots()
+        direct, hits = _reveal_walk(name, size, folder, rel, roots)
+        if direct:
+            add(direct)
+        for h in hits:
+            add(h)
+        if direct or hits:
+            method = "walk" if not best else method
+    if not cands:
+        raise HttpError(404, "Could not find %s (%s bytes) on this Mac" % (name, size if size is not None else "?"))
+    scored = sorted(cands, key=lambda c: (-_tail_score(c, tail), len(c), c))
+    top = _tail_score(scored[0], tail)
+    same = [c for c in scored if _tail_score(c, tail) == top]
+    if len(same) > 1 and (top <= 1 or top < len(tail)):
+        raise HttpError(409, "%d files named %s with this size and no matching project folder; open the project folder in the app so it can send its folder name" % (len(same), name))
+    pick = scored[0]
+    if folder and top >= len(tail):
+        root = pick
+        for _ in rel:
+            root = os.path.dirname(root)
+        with REVEAL_LOCK:
+            lst = [r for r in (REVEAL_ROOT_CACHE.get(folder) or []) if r != root]
+            REVEAL_ROOT_CACHE[folder] = ([root] + lst)[:4]
+    return pick, method, len(same) - 1
+
+
+def reveal_in_finder(real):
+    """open -R on macOS. PODCAST_HELPER_REVEAL_DRYRUN=1 (tests) or another OS: report only."""
+    if os.environ.get("PODCAST_HELPER_REVEAL_DRYRUN") == "1" or sys.platform != "darwin" or not has_tool("open"):
+        return False
+    subprocess.Popen(["open", "-R", real], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
+
 
 def parse_multipart_to_dir(handler, tmpdir, max_field_bytes=16 << 20, need_fn=None):
     """v4.3.1: stream a multipart/form-data upload straight from the socket into tmpdir.
@@ -1253,7 +1440,8 @@ class HelperHandler(BaseHTTPRequestHandler):
                 "zeroCopyRender": sys.platform == "darwin",
                 "storyboardPreviews": True,
                 "captionsProres4444": True,
-                "capabilities": {"captions_prores4444": True, "captions_prores4444_binary": True, "storyboard_previews": True, "local_folder_mode": True, "locate_media": sys.platform == "darwin"},
+                "reveal": True,
+                "capabilities": {"captions_prores4444": True, "captions_prores4444_binary": True, "storyboard_previews": True, "local_folder_mode": True, "locate_media": sys.platform == "darwin", "reveal": True},
             })
             return
         if protected and not self._check_token():
@@ -1280,7 +1468,7 @@ class HelperHandler(BaseHTTPRequestHandler):
             return self._send_json(200, snap)
         self._send_json(404, {"ok": False, "error": "Not found"})
 
-    JSON_POSTS = ("/api/proxy-local", "/api/render-local", "/api/storyboard-previews", "/api/captions-prores4444", "/api/locate-media")
+    JSON_POSTS = ("/api/proxy-local", "/api/render-local", "/api/storyboard-previews", "/api/captions-prores4444", "/api/locate-media", "/api/reveal")
     UPLOAD_POSTS = ("/api/proxy", "/api/transcribe", "/api/render")
 
     def do_POST(self):
@@ -1314,6 +1502,12 @@ class HelperHandler(BaseHTTPRequestHandler):
                     if not isinstance(items, list):
                         raise HttpError(400, "files must be a list of {key, name, size}")
                     self._send_json(200, {"ok": True, "found": locate_media_files(items)})
+                elif path == "/api/reveal":
+                    body = self._read_json_body(limit=64 * 1024)
+                    t0 = time.time()
+                    real, method, amb = find_reveal_target(body)
+                    revealed = reveal_in_finder(real)
+                    self._send_json(200, {"ok": True, "path": real, "revealed": revealed, "method": method, "ambiguous": amb, "ms": int((time.time() - t0) * 1000)})
                 else:
                     self._handle_storyboard_previews()
             elif path == "/api/proxy":

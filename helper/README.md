@@ -1,4 +1,4 @@
-# Podcast Studio Helper (v4.4.0 — Optional Local Companion)
+# Podcast Studio Helper (v4.4.1 — Optional Local Companion)
 
 Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
@@ -22,6 +22,11 @@ The token lives in `~/Library/Application Support/PodcastStudioHelper/token` (re
 - Only `https://kmhkasper-boop.github.io` and pages on `http://localhost` / `http://127.0.0.1` may talk to the helper (exact match; `Origin: null` is refused).
 - Requests that change things or read local files need the `X-Helper-Token` header and `Content-Type: application/json`.
 - Local paths must be inside your home folder (not `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/Library/Keychains`) or on `/Volumes`. Renders only write `.mp4`/`.mov`/`.wav` and never overwrite an existing file unless asked, and only inside an output/export/render/cache/project folder.
+
+## Storyboard Studio — Reveal in Finder (v4.4.1)
+Storyboard Studio's right-side panel has a **📂 Finder** button on every picture and clip. It calls `POST /api/reveal` (token required) with either
+`{ "path": "/abs/path" }` or `{ "name": "clip.mp4", "size": 12345, "relPath": "Clips 1080p/clip.mp4", "folderName": "Project Folder" }`
+(a browser only knows the name, byte size and path inside the opened folder). The helper finds that exact file — the project folder it found before, then Spotlight by exact name, then a bounded walk of `/Volumes` for drives Spotlight does not index (exFAT T7) — accepting only exact byte-size matches inside your home folder, `/Volumes` or `/tmp`, prefers the one whose folder path matches, and runs `open -R` so Finder shows it selected. Nothing is moved, copied or uploaded.
 
 ## Storyboard Studio previews
 Storyboard Studio → **🎬 Make Previews** calls `POST /api/storyboard-previews` with `{ "folderPath": "/Volumes/T7/…/Project", "width": 640 }` and polls `GET /api/job/<jobId>`. For every video in the folder it writes `<clip folder>/_previews/<name>.preview.mp4` (640 px wide, H.264, no sound), skipping previews that are already newer than their clip.
