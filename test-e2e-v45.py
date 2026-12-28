@@ -37,7 +37,7 @@ def run(url):
             pg.on("dialog", lambda d: d.dismiss())
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.5", "v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5", "v6.2.6")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.5", "v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5", "v6.2.6", "v6.3")
             ok("v4.5 shell loaded")
             for f in ("mxf.js", "livemix.js", "takes.js"):
                 code = urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode(); assert code == 200, f
@@ -134,6 +134,9 @@ def run(url):
             pg.click("#mixModeMulti")
             wait_live(pg, "a.tracks['%s'].target === 0 && a.tracks['%s'].target > 0.99" % (main_id, ids[1]), 2000)
             # (e) mastering controls
+            # v6.3: the default Master is the YouTube -14 LUFS target, where the make-up trim is replaced by the loudness gain;
+            # this check is about the Clean-Limiter make-up control, so switch the Master to "Clean Limiter only" first
+            pg.evaluate("() => { const s = document.getElementById('masterModeSel'); s.value = 'limiter'; s.dispatchEvent(new Event('change', { bubbles: true })); }")
             pg.locator("#makeupSlider").fill("6")
             wait_live(pg, "Math.abs(a.master.makeupDb - 6) < 0.01", 2000)
             a3 = ps(pg, "liveAudio()")

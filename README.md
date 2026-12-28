@@ -1,8 +1,23 @@
-# Podcast Studio (v6.2.6)
+# Podcast Studio (v6.3)
 
 Zero-install, volunteer-friendly browser podcast & multicam editor — built for RØDECaster Pro II PolyWAV recordings, stereo mixes, up to 5 cameras, Dutch text-based editing & captions, and clean transparent audio mastering.
 
 **Live App:** https://kmhkasper-boop.github.io/podcast-studio/
+
+## What's New in v6.3 — instant controls while playing, curved fades, pop-out transcript, second screen, alpha lower thirds, Premiere export
+- **Instant response during playback:** mute, solo, arm, faders, the makeup slider, clip fades and razor cuts no longer freeze the screen. Playback now streams each mic through its own Web Audio gain node, rendered in short chunks just ahead of the playhead (no 1.6 GB limit on long episodes), so a mute or fader move is heard right away. The full mastered mix is rebuilt quietly when you stop, and only the changed track rows are redrawn.
+- **Dot-and-curve audio fades:** every audio clip has a fade dot at its top-left and top-right corner. Drag a dot inward for a smooth (raised-cosine) fade curve drawn over the waveform, with a live length tooltip. Double-click a dot to remove the fade.
+- **YouTube loudness is the Master default:** new projects use *Loudness Target -14 LUFS (YouTube · standard)*, with the transparent **-1.0 dBTP clean limiter** always on. *Clean Limiter only* is still one click away, and older projects keep their saved setting.
+- **Picture & Video Inserts moved to the Graphics tab**, together with the new **＋ Lower Third (.mov alpha)** button.
+- **Pre-rendered lower thirds with transparency:** load a ProRes 4444 `.mov` (or WebM with alpha). It sits on B1 as a *Transparent overlay*: no black box, its own length, no extra fade. The Mac Helper (v4.5.0) makes a transparent VP9 preview so Chrome shows it see-through, and Native Render composites the original file with its alpha.
+- **Pop-out Transcribe panel:** **⧉ Pop out** turns the transcript into a floating window. Drag it by the title bar and resize it from any edge or corner; **⤓ Dock** puts it back. It stays open across Cut, Mix and Graphics.
+- **Progress inside the transcript box:** the transcription progress bar sits at the top of the transcript box and disappears when the job succeeds. Errors stay as a small banner with Retry and ×.
+- **Transcript in lines, edit a whole line:** words are clustered into caption-length lines. Double-click a line (or press Enter/F2 on a selection) to edit the whole line: Enter saves, Esc cancels and Tab moves to the next line. Word timings are redistributed when the number of words changes.
+- **Timeline caption edits update the transcript:** changing a caption on the C1 lane (inline or in the Inspector) rewrites the matching transcript words.
+- **Captions lane on top** of the timeline track stack.
+- **🖥 Second Screen:** opens a live duplicate of the program preview in its own window. Drag it to your other display and press **F** for fullscreen (Space = play/pause). The small preview in the editor keeps running. With Chrome's window-management permission it can jump straight to the other screen.
+- **Export tab, Transcript & Captions card:** transcript `.txt` (speakers and timestamps optional), plain `.txt` and word-level `.json`, next to `.srt`, `.vtt`, `.ass` and the PDF. Everything is timed on the edited episode.
+- **Adobe Premiere Pro export:** an FCP7 XML (xmeml v5) sequence. V1 is the switched program and every synced camera angle sits on a track above it (turned off). Cameras are picture-only, so camera scratch audio is never included. The mic WAVs go on A1… (stereo split into L/R), captions come as markers plus an `.srt` from 00:00:00:00, and camera grades come as `.cube` LUTs for Lumetri ▸ Input LUT. Full file paths are included when the Mac Helper is running.
 
 ## What's New in v6.2.6 — Resolve: picture in sync, native Multicam, grades as LUTs, subtitles that land on time
 - **Audio/video sync in Resolve fixed:** the Resolve timeline now runs at the cameras' own frame rate (read from the file header; *Timeline fps* in the Resolve card, default *Match cameras*). Before, 25p cameras went onto a 24p timeline and Resolve conformed them frame-for-frame — the picture played 4% slow and drifted away from the mic WAVs (about 1 s per 25 s). A toast warns when a camera still differs from the timeline rate.

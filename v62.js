@@ -228,7 +228,7 @@
   // 4. Timed picture / video inserts (B-roll)
   // =========================================================================
   const INSERT_LAYOUTS = {
-    full: 'Full frame', 'pip-br': 'PiP bottom-right', 'pip-bl': 'PiP bottom-left', 'pip-tr': 'PiP top-right', 'pip-tl': 'PiP top-left', side: 'Side by side (right half)'
+    full: 'Full frame', overlay: 'Transparent overlay (lower third / alpha .mov)', 'pip-br': 'PiP bottom-right', 'pip-bl': 'PiP bottom-left', 'pip-tr': 'PiP top-right', 'pip-tl': 'PiP top-left', side: 'Side by side (right half)'
   };
   function sanitizeInsert(o, idx) {
     o = o || {};
@@ -247,6 +247,8 @@
       fade: o.fade === 'cut' ? 'cut' : 'smooth',
       fadeSec: clamp(Number(o.fadeSec == null ? 0.4 : o.fadeSec) || 0, 0, 3),
       muted: o.muted !== false,
+      alpha: !!o.alpha || o.layout === 'overlay',
+      lowerThird: !!o.lowerThird,
       dataUrl: typeof o.dataUrl === 'string' && o.dataUrl.startsWith('data:image/') ? o.dataUrl : ''
     };
   }
@@ -334,7 +336,7 @@
     }
     for (const ins of (o.inserts || [])) {
       for (const r of mapSourceRangeToOutput(ins.start, ins.start + ins.duration, segs)) {
-        overlays.push({ kind: ins.kind, ref: ins.id, layout: ins.layout, outStart: r.outStart, outEnd: r.outEnd,
+        overlays.push({ kind: ins.kind, ref: ins.id, layout: ins.layout, alpha: !!ins.alpha || ins.layout === 'overlay', outStart: r.outStart, outEnd: r.outEnd,
           fadeSec: ins.fade === 'cut' ? 0 : Math.min(ins.fadeSec == null ? 0.4 : ins.fadeSec, (r.outEnd - r.outStart) / 2),
           mediaStart: r3((ins.srcIn || 0) + (r.srcStart - ins.start)) });
       }

@@ -497,11 +497,16 @@
     const totalDuration = state.duration || 0;
     const { segments, outputDuration } = computeKeptSegments(totalDuration, state.cuts || []);
     const outFrames = Math.max(0, Math.round(outputDuration * sampleRate));
-    const left = new Float32Array(outFrames);
-    const right = new Float32Array(outFrames);
+    // v6.3: optional output window [f0, f1) in output frames (live streaming playback renders a few seconds at a time).
+    // Every sample is computed exactly as in the full render, so a window equals the same slice of the full mix.
+    const hasRange = Array.isArray(state.outRange);
+    const rf0 = hasRange ? Math.max(0, Math.min(outFrames, Math.floor(state.outRange[0]))) : 0;
+    const rf1 = hasRange ? Math.max(rf0, Math.min(outFrames, Math.floor(state.outRange[1]))) : outFrames;
+    const left = new Float32Array(rf1 - rf0);
+    const right = new Float32Array(rf1 - rf0);
 
-    if (outFrames === 0 || !tracks || tracks.length === 0) {
-      return { left, right, sampleRate, duration: 0, segments };
+    if (outFrames === 0 || rf1 <= rf0 || !tracks || tracks.length === 0) {
+      return { left, right, sampleRate, duration: hasRange ? (rf1 - rf0) / sampleRate : 0, segments, outFrames, range: [rf0, rf1] };
     }
 
     const anySolo = tracks.some(t => !t.hidden && t.solo);
@@ -523,7 +528,9 @@
       // Peak-safe gentle per-track Auto-Level (capped at +10 dB and never pushes track peak above -1.5 dBFS)
       let autoGainDb = 0;
       if (trk.autoLevel) {
-        const m = computeActiveSpeechMetrics(chs, segments, trk.regions, sampleRate);
+        const agc = state.autoGainCache;
+        const m = (agc && agc.has(trk.id)) ? agc.get(trk.id) : computeActiveSpeechMetrics(chs, segments, trk.regions, sampleRate);
+        if (agc && !agc.has(trk.id)) agc.set(trk.id, m);
         if (m.rmsDb > -60) {
           const desired = clamp(autoLevelTargetRmsDb - m.rmsDb, -10, 10);
           const peakSafeMax = m.peakDb > -110 ? (-1.5 - m.peakDb) : 10;
@@ -539,6 +546,8 @@
         const seg = segments[sIdx];
         const segFrames = Math.min(outFrames - outPos, Math.round(seg.duration * sampleRate));
         if (segFrames <= 0) continue;
+        if (outPos + segFrames <= rf0 || outPos >= rf1) { outPos += segFrames; continue; }
+        const wLo = Math.max(0, rf0 - outPos), wHi = Math.min(segFrames, rf1 - outPos), wo = outPos - rf0;
 
         const fadeInLen = sIdx > 0 ? Math.min(xfadeSamples, Math.floor(segFrames / 2)) : 0;
         const fadeOutLen = sIdx < segments.length - 1 ? Math.min(xfadeSamples, Math.floor(segFrames / 2)) : 0;
@@ -546,7 +555,8 @@
         if (!hasCustomClips) {
           const s0 = Math.floor(seg.sourceStart * sampleRate);
           const availFrames = Math.min(segFrames, srcL.length - s0);
-          for (let i = 0; i < availFrames; i++) {
+          const iEnd = Math.min(availFrames, wHi);
+          for (let i = wLo; i < iEnd; i++) {
             const si = s0 + i;
             let g = baseGain;
             if (regions) g *= regionGainAtSample(si, sampleRate, regions);
@@ -555,8 +565,8 @@
               const rem = availFrames - 1 - i;
               g *= 0.5 - 0.5 * Math.cos((Math.PI * rem) / fadeOutLen);
             }
-            left[outPos + i] += srcL[si] * g;
-            right[outPos + i] += srcR[si] * g;
+            left[wo + i] += srcL[si] * g;
+            right[wo + i] += srcR[si] * g;
           }
         } else {
           // Pro NLE clip rendering with per-clip slip/trim/gain/fadeIn/fadeOut
@@ -570,8 +580,8 @@
             const clipGain = baseGain * dbToLin(Number(clip.gainDb) || 0);
             const cFadeIn = Math.max(0, Math.min(Number(clip.fadeIn) || 0, cDur * 0.5));
             const cFadeOut = Math.max(0, Math.min(Number(clip.fadeOut) || 0, cDur * 0.5));
-            const i0 = Math.max(0, Math.floor((ov0 - seg.sourceStart) * sampleRate));
-            const i1 = Math.min(segFrames, Math.ceil((ov1 - seg.sourceStart) * sampleRate));
+            const i0 = Math.max(wLo, Math.floor((ov0 - seg.sourceStart) * sampleRate));
+            const i1 = Math.min(wHi, Math.ceil((ov1 - seg.sourceStart) * sampleRate));
             const srcBase = (Number(clip.srcStart) || 0) - cStart;
             for (let i = i0; i < i1; i++) {
               const tlTime = seg.sourceStart + i / sampleRate;
@@ -587,8 +597,8 @@
                 const rem = segFrames - 1 - i;
                 g *= 0.5 - 0.5 * Math.cos((Math.PI * rem) / fadeOutLen);
               }
-              left[outPos + i] += srcL[si] * g;
-              right[outPos + i] += srcR[si] * g;
+              left[wo + i] += srcL[si] * g;
+              right[wo + i] += srcR[si] * g;
             }
           }
         }
@@ -596,7 +606,7 @@
       }
     }
 
-    return { left, right, sampleRate, duration: outFrames / sampleRate, segments };
+    return { left, right, sampleRate, duration: hasRange ? (rf1 - rf0) / sampleRate : outFrames / sampleRate, segments, outFrames, range: [rf0, rf1] };
   }
 
   // =========================================================================
@@ -2296,16 +2306,178 @@
     return normalizeCameraCuts(cuts, totalDuration, fallback);
   }
 
+
+  // =========================================================================
+  // v6.3: line-based transcript editing, caption <-> transcript sync, transcript exports
+  // =========================================================================
+  /**
+   * Cluster transcript words into natural LINES inside speaker blocks — the same rules as the caption cues
+   * (sentence end, <= maxChars / maxWords, pause > maxGapSec) but in SOURCE time and including cut words, so a
+   * transcript line normally equals one C1 caption. names[i] = speaker of word i ('' = unknown).
+   * Returns [{ from, to, start, end, speaker, block }].
+   */
+  function clusterTranscriptLines(words, names, opts) {
+    opts = opts || {};
+    const maxChars = opts.maxChars || 42, maxWords = opts.maxWords || 8, maxGap = opts.maxGapSec || 0.75, blockGap = opts.blockGapSec || 1.8;
+    const lines = [];
+    let cur = null, block = -1, prevSpk = null;
+    (words || []).forEach((w, i) => {
+      const spk = (names && names[i]) || '';
+      const prev = i > 0 ? words[i - 1] : null;
+      const newBlock = i === 0 || spk !== prevSpk || (prev && w.start - prev.end > blockGap);
+      if (newBlock) block++;
+      const gap = prev ? w.start - prev.end : 0;
+      const len = cur ? cur.chars + 1 + String(w.text || '').length : 0;
+      const endSentence = cur && /[.!?…]["')\]]?$/.test(String(prev && prev.text || ''));
+      if (!cur || newBlock || len > maxChars || (cur.to - cur.from + 1) >= maxWords || gap > maxGap || endSentence) {
+        cur = { from: i, to: i, start: w.start, end: w.end, speaker: spk, block, chars: String(w.text || '').length };
+        lines.push(cur);
+      } else { cur.to = i; cur.end = w.end; cur.chars = len; }
+      prevSpk = spk;
+    });
+    return lines.map(l => ({ from: l.from, to: l.to, start: l.start, end: l.end, speaker: l.speaker, block: l.block }));
+  }
+
+  /** Split edited line text into words (whitespace), keeping punctuation attached. */
+  function splitLineWords(text) { return String(text || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean); }
+
+  /**
+   * Replace the words at indices idxs (ascending; may skip cut words in between) with newText.
+   * Same word count -> texts updated in place (ids + timings kept). Otherwise the new words are spread over the
+   * replaced words' own speaking time (gaps and skipped words stay untouched), weighted by word length.
+   * Returns { words, changed, from, to } — a NEW array; the speaker of the first replaced word is kept.
+   */
+  function replaceWordRun(words, idxs, newText, opts) {
+    opts = opts || {};
+    const list = Array.isArray(words) ? words : [];
+    const ids = (idxs || []).filter(i => i >= 0 && i < list.length).sort((a, b) => a - b);
+    const toks = splitLineWords(newText);
+    if (!ids.length || !toks.length) return { words: list, changed: false };
+    const olds = ids.map(i => list[i]);
+    if (toks.length === olds.length) {
+      if (toks.every((t, k) => t === olds[k].text)) return { words: list, changed: false, from: ids[0], to: ids[ids.length - 1] };
+      const out = list.slice();
+      ids.forEach((i, k) => { out[i] = Object.assign({}, list[i], { text: toks[k] }); });
+      return { words: out, changed: true, from: ids[0], to: ids[ids.length - 1], inPlace: true };
+    }
+    // speaking-time slots of the replaced words
+    const slots = olds.map(w => ({ s: Number(w.start) || 0, e: Math.max(Number(w.end) || 0, (Number(w.start) || 0) + 0.02) }));
+    const total = slots.reduce((a, b) => a + (b.e - b.s), 0) || 0.02;
+    const weights = toks.map(t => Math.max(1, t.length) + 1);
+    const wsum = weights.reduce((a, b) => a + b, 0);
+    const mapT = x => {               // cumulative speaking time -> absolute time
+      let acc = 0;
+      for (const sl of slots) { const d = sl.e - sl.s; if (x <= acc + d + 1e-9) return sl.s + Math.max(0, x - acc); acc += d; }
+      return slots[slots.length - 1].e;
+    };
+    const base = olds[0];
+    const mkId = opts.makeId || (k => (base.id || 'w') + '_e' + k + '_' + Math.random().toString(36).slice(2, 6));
+    let acc = 0;
+    const fresh = toks.map((t, k) => {
+      const a = acc, b = acc + total * weights[k] / wsum;
+      acc = b;
+      const s = Math.round(mapT(a) * 1000) / 1000, e = Math.round(Math.max(mapT(b), s + 0.01) * 1000) / 1000;
+      const keep = k < olds.length ? olds[k] : null;
+      const w = Object.assign({}, keep || {}, { id: keep && keep.id ? keep.id : mkId(k), text: t, start: s, end: e });
+      if (base.speaker && !w.speaker) w.speaker = base.speaker;
+      return w;
+    });
+    const removed = new Set(ids);
+    const rest = list.filter((_, i) => !removed.has(i));
+    // insert at the first replaced position (words stay time-ordered: fresh words live inside the old words' time)
+    const before = ids[0] - 0;
+    let insertAt = 0;
+    for (let i = 0; i < before; i++) if (!removed.has(i)) insertAt++;
+    const out = rest.slice(0, insertAt).concat(fresh, rest.slice(insertAt));
+    out.sort((x, y) => (x.start - y.start) || 0);
+    const from = out.indexOf(fresh[0]), to = out.indexOf(fresh[fresh.length - 1]);
+    return { words: out, changed: true, from, to, inPlace: false };
+  }
+
+  /** Indices of the (not cut) transcript words that belong to a caption cue timed in OUTPUT seconds. */
+  function cueWordIndices(words, cue, cuts, totalDuration) {
+    const out = [];
+    if (!cue || !Array.isArray(words)) return out;
+    const ids = Array.isArray(cue.words) ? new Set(cue.words.map(w => w && w.id).filter(Boolean)) : null;
+    if (ids && ids.size) {
+      words.forEach((w, i) => { if (ids.has(w.id) && !isWordCut(w, cuts)) out.push(i); });
+      if (out.length) return out;
+    }
+    const { segments } = computeKeptSegments(totalDuration || 3600, cuts || []);
+    const a = Number(cue.start) || 0, b = Number(cue.end) || 0;
+    words.forEach((w, i) => {
+      if (isWordCut(w, cuts)) return;
+      const os = mapSourceToOutput(w.start, segments), oe = mapSourceToOutput(w.end, segments);
+      const mid = (os + Math.max(os, oe)) / 2;
+      if (mid >= a - 0.02 && mid <= b + 0.02) out.push(i);
+    });
+    return out;
+  }
+
+  /** Words (not cut) with OUTPUT times + speaker names, for transcript exports. */
+  function keptOutputWords(words, cuts, totalDuration, names) {
+    const { segments } = computeKeptSegments(totalDuration || 3600, cuts || []);
+    const out = [];
+    (words || []).forEach((w, i) => {
+      if (isWordCut(w, cuts)) return;
+      const s = mapSourceToOutput(w.start, segments);
+      out.push({ id: w.id, text: w.text, start: Math.round(s * 1000) / 1000, end: Math.round(Math.max(s + 0.01, mapSourceToOutput(w.end, segments)) * 1000) / 1000,
+        speaker: (names && names[i]) || w.speaker || '' });
+    });
+    return out;
+  }
+  function fmtHms(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+    const p = n => String(n).padStart(2, '0');
+    return (h ? h + ':' : '') + p(m) + ':' + p(ss);
+  }
+  /**
+   * Transcript as text. opts: { speakers: bool, timestamps: bool, names, cuts, duration, title }
+   * Speaker turns become paragraphs ("[00:12] Anna: ..."); plain mode = flowing paragraphs only.
+   */
+  function exportTranscriptText(words, opts) {
+    opts = opts || {};
+    const kept = keptOutputWords(words, opts.cuts, opts.duration, opts.names);
+    if (!kept.length) return '';
+    const paras = [];
+    let cur = null;
+    kept.forEach((w, i) => {
+      const prev = i ? kept[i - 1] : null;
+      if (!cur || w.speaker !== cur.speaker || (prev && w.start - prev.end > (opts.paraGapSec || 2.5))) { cur = { speaker: w.speaker, start: w.start, words: [] }; paras.push(cur); }
+      cur.words.push(w.text);
+    });
+    const body = paras.map(p => {
+      const head = (opts.timestamps ? '[' + fmtHms(p.start) + '] ' : '') + (opts.speakers && p.speaker ? p.speaker + ': ' : '');
+      return head + p.words.join(' ');
+    }).join('\n\n');
+    return (opts.title ? opts.title + '\n\n' : '') + body + '\n';
+  }
+  /** Word-level transcript JSON (speakers, output + source times) — Podcast Studio re-imports it as a Whisper JSON. */
+  function exportTranscriptJson(words, opts) {
+    opts = opts || {};
+    const kept = keptOutputWords(words, opts.cuts, opts.duration, opts.names);
+    const src = new Map((words || []).map(w => [w.id, w]));
+    return JSON.stringify({
+      generator: 'Podcast Studio ' + (opts.version || 'v6.3'), title: opts.title || '', language: opts.language || '',
+      timing: 'output seconds on the edited episode (cuts + take In/Out applied); srcStart/srcEnd = original recording',
+      words: kept.map(w => ({ text: w.text, start: w.start, end: w.end, speaker: w.speaker || undefined, srcStart: src.get(w.id) ? src.get(w.id).start : undefined, srcEnd: src.get(w.id) ? src.get(w.id).end : undefined }))
+    }, null, 2);
+  }
+
   // =========================================================================
   // 8d. Phase 4: Reusable Show Presets
   // =========================================================================
   const PRESET_SCHEMA = 'podcast-studio-preset-v1';
+  /** v6.3: the standard master = YouTube loudness (-14 LUFS integrated) into the transparent -1.0 dBTP Clean Limiter. */
+  const DEFAULT_MASTERING = Object.freeze({ masterMode: 'lufs', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -14 });
+  const defaultMastering = () => Object.assign({}, DEFAULT_MASTERING);
   const BUILTIN_PRESETS = [
     {
       id: 'preset_studio_talkshow',
       builtin: true,
-      name: 'Studio Talkshow (1080p · Clean Limiter)',
-      mastering: { masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 },
+      name: 'Studio Talkshow (1080p · YouTube -14 LUFS)',
+      mastering: defaultMastering(),
       visual: { bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: false, showWaveform: true, resolution: 1080, multicamFps: 24 },
       captions: { style: 'studio', burnIn: true },
       cameraNames: ['Cam 1 — Host', 'Cam 2 — Guest', 'Cam 3 — Wide'],
@@ -2320,7 +2492,7 @@
       savedAt: new Date().toISOString(),
       id: preset.id || uid('preset'),
       name: String(preset.name || 'Untitled Show Preset'),
-      mastering: preset.mastering || { masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 },
+      mastering: preset.mastering || defaultMastering(),
       visual: preset.visual || { bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: false, showWaveform: true, resolution: 1080, multicamFps: 24 },
       captions: preset.captions || { style: 'studio', burnIn: true },
       cameraNames: Array.isArray(preset.cameraNames) ? preset.cameraNames : [],
@@ -2351,7 +2523,7 @@
       id: obj.id || uid('preset'),
       builtin: false,
       name: String(obj.name || 'Imported Preset'),
-      mastering: Object.assign({ masterMode: 'limiter', makeupDb: 0, truePeakCeilingDb: -1.0, highPass80: true, targetLufs: -16 }, obj.mastering || {}),
+      mastering: Object.assign(defaultMastering(), obj.mastering || {}),
       visual: Object.assign({ bgPreset: 'midnight', bgFit: 'cover', logoPos: 'top-right', logoSize: 16, logoOpacity: 95, showText: false, showWaveform: true, resolution: 1080, multicamFps: 24 }, obj.visual || {}),
       captions: Object.assign({ style: 'studio', burnIn: true }, obj.captions || {}),
       cameraNames: Array.isArray(obj.cameraNames) ? obj.cameraNames : [],
@@ -2710,6 +2882,214 @@
 
     return { fps, rate, tcBase, tlStartFrames: 3600 * tcBase, F, duration, outputDuration, totalFrames, cameras, camInfo, keptAudioSegs, cues, v1, stacks, audio, paths,
       mixedRates: cameras.filter(c => !camInfo[c.id].rateMatches).map(c => c.id) };
+  }
+
+
+  // =========================================================================
+  // v6.3: Adobe Premiere Pro export — Final Cut Pro 7 XML (xmeml v5), Premiere's native sequence interchange.
+  // Same exact frame plan as the DaVinci Resolve exporters (buildResolvePlan): take In/Out + ripple cuts + camera
+  // switches, cameras picture-only (scratch audio is sync-only and never exported), clean mic WAVs on A1…AN.
+  // =========================================================================
+  function xmlEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  /** xmeml <rate>: integer timebase + NTSC flag (29.97 = 30 + TRUE, 23.976 = 24 + TRUE). */
+  function xmemlRate(rate) {
+    const ntsc = rate.den === 1001;
+    return { timebase: ntsc ? Math.round(rate.num / 1000) : Math.max(1, Math.round(rate.num / rate.den)), ntsc };
+  }
+  /** file://localhost/<absolute path, each segment percent-encoded> — the form Premiere writes itself. */
+  function premierePathUrl(absPath, fallbackName) {
+    const enc = seg => encodeURIComponent(seg).replace(/%2C/g, ',').replace(/%40/g, '@').replace(/%2B/g, '+').replace(/%3D/g, '=');
+    if (typeof absPath === 'string' && absPath.startsWith('/')) return 'file://localhost' + absPath.split('/').map(enc).join('/');
+    return 'file://localhost/' + enc(String(fallbackName || 'media'));
+  }
+  function premiereFrameSize(state) {
+    const cams = (state.cameras || []).filter(c => c && !c.hidden && Number(c.width) > 0 && Number(c.height) > 0);
+    const counts = new Map();
+    for (const c of cams) { const k = Math.round(c.width) + 'x' + Math.round(c.height); counts.set(k, (counts.get(k) || 0) + 1); }
+    let best = null, n = 0;
+    for (const [k, v] of counts) if (v > n) { best = k; n = v; }
+    if (best) { const [w, h] = best.split('x').map(Number); return { width: w, height: h }; }
+    const res = Number(state.visual && state.visual.resolution) || 1080;
+    return res >= 2160 ? { width: 3840, height: 2160 } : res >= 1080 ? { width: 1920, height: 1080 } : { width: 1280, height: 720 };
+  }
+  function exportPremiereXml(state, opts) {
+    opts = opts || {};
+    const P = buildResolvePlan(state, Object.assign({}, opts, { includeCameraStack: opts.includeCameraStack !== false, multicam: false }));
+    const fps = P.fps;
+    const R = xmemlRate(P.rate);
+    const rateXml = (r, ind) => ind + '<rate>\n' + ind + '  <timebase>' + r.timebase + '</timebase>\n' + ind + '  <ntsc>' + (r.ntsc ? 'TRUE' : 'FALSE') + '</ntsc>\n' + ind + '</rate>\n';
+    const size = premiereFrameSize(state);
+    const title = String(state.title || 'Podcast Studio Sequence');
+    const lines = [];
+    const out = s => lines.push(s);
+    const fileDefined = new Set();
+    let clipN = 0;
+    const camFileId = cam => 'file-' + String(cam.id).replace(/[^A-Za-z0-9_-]/g, '_');
+    const camFileXml = (cam, ind) => {
+      const id = camFileId(cam);
+      if (fileDefined.has(id)) return ind + '<file id="' + id + '"/>\n';
+      fileDefined.add(id);
+      const ci = P.camInfo[cam.id];
+      const mR = xmemlRate(ci.rate);
+      const nm = String(cam.filename || cam.name || cam.id);
+      const w = Number(cam.width) || size.width, h = Number(cam.height) || size.height;
+      return ind + '<file id="' + id + '">\n'
+        + ind + '  <name>' + xmlEsc(nm) + '</name>\n'
+        + ind + '  <pathurl>' + xmlEsc(premierePathUrl(ci.path, nm)) + '</pathurl>\n'
+        + rateXml(mR, ind + '  ')
+        + ind + '  <duration>' + ci.mediaFrames + '</duration>\n'
+        + ind + '  <timecode>\n' + rateXml(mR, ind + '    ') + ind + '    <string>' + ci.tcText + '</string>\n' + ind + '    <frame>' + ci.startFrames + '</frame>\n' + ind + '    <displayformat>NDF</displayformat>\n' + ind + '  </timecode>\n'
+        + ind + '  <media>\n' + ind + '    <video>\n' + ind + '      <samplecharacteristics>\n' + rateXml(mR, ind + '        ')
+        + ind + '        <width>' + w + '</width>\n' + ind + '        <height>' + h + '</height>\n'
+        + ind + '        <anamorphic>FALSE</anamorphic>\n' + ind + '        <pixelaspectratio>square</pixelaspectratio>\n' + ind + '        <fielddominance>none</fielddominance>\n'
+        + ind + '      </samplecharacteristics>\n' + ind + '    </video>\n' + ind + '  </media>\n'
+        + ind + '</file>\n';
+    };
+    const videoClipXml = (it, trackLabel, ind) => {
+      const cam = it.cam;
+      const ci = P.camInfo[cam.id];
+      const len = it.t1 - it.t0;
+      const inF = Math.max(0, Math.round(it.srcSec * fps));
+      const durSeq = Math.max(inF + len, Math.round(ci.mediaFrames * fps / (ci.rate.num / ci.rate.den)));
+      clipN++;
+      return ind + '<clipitem id="clipitem-' + clipN + '">\n'
+        + ind + '  <masterclipid>masterclip-' + xmlEsc(camFileId(cam)) + '</masterclipid>\n'
+        + ind + '  <name>' + xmlEsc(cam.filename || cam.name || cam.id) + '</name>\n'
+        + ind + '  <enabled>TRUE</enabled>\n'
+        + ind + '  <duration>' + durSeq + '</duration>\n'
+        + rateXml(R, ind + '  ')
+        + ind + '  <start>' + it.t0 + '</start>\n' + ind + '  <end>' + it.t1 + '</end>\n'
+        + ind + '  <in>' + inF + '</in>\n' + ind + '  <out>' + (inF + len) + '</out>\n'
+        + camFileXml(cam, ind + '  ')
+        + ind + '  <labels><label2>' + (trackLabel === 'V1' ? 'Iris' : 'Lavender') + '</label2></labels>\n'
+        + ind + '  <comments><mastercomment1>Podcast Studio · ' + xmlEsc(cam.name || cam.id) + ' · picture only (camera audio not exported)</mastercomment1></comments>\n'
+        + ind + '</clipitem>\n';
+    };
+
+    out('<?xml version="1.0" encoding="UTF-8"?>');
+    out('<!DOCTYPE xmeml>');
+    out('<xmeml version="5">');
+    out('  <sequence id="sequence-1">');
+    out('    <name>' + xmlEsc(title) + '</name>');
+    out('    <duration>' + P.totalFrames + '</duration>');
+    lines.push(rateXml(R, '    ').replace(/\n$/, ''));
+    out('    <timecode>');
+    lines.push(rateXml(R, '      ').replace(/\n$/, ''));
+    out('      <string>00:00:00:00</string>');
+    out('      <frame>0</frame>');
+    out('      <displayformat>NDF</displayformat>');
+    out('    </timecode>');
+    out('    <media>');
+    out('      <video>');
+    out('        <format>');
+    out('          <samplecharacteristics>');
+    lines.push(rateXml(R, '            ').replace(/\n$/, ''));
+    out('            <width>' + size.width + '</width>');
+    out('            <height>' + size.height + '</height>');
+    out('            <anamorphic>FALSE</anamorphic>');
+    out('            <pixelaspectratio>square</pixelaspectratio>');
+    out('            <fielddominance>none</fielddominance>');
+    out('            <colordepth>24</colordepth>');
+    out('          </samplecharacteristics>');
+    out('        </format>');
+    const vTracks = [];
+    if (P.v1.some(i => i.kind === 'clip')) vTracks.push({ label: 'V1', items: P.v1, enabled: true, name: 'Program (switched)' });
+    for (const st of P.stacks) vTracks.push({ label: 'V' + (vTracks.length + 1), items: st.items, enabled: false, name: 'Angle ' + (st.idx + 1) + ' — ' + (st.cam.name || st.cam.id) });
+    for (const vt of vTracks) {
+      out('        <track>');
+      out('          <enabled>' + (vt.enabled ? 'TRUE' : 'FALSE') + '</enabled>');
+      out('          <locked>FALSE</locked>');
+      for (const it of vt.items) if (it.kind === 'clip') lines.push(videoClipXml(it, vt.label, '          ').replace(/\n$/, ''));
+      out('        </track>');
+    }
+    out('      </video>');
+    out('      <audio>');
+    out('        <numOutputChannels>2</numOutputChannels>');
+    out('        <format>');
+    out('          <samplecharacteristics>');
+    out('            <depth>' + (opts.bitDepth || 24) + '</depth>');
+    out('            <samplerate>' + (state.sampleRate || 48000) + '</samplerate>');
+    out('          </samplecharacteristics>');
+    out('        </format>');
+    out('        <outputs>');
+    for (const ch of [1, 2]) out('          <group><index>' + ch + '</index><numchannels>1</numchannels><downmix>0</downmix><channel><index>' + ch + '</index></channel></group>');
+    out('        </outputs>');
+    const audioMeta = [];
+    for (const a of P.audio) {
+      const trk = a.trk || {};
+      const stereo = Number(trk.channelCount) === 2 || (Array.isArray(trk.channels) && trk.channels.length === 2 && !trk.collapsedDualMono);
+      const chList = stereo ? [a.srcCh1, a.srcCh1 + 1] : [a.srcCh1];
+      const fid = 'file-aud-' + (a.idx + 1) + '-' + String(a.file).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40);
+      const totalCh = Math.max(chList[chList.length - 1], Number(trk.sourceTotalChannels) || chList.length);
+      const fileDur = Math.max(1, Math.round((a.sourceDuration || P.duration) * fps));
+      chList.forEach((srcCh, k) => {
+        audioMeta.push({ track: (trk.name || ('Audio ' + (a.idx + 1))) + (stereo ? (k ? ' R' : ' L') : ''), file: a.file, channel: srcCh, path: !!a.path });
+        out('        <track>');
+        out('          <enabled>TRUE</enabled>');
+        out('          <locked>FALSE</locked>');
+        if (stereo) out('          <outputchannelindex>' + (k + 1) + '</outputchannelindex>');
+        for (const it of a.items) {
+          if (it.kind !== 'clip') continue;
+          clipN++;
+          const len = it.t1 - it.t0;
+          const gain = Math.pow(10, (Number(it.gainDb) || 0) / 20);
+          let fx;
+          if (fileDefined.has(fid)) fx = '            <file id="' + fid + '"/>';
+          else {
+            fileDefined.add(fid);
+            fx = '            <file id="' + fid + '">\n'
+              + '              <name>' + xmlEsc(a.file) + '</name>\n'
+              + '              <pathurl>' + xmlEsc(premierePathUrl(a.path, a.file)) + '</pathurl>\n'
+              + rateXml(R, '              ')
+              + '              <duration>' + fileDur + '</duration>\n'
+              + '              <media>\n                <audio>\n                  <samplecharacteristics>\n                    <depth>' + (opts.bitDepth || 24) + '</depth>\n                    <samplerate>' + (state.sampleRate || 48000) + '</samplerate>\n                  </samplecharacteristics>\n'
+              + '                  <channelcount>' + totalCh + '</channelcount>\n                </audio>\n              </media>\n'
+              + '            </file>';
+          }
+          out('          <clipitem id="clipitem-' + clipN + '">');
+          out('            <name>' + xmlEsc((trk.name || a.file) + (stereo ? (k ? ' R' : ' L') : '')) + '</name>');
+          out('            <enabled>TRUE</enabled>');
+          out('            <duration>' + fileDur + '</duration>');
+          lines.push(rateXml(R, '            ').replace(/\n$/, ''));
+          out('            <start>' + it.t0 + '</start>');
+          out('            <end>' + it.t1 + '</end>');
+          out('            <in>' + it.sF + '</in>');
+          out('            <out>' + (it.sF + len) + '</out>');
+          out(fx);
+          out('            <sourcetrack><mediatype>audio</mediatype><trackindex>' + srcCh + '</trackindex></sourcetrack>');
+          if (Math.abs(gain - 1) > 1e-4) {
+            out('            <filter><effect><name>Audio Levels</name><effectid>audiolevels</effectid><effectcategory>audiolevels</effectcategory><effecttype>audiolevels</effecttype><mediatype>audio</mediatype>'
+              + '<parameter authoringApp="PremierePro"><parameterid>level</parameterid><name>Level</name><valuemin>0</valuemin><valuemax>3.98109</valuemax><value>' + gain.toFixed(5) + '</value></parameter></effect></filter>');
+          }
+          if (it.regionMode) out('            <comments><mastercomment1>' + (it.regionMode === 'mute' ? 'Silenced region (-60 dB)' : 'Ducked region (-18 dB)') + '</mastercomment1></comments>');
+          out('          </clipitem>');
+        }
+        out('        </track>');
+      });
+    }
+    out('      </audio>');
+    out('    </media>');
+    if (P.cues.length && opts.captionMarkers !== false) {
+      for (const cue of P.cues) {
+        const a = P.F(cue.start), b = Math.max(a + 1, P.F(cue.end));
+        out('    <marker><name>' + xmlEsc(String(cue.text).slice(0, 120)) + '</name><comment>caption</comment><in>' + a + '</in><out>' + b + '</out></marker>');
+      }
+    }
+    out('  </sequence>');
+    out('</xmeml>');
+    const xml = lines.join('\n') + '\n';
+    if (opts.report) {
+      opts.report.rate = P.rate; opts.report.timebase = R.timebase; opts.report.ntsc = R.ntsc; opts.report.frames = P.totalFrames;
+      opts.report.videoTracks = vTracks.length; opts.report.audioTracks = audioMeta.length; opts.report.audio = audioMeta; opts.report.size = size;
+      opts.report.mixedRates = P.mixedRates; opts.report.cues = P.cues.length;
+    }
+    return xml;
+  }
+  /** Captions for the Premiere sequence: frame-snapped on the exported timeline, starting at 00:00:00:00. */
+  function exportPremiereSrt(state, opts) {
+    const P = buildResolvePlan(state, Object.assign({}, opts || {}, { includeCameraStack: false }));
+    const cues = P.cues.map(c => { const a = P.F(c.start), b = Math.max(a + 1, P.F(c.end)); return { start: a / P.fps, end: b / P.fps, text: String(c.text) }; });
+    return { srt: cues.length ? exportSrt(cues) : '', cueCount: cues.length, fps: P.fps };
   }
 
   function exportResolveOtio(state, opts) {
@@ -3193,11 +3573,11 @@
         })) : undefined
       })),
       mastering: {
-        masterMode: state.mastering?.masterMode || 'limiter',
+        masterMode: state.mastering?.masterMode || DEFAULT_MASTERING.masterMode,
         makeupDb: Number(state.mastering?.makeupDb ?? 0),
         truePeakCeilingDb: Number(state.mastering?.truePeakCeilingDb ?? -1.0),
         highPass80: state.mastering?.highPass80 !== false,
-        targetLufs: Number(state.mastering?.targetLufs ?? -16)
+        targetLufs: Number(state.mastering?.targetLufs ?? DEFAULT_MASTERING.targetLufs)
       },
       cameras: (state.cameras || []).map(c => ({
         id: c.id, name: c.name, filename: c.filename || '',
@@ -3323,11 +3703,11 @@
         })) : undefined
       })) : [],
       mastering: {
-        masterMode: isV1 ? 'limiter' : (obj.mastering?.masterMode || 'limiter'),
+        masterMode: isV1 ? 'limiter' : (obj.mastering?.masterMode || DEFAULT_MASTERING.masterMode),
         makeupDb: Number(obj.mastering?.makeupDb ?? 0),
         truePeakCeilingDb: Number(obj.mastering?.truePeakCeilingDb ?? -1.0),
         highPass80: obj.mastering?.highPass80 !== false,
-        targetLufs: Number(obj.mastering?.targetLufs ?? -16)
+        targetLufs: Number(obj.mastering?.targetLufs ?? DEFAULT_MASTERING.targetLufs)
       },
       cameras: Array.isArray(obj.cameras) ? obj.cameras.map((c, idx) => ({
         id: String(c.id || ('cam_' + (idx + 1))),
@@ -3904,6 +4284,10 @@
     speakerTurnsToCameraCuts,
     PRESET_SCHEMA,
     BUILTIN_PRESETS,
+    exportPremiereXml, exportPremiereSrt, premierePathUrl, xmemlRate,
+    clusterTranscriptLines, splitLineWords, replaceWordRun, cueWordIndices, keptOutputWords, exportTranscriptText, exportTranscriptJson,
+    DEFAULT_MASTERING,
+    defaultMastering,
     serializePreset,
     deserializePreset,
     detectAndParseJsonOrTextFile,

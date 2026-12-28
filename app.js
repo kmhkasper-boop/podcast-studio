@@ -54,11 +54,11 @@
     playbackRate: 1,
     speed: 1,            // v5.0 transport speed picked by the user (0.5 / 1 / 1.25 / 1.5 / 2)
     mastering: {
-      masterMode: 'limiter', // 'limiter' (default) | 'peak' | 'lufs'
+      masterMode: 'lufs',    // v6.3 default: YouTube -14 LUFS into the Clean Limiter ('limiter' | 'peak' | 'lufs')
       makeupDb: 0,
       truePeakCeilingDb: -1.0,
       highPass80: true,
-      targetLufs: -16
+      targetLufs: -14
     },
     // Phase 2: Multicam state
     cameras: [],       // { id, name, filename, url, videoEl, thumbUrl, width, height, duration, offsetSec, fit, color, syncConfidence, scratchAudio, scratchSr }
@@ -655,6 +655,52 @@
     }
   }
 
+  // ---- v6.3: hot-path mixer controls — flip the state, push it into the live graph, patch only the affected buttons
+  function toggleTrackFlag(trk, key) {
+    const t0 = performance.now();
+    pushUndo();
+    trk[key] = !trk[key];
+    if (key === 'autoLevel') rebuildMasterCache(true);     // changes the stems themselves (streaming reseat while playing)
+    else mixerChanged();
+    refreshTrackControlsUi();
+    const ps = window.__podcastStudio;
+    if (ps) ps.lastControlMs = performance.now() - t0;
+  }
+  function refreshTrackControlsUi() {
+    const anySolo = state.tracks.some(t => !t.hidden && t.solo);
+    for (const trk of state.tracks) {
+      const q = '[data-track-id="' + (window.CSS && CSS.escape ? CSS.escape(trk.id) : trk.id) + '"]';
+      for (const host of document.querySelectorAll('.track-row' + q + ', .mx-strip' + q)) {
+        if (host.classList.contains('track-row')) host.classList.toggle('muted-track', !!trk.muted);
+        else { host.classList.toggle('muted', !!trk.muted); host.classList.toggle('soloed', !!trk.solo); }
+        host.classList.toggle('solo-dimmed', anySolo && !trk.solo);
+        for (const b of host.querySelectorAll('button[data-role]')) {
+          const r = b.dataset.role;
+          if (r === 'm') b.classList.toggle('m-on', !!trk.muted);
+          else if (r === 's') b.classList.toggle('s-on', !!trk.solo);
+          else if (r === 'a') b.classList.toggle('a-on', !!trk.autoLevel);
+        }
+      }
+    }
+  }
+  /** Keep the other gain control (timeline head <-> mixer fader) in step without rebuilding either. */
+  function syncTrackGainUi(trk, from) {
+    const q = '[data-track-id="' + (window.CSS && CSS.escape ? CSS.escape(trk.id) : trk.id) + '"]';
+    const db = Number(trk.gainDb) || 0;
+    if (from !== 'timeline') {
+      const row = document.querySelector('.track-row' + q);
+      if (row) {
+        const inp = row.querySelector('input[data-role="gain"]'), lbl = row.querySelector('[data-role="gainLbl"]');
+        if (inp) inp.value = String(L.clamp(db, -24, 24));
+        if (lbl) lbl.textContent = (db >= 0 ? '+' : '') + db.toFixed(1) + ' dB';
+      }
+    }
+    if (from !== 'mixer') {
+      const strip = document.querySelector('.mx-strip' + q);
+      if (strip && strip._syncFader) strip._syncFader(db);
+    }
+  }
+
   function renderMixerStrips() {
     const host = $('mixerStripsGrid');
     if (!host) return;
@@ -682,16 +728,19 @@
       msRow.className = 'mx-ms-row';
       const m = document.createElement('button');
       m.className = 'trk-btn' + (trk.muted ? ' m-on' : '');
+      m.dataset.role = 'm';
       m.textContent = 'M'; m.title = 'Mute ' + trk.name;
-      m.onclick = () => { pushUndo(); trk.muted = !trk.muted; rebuildMasterCache(true); renderMixerStrips(); renderTimeline(); };
+      m.onclick = () => toggleTrackFlag(trk, 'muted');
       const s = document.createElement('button');
       s.className = 'trk-btn' + (trk.solo ? ' s-on' : '');
+      s.dataset.role = 's';
       s.textContent = 'S'; s.title = 'Solo ' + trk.name;
-      s.onclick = () => { pushUndo(); trk.solo = !trk.solo; rebuildMasterCache(true); renderMixerStrips(); renderTimeline(); };
+      s.onclick = () => toggleTrackFlag(trk, 'solo');
       const a = document.createElement('button');
       a.className = 'trk-btn' + (trk.autoLevel ? ' a-on' : '');
+      a.dataset.role = 'a';
       a.textContent = 'A'; a.title = 'Auto-Level ' + trk.name;
-      a.onclick = () => { pushUndo(); trk.autoLevel = !trk.autoLevel; rebuildMasterCache(true); renderMixerStrips(); renderTimeline(); };
+      a.onclick = () => toggleTrackFlag(trk, 'autoLevel');
       msRow.append(m, s, a);
 
       // Vertical Fader + Live LED Activity Meter bay
@@ -744,14 +793,17 @@
       syncFaderVisual(Number(trk.gainDb) || 0);
 
       const applyGain = (db, commit) => {
+        if (commit) pushUndo();
         trk.gainDb = L.clamp(db, MX_FADER_MIN, MX_FADER_MAX);
         syncFaderVisual(trk.gainDb);
-        rebuildMasterCache(false);
-        if (commit) { pushUndo(); renderTimeline(); }
+        mixerChanged();
+        syncTrackGainUi(trk, 'mixer');
       };
+      strip._syncFader = syncFaderVisual;
 
-      sl.oninput = () => applyGain(Number(sl.value), false);
-      sl.onchange = () => { pushUndo(); renderTimeline(); };
+      let gainUndoPushed = false;
+      sl.oninput = () => { if (!gainUndoPushed) { pushUndo(); gainUndoPushed = true; } applyGain(Number(sl.value), false); };
+      sl.onchange = () => { gainUndoPushed = false; };
 
       faderWrap.addEventListener('pointerdown', e => {
         if (e.button !== 0) return;
@@ -762,14 +814,15 @@
           const pct = ((r.bottom - clientY) / Math.max(20, r.height)) * 100;
           applyGain(faderPctToDb(pct), false);
         };
+        pushUndo();                       // one undo step for the whole drag (snapshot BEFORE the change)
         setFromY(e.clientY);
-        const onMove = ev => setFromY(ev.clientY);
+        let pend = null, raf = 0;
+        const onMove = ev => { pend = ev.clientY; if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (pend != null) setFromY(pend); }); };
         const onUp = ev => {
           faderWrap.removeEventListener('pointermove', onMove);
           faderWrap.removeEventListener('pointerup', onUp);
+          if (raf) { cancelAnimationFrame(raf); raf = 0; if (pend != null) setFromY(pend); }
           try { faderWrap.releasePointerCapture(ev.pointerId); } catch {}
-          pushUndo();
-          renderTimeline();
         };
         faderWrap.addEventListener('pointermove', onMove);
         faderWrap.addEventListener('pointerup', onUp);
@@ -816,6 +869,7 @@
     if (isStudioStep(step)) state.focusMode = false;
     closeCamNudgePopover();
     updatePgmFloatVisibility();
+    updateTrFloatVisibility();
     $('viewImport').hidden = step !== 'import';
     $('viewEdit').hidden = !isStudioStep(step);
     $('viewExport').hidden = step !== 'export';
@@ -2531,6 +2585,38 @@
     for (const t of liveStemTracks()) ch += state.buffers[t.id].length > 1 ? 2 : 1;
     return ch * Math.round(state.duration * (state.sampleRate || 48000)) * 4 < 1.6e9;
   }
+  let liveAgc = { sig: '', map: null };
+  /** v6.3: streaming live engine — per-track stems rendered ~3 s at a time right ahead of the playhead. */
+  function createLiveStreamEngine(ctx) {
+    const trks = liveStemTracks();
+    if (!trks.length || !(state.duration > 0)) return null;
+    const sig = currentStemSig();
+    if (liveAgc.sig !== sig) liveAgc = { sig, map: new Map() };
+    const agc = liveAgc.map;
+    const sr = state.sampleRate || 48000;
+    const cuts = renderCuts();
+    const totalFrames = Math.round(L.computeKeptSegments(state.duration, cuts).outputDuration * sr);
+    const ids = trks.map(t => t.id);
+    const render = (f0, f1) => {
+      const items = [];
+      for (const id of ids) {
+        const trk = state.tracks.find(t => t.id === id);
+        const chs = state.buffers[id];
+        if (!trk || !chs || !chs.length) continue;
+        const neutral = Object.assign({}, trk, { gainDb: 0, muted: false, solo: false, hidden: false });
+        const r = L.renderMix([neutral], state.buffers, { sampleRate: sr, duration: state.duration, cuts, outRange: [f0, f1], autoGainCache: agc });
+        const n = r.left.length;
+        if (!n) continue;
+        const stereo = chs.length > 1;
+        const ab = ctx.createBuffer(stereo ? 2 : 1, n, sr);
+        ab.copyToChannel(r.left, 0);
+        if (stereo) ab.copyToChannel(r.right, 1);
+        items.push({ id, buffer: ab });
+      }
+      return items;
+    };
+    return LM.createStreaming(ctx, { trackIds: ids, sampleRate: sr, totalFrames, render, stemSig: sig, firstSec: 1.0, chunkSec: 3.0, leadSec: 4.0 });
+  }
   function ensureLiveStems(ctx) {
     const sig = currentStemSig();
     if (liveStems && liveStems.sig === sig && liveStems.ctx === ctx) return liveStems;
@@ -2564,10 +2650,52 @@
     return true;
   }
 
+  // ---- v6.3: responsive playback. While the streaming live engine plays, edits never wait for the full offline master
+  // render (seconds for a long multitrack episode): gains/mute/solo go straight into the Web Audio graph, structural
+  // edits reseat the stream from the playhead (~1 s rendered), and the offline master (LUFS badge, exports) is rebuilt
+  // once playback stops / the UI is idle.
+  let masterPending = false, masterIdleTimer = null;
+  function masterTimingLite() {
+    if (!masterCache) return;
+    const sr = state.sampleRate || 48000;
+    const { segments, outputDuration } = L.computeKeptSegments(state.duration, renderCuts());
+    masterCache.segments = segments;
+    masterCache.duration = Math.round(outputDuration * sr) / sr;
+    masterCache.stale = true;
+  }
+  function scheduleMasterRebuild(delay) {
+    masterPending = true;
+    clearTimeout(masterIdleTimer);
+    masterIdleTimer = setTimeout(() => {
+      masterIdleTimer = null;
+      if (!masterPending || (state.playing && liveEngine)) return;      // stopPlayback() re-arms it
+      const go = () => { if (masterPending && !(state.playing && liveEngine)) rebuildMasterCache(true); };
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(go, { timeout: 900 }); else go();
+    }, delay == null ? 450 : delay);
+  }
+  function flushMasterIfPending() { if (masterPending && !(state.playing && liveEngine)) rebuildMasterCache(true); }
+  /** Mixer-only change (fader, mute, solo, master trim): heard immediately, offline master refreshed later. */
+  function mixerChanged() {
+    if (state.playing && liveEngine) { try { liveEngine.update(getEffectiveTracksForMix(), state.mastering, liveAppliedGainDb()); } catch (e) { console.warn(e); } }
+    scheduleMasterRebuild(state.playing ? 450 : 320);
+  }
+  function reseatLivePlayback() { if (state.playing) startPlayback(state.playbackRate); }
+  /** A razor split leaves the audio sample-identical: keep streaming (later chunks already render the new clips). */
+  function liveAdoptStructure() { if (liveEngine && liveEngine.streaming) liveEngine.stemSig = currentStemSig(); }
+
   function rebuildMasterCache(immediate) {
     clearTimeout(renderDebounceTimer);
+    if (state.playing && liveEngine && liveEngine.streaming && masterCache) {
+      masterTimingLite();
+      if (liveEngine.stemSig !== currentStemSig()) reseatLivePlayback();
+      else liveEngine.update(getEffectiveTracksForMix(), state.mastering, liveAppliedGainDb());
+      refreshCaptionCues();
+      scheduleMasterRebuild();
+      return;
+    }
     applyLiveMix(false);
     const run = () => {
+      masterPending = false; clearTimeout(masterIdleTimer);
       if (state.tracks.length === 0) { masterCache = null; return; }
       const effTracks = getEffectiveTracksForMix();
       const rawMix = L.renderMix(effTracks, state.buffers, {
@@ -2650,6 +2778,7 @@
   function stopPlayback() {
     stopSyncCheck();
     if (liveEngine) { try { liveEngine.stop(); } catch {} liveEngine = null; }
+    if (masterPending) scheduleMasterRebuild(500);
     if (activeSource) {
       try { activeSource.onended = null; activeSource.stop(); activeSource.disconnect(); } catch {}
       activeSource = null;
@@ -2678,16 +2807,20 @@
       updateTimeDisplay();
       updateMulticamMonitors(true);
     };
-    let live = null;
-    if (LM && liveMemoryOk()) {
-      try { live = ensureLiveStems(ctx); } catch (err) { console.warn('Live mix unavailable, using the pre-mixed master', err); live = null; }
+    let streamed = false, t0Ctx = 0;
+    if (LM && LM.createStreaming) {
+      try {
+        const eng = createLiveStreamEngine(ctx);
+        if (eng) {
+          eng.update(getEffectiveTracksForMix(), state.mastering, liveAppliedGainDb(), true);
+          liveEngine = eng;
+          t0Ctx = eng.start(startSec, rate || 1, () => { if (liveEngine === eng) endPlayback(); });
+          streamed = true;
+        }
+      } catch (err) { console.warn('Streaming live mix unavailable, using the pre-mixed master', err); liveEngine = null; streamed = false; }
     }
-    if (live && live.items.length) {
-      const eng = LM.create(ctx, live.items, { stemSig: live.sig });
-      eng.update(getEffectiveTracksForMix(), state.mastering, liveAppliedGainDb(), true);
-      eng.start(startSec, rate || 1, () => { if (liveEngine === eng) endPlayback(); });
-      liveEngine = eng;
-    } else {
+    if (!streamed) {
+      if (masterPending || (masterCache && masterCache.stale)) rebuildMasterCache(true);
       const abuf = ctx.createBuffer(2, masterCache.left.length, masterCache.sampleRate);
       abuf.copyToChannel(masterCache.left, 0);
       abuf.copyToChannel(masterCache.right, 1);
@@ -2699,7 +2832,7 @@
       activeSource = src;
       src.onended = () => { if (activeSource === src) endPlayback(); };
     }
-    playStartCtxTime = ctx.currentTime;
+    playStartCtxTime = streamed ? t0Ctx : ctx.currentTime;
     playStartOutTime = startSec;
     state.playing = true;
     state.playbackRate = rate || 1;
@@ -2708,7 +2841,7 @@
 
     const tick = () => {
       if (!state.playing) return;
-      const elapsed = (ctx.currentTime - playStartCtxTime) * state.playbackRate;
+      const elapsed = Math.max(0, ctx.currentTime - playStartCtxTime) * state.playbackRate;
       const curOut = L.clamp(playStartOutTime + elapsed, 0, masterCache.duration);
       state.playheadSrc = L.mapOutputToSource(curOut, masterCache.segments);
       if (!state.followPaused && state.followMode !== 'off') {
@@ -2793,9 +2926,226 @@
     updateMulticamMonitors(false);
     return pgmFloat.on;
   }
+  // =========================================================================
+  // v6.3: Transcript pop-out — a floating, draggable, edge/corner-resizable window (⤓ Dock / × put it back)
+  // =========================================================================
+  const trFloat = { on: false, rect: null, slot: null, bar: null };
+  function trFloatClamp(r) {
+    const W = window.innerWidth, H = window.innerHeight;
+    const w = Math.max(320, Math.min(W - 16, Math.round(r.w || 520)));
+    const h = Math.max(220, Math.min(H - 16, Math.round(r.h || 560)));
+    return { x: Math.max(8, Math.min(W - w - 8, Math.round(r.x))), y: Math.max(8, Math.min(H - h - 8, Math.round(r.y))), w, h };
+  }
+  function applyTrRect(r) {
+    const p = $('transcriptPanel');
+    trFloat.rect = r;
+    p.style.left = r.x + 'px'; p.style.top = r.y + 'px'; p.style.width = r.w + 'px'; p.style.height = r.h + 'px';
+  }
+  function saveTrRect() { try { localStorage.setItem('ps_tr_float', JSON.stringify(trFloat.rect)); } catch {} }
+  function ensureTrFloatChrome() {
+    const p = $('transcriptPanel');
+    if (trFloat.bar) return trFloat.bar;
+    const bar = document.createElement('div');
+    bar.className = 'tr-float-bar';
+    bar.id = 'trFloatBar';
+    bar.innerHTML = '<span class="tr-float-grip">⠿</span><strong>📝 Transcript</strong><span class="muted tr-float-sub">drag to move · drag edges to resize</span><span class="spacer"></span>'
+      + '<button id="trDockBtn" class="btn-ghost btn-xs" title="Dock the transcript back into the editor">⤓ Dock</button>'
+      + '<button id="trFloatCloseBtn" class="btn-ghost btn-xs tr-float-x" title="Close the pop-out (the transcript goes back into its panel)" aria-label="Close pop-out">×</button>';
+    p.prepend(bar);
+    for (const dir of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
+      const h = document.createElement('div');
+      h.className = 'tr-rz tr-rz-' + dir;
+      h.dataset.dir = dir;
+      p.appendChild(h);
+      h.addEventListener('pointerdown', e => {
+        if (!trFloat.on || e.button !== 0) return;
+        e.preventDefault(); e.stopPropagation();
+        h.setPointerCapture(e.pointerId);
+        const s = { px: e.clientX, py: e.clientY, r: Object.assign({}, trFloat.rect) };
+        p.classList.add('dragging');
+        const move = ev => {
+          const dx = ev.clientX - s.px, dy = ev.clientY - s.py;
+          let { x, y, w, h: hh } = s.r;
+          if (dir.includes('e')) w = s.r.w + dx;
+          if (dir.includes('s')) hh = s.r.h + dy;
+          if (dir.includes('w')) { w = s.r.w - dx; x = s.r.x + dx; if (w < 320) { x -= 320 - w; w = 320; } }
+          if (dir.includes('n')) { hh = s.r.h - dy; y = s.r.y + dy; if (hh < 220) { y -= 220 - hh; hh = 220; } }
+          applyTrRect(trFloatClamp({ x, y, w, h: hh }));
+        };
+        const up = ev => {
+          h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); h.removeEventListener('pointercancel', up);
+          try { h.releasePointerCapture(ev.pointerId); } catch {}
+          p.classList.remove('dragging');
+          saveTrRect();
+        };
+        h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); h.addEventListener('pointercancel', up);
+      });
+    }
+    bar.addEventListener('pointerdown', e => {
+      if (!trFloat.on || e.button !== 0 || e.target.closest('button')) return;
+      e.preventDefault();
+      bar.setPointerCapture(e.pointerId);
+      const s = { px: e.clientX, py: e.clientY, r: Object.assign({}, trFloat.rect) };
+      p.classList.add('dragging');
+      const move = ev => applyTrRect(trFloatClamp({ x: s.r.x + ev.clientX - s.px, y: s.r.y + ev.clientY - s.py, w: s.r.w, h: s.r.h }));
+      const up = ev => {
+        bar.removeEventListener('pointermove', move); bar.removeEventListener('pointerup', up); bar.removeEventListener('pointercancel', up);
+        try { bar.releasePointerCapture(ev.pointerId); } catch {}
+        p.classList.remove('dragging');
+        saveTrRect();
+      };
+      bar.addEventListener('pointermove', move); bar.addEventListener('pointerup', up); bar.addEventListener('pointercancel', up);
+    });
+    bar.addEventListener('dblclick', e => { if (!e.target.closest('button')) setTrFloating(false); });
+    $('trDockBtn').onclick = () => setTrFloating(false);
+    $('trFloatCloseBtn').onclick = () => setTrFloating(false);
+    trFloat.bar = bar;
+    return bar;
+  }
+  function setTrFloating(on) {
+    const p = $('transcriptPanel');
+    if (!p) return false;
+    on = !!on;
+    if (on === trFloat.on) return trFloat.on;
+    ensureTrFloatChrome();
+    if (on) {
+      const slot = document.createElement('div');
+      slot.id = 'trSlot';
+      slot.className = 'tr-float-slot';
+      slot.innerHTML = '<span>📝 The transcript is popped out into its own window.</span> <button class="btn-secondary btn-xs" id="trSlotDockBtn">⤓ Dock it back here</button>';
+      p.parentNode.insertBefore(slot, p);
+      trFloat.slot = slot;
+      $('trSlotDockBtn').onclick = () => setTrFloating(false);
+      document.body.appendChild(p);
+      p.hidden = false;
+      p.classList.add('tr-floating');
+      let base = null;
+      try { base = JSON.parse(localStorage.getItem('ps_tr_float') || 'null'); } catch {}
+      if (!base || !isFinite(base.x)) base = { x: window.innerWidth - 560 - 24, y: 90, w: 540, h: Math.min(640, window.innerHeight - 140) };
+      trFloat.on = true;
+      applyTrRect(trFloatClamp(base));
+      $('trPopBtn').classList.add('on');
+      $('trPopBtn').textContent = '⤓ Dock';
+      $('trPopBtn').title = 'Dock the transcript back into the editor';
+    } else {
+      saveTrRect();
+      p.classList.remove('tr-floating', 'dragging');
+      p.style.left = p.style.top = p.style.width = p.style.height = '';
+      if (trFloat.slot && trFloat.slot.parentNode) { trFloat.slot.parentNode.insertBefore(p, trFloat.slot); trFloat.slot.remove(); }
+      else { const body = document.querySelector('#panelWords .panel-body-words') || document.querySelector('.panel-body-words'); if (body) body.prepend(p); }
+      trFloat.slot = null;
+      trFloat.on = false;
+      $('trPopBtn').classList.remove('on');
+      $('trPopBtn').textContent = '⧉ Pop out';
+      $('trPopBtn').title = 'Pop the transcript out into a floating window you can move and resize — keep it open next to Cut, Mix or Graphics';
+    }
+    updateTrFloatVisibility();
+    renderTranscriptPanel();
+    return trFloat.on;
+  }
+  function updateTrFloatVisibility() {
+    const p = $('transcriptPanel');
+    if (!p || !trFloat.on) { if (p) p.style.display = ''; return; }
+    p.style.display = isStudioStep() ? '' : 'none';
+    if (trFloat.rect) applyTrRect(trFloatClamp(trFloat.rect));
+  }
+
+  // =========================================================================
+  // v6.3: Second Screen — a real browser window with a LIVE copy of the program preview (canvas.captureStream ->
+  // <video>), for a second display; the small preview in the editor keeps running at the same time.
+  // =========================================================================
+  const monWin = { win: null, stream: null, poll: 0 };
+  function secondScreenOpen() { return !!(monWin.win && !monWin.win.closed); }
+  function secondScreenHtml() {
+    return '<!doctype html><html><head><meta charset="utf-8"><title>Podcast Studio — Second Screen</title><style>'
+      + 'html,body{margin:0;height:100%;background:#000;overflow:hidden;font:13px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#cfd5e2}'
+      + 'video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}'
+      + '#hud{position:fixed;left:14px;top:12px;display:flex;gap:10px;align-items:center;padding:7px 10px;border-radius:9px;background:rgba(12,14,20,.78);border:1px solid rgba(255,255,255,.14);transition:opacity .4s}'
+      + 'body.idle #hud{opacity:0}#hud b{color:#fff}#dot{width:8px;height:8px;border-radius:50%;background:#ef4444;box-shadow:0 0 8px #ef4444}'
+      + 'button{font:inherit;color:#fff;background:#2563eb;border:0;border-radius:7px;padding:5px 10px;cursor:pointer}button.alt{background:#2b3140}'
+      + '#hint{color:#9aa3b5;max-width:430px}</style></head><body>'
+      + '<video id="mon" autoplay muted playsinline></video>'
+      + '<div id="hud"><span id="dot"></span><b>Second Screen</b><span id="st">connecting…</span><button id="fs">⛶ Fullscreen (F)</button><button id="mv" class="alt" hidden>Move to other screen</button><span id="hint">Drag this window onto your other display, then press <b>F</b> or double-click for fullscreen. Space = play / pause.</span></div>'
+      + '</body></html>';
+  }
+  async function placeOnOtherScreen(w) {
+    try {
+      if (!('getScreenDetails' in window)) return false;
+      let granted = false;
+      try { const st = await navigator.permissions.query({ name: 'window-management' }); granted = st.state === 'granted'; } catch {}
+      if (!granted) return false;
+      const sd = await window.getScreenDetails();
+      const other = sd.screens.find(s => s !== sd.currentScreen);
+      if (!other) return false;
+      w.moveTo(other.availLeft, other.availTop);
+      w.resizeTo(other.availWidth, other.availHeight);
+      return true;
+    } catch { return false; }
+  }
+  function openSecondScreen() {
+    const cv = $('pgmCanvas');
+    if (!cv || typeof cv.captureStream !== 'function') { toast('This browser cannot stream the preview to a second window'); return null; }
+    if (secondScreenOpen()) { try { monWin.win.focus(); } catch {} return monWin.win; }
+    let w = null;
+    try { w = window.open('', 'podcast-studio-monitor', 'popup,width=1280,height=720'); } catch { w = null; }
+    if (!w) { toast('Second Screen was blocked by the browser — allow pop-ups for this site (icon at the right of the address bar), then click 🖥 Second Screen again.'); return null; }
+    const stream = cv.captureStream(30);
+    monWin.win = w; monWin.stream = stream;
+    w.document.open(); w.document.write(secondScreenHtml()); w.document.close();
+    const d = w.document;
+    const v = d.getElementById('mon');
+    v.srcObject = stream;
+    v.play().catch(() => {});
+    const fs = () => { try { if (d.fullscreenElement) d.exitFullscreen(); else d.documentElement.requestFullscreen(); } catch {} };
+    d.getElementById('fs').onclick = fs;
+    v.addEventListener('dblclick', fs);
+    d.addEventListener('keydown', e => {
+      if (e.key === 'f' || e.key === 'F') { e.preventDefault(); fs(); }
+      else if (e.key === ' ') { e.preventDefault(); try { togglePlay(); } catch {} }
+      else if (e.key === 'Escape' && d.fullscreenElement) d.exitFullscreen();
+    });
+    let idleT = 0;
+    const wake = () => { d.body.classList.remove('idle'); clearTimeout(idleT); idleT = w.setTimeout(() => d.body.classList.add('idle'), 2600); };
+    d.addEventListener('pointermove', wake); wake();
+    if ('getScreenDetails' in window) {
+      const mv = d.getElementById('mv');
+      mv.hidden = false;
+      mv.onclick = async () => {
+        try {
+          const sd = await window.getScreenDetails();
+          const other = sd.screens.find(s => s !== sd.currentScreen) || sd.screens[0];
+          w.moveTo(other.availLeft, other.availTop); w.resizeTo(other.availWidth, other.availHeight);
+        } catch { d.getElementById('st').textContent = 'drag me to your other screen'; }
+      };
+    }
+    placeOnOtherScreen(w);
+    const status = () => {
+      if (!secondScreenOpen()) { closeSecondScreen(true); return; }
+      const st = d.getElementById('st');
+      if (st) st.textContent = (v.videoWidth ? v.videoWidth + '×' + v.videoHeight : 'waiting for picture') + ' · live 30 fps · ' + (state.playing ? '▶ playing' : '⏸ paused');
+    };
+    clearInterval(monWin.poll);
+    monWin.poll = setInterval(status, 700);
+    w.addEventListener('pagehide', () => setTimeout(() => { if (monWin.win === w && w.closed) closeSecondScreen(true); }, 50));
+    updateMulticamMonitors(true);
+    if ($('secondScreenBtn')) { $('secondScreenBtn').classList.add('on'); $('secondScreenBtn').querySelector('span').textContent = 'Second Screen ●'; }
+    toast('🖥 Second Screen opened — drag the new window to your other display and press F for fullscreen. The preview here keeps running.');
+    return w;
+  }
+  function closeSecondScreen(already) {
+    clearInterval(monWin.poll); monWin.poll = 0;
+    if (monWin.stream) { try { monWin.stream.getTracks().forEach(t => t.stop()); } catch {} }
+    if (!already && monWin.win && !monWin.win.closed) { try { monWin.win.close(); } catch {} }
+    monWin.win = null; monWin.stream = null;
+    if ($('secondScreenBtn')) { $('secondScreenBtn').classList.remove('on'); $('secondScreenBtn').querySelector('span').textContent = 'Second Screen'; }
+  }
+  function toggleSecondScreen() { if (secondScreenOpen()) closeSecondScreen(false); else openSecondScreen(); }
+  window.addEventListener('beforeunload', () => { if (secondScreenOpen()) { try { monWin.win.close(); } catch {} } });
+
   function initPgmFloat() {
     const col = $('pgmCol'); if (!col) return;
     $('pgmFloatBtn').onclick = () => setPgmFloating(!pgmFloat.on);
+    if ($('secondScreenBtn')) $('secondScreenBtn').onclick = () => { toggleSecondScreen(); $('secondScreenBtn').blur(); };
     $('pgmPlayBtn').onclick = e => { e.stopPropagation(); togglePlay(); };
     // drag by the title bar
     const head = $('pgmHead');
@@ -3447,6 +3797,21 @@
 
     const visibleTracks = state.tracks.filter(t => state.showUnused || !t.hidden);
     for (const trk of visibleTracks) {
+      const built = buildTrackRow(trk, w);
+      container.appendChild(built.row);
+      drawTrackCanvas(built.cv, built.regChips, trk, w);
+    }
+
+    updateSelectionButtons();
+    updateFitButtons();
+    updateClipToolbar();
+    updateOffscreenChip();
+    drawMinimap();
+    if (sc && Math.abs(sc.scrollTop - savedScrollTop) > 0.5) sc.scrollTop = savedScrollTop;
+  }
+
+  /** v6.3: one audio track row (head + waveform lane + clip layer); renderTimeline builds all, refreshTrackRows swaps a few. */
+  function buildTrackRow(trk, w) {
       const row = document.createElement('div');
       row.className = 'track-row' + (trk.id === state.activeTrackId ? ' selected' : '') + (trk.muted ? ' muted-track' : '');
       row.dataset.trackId = trk.id;
@@ -3477,18 +3842,21 @@
       ctrls.className = 'track-ctrls';
       const mBtn = document.createElement('button');
       mBtn.className = 'trk-btn' + (trk.muted ? ' m-on' : '');
+      mBtn.dataset.role = 'm';
       mBtn.textContent = 'M'; mBtn.title = 'Mute track';
-      mBtn.onclick = () => { pushUndo(); trk.muted = !trk.muted; rebuildMasterCache(true); renderTimeline(); renderMixerStrips(); };
+      mBtn.onclick = () => toggleTrackFlag(trk, 'muted');
 
       const sBtn = document.createElement('button');
       sBtn.className = 'trk-btn' + (trk.solo ? ' s-on' : '');
+      sBtn.dataset.role = 's';
       sBtn.textContent = 'S'; sBtn.title = 'Solo track';
-      sBtn.onclick = () => { pushUndo(); trk.solo = !trk.solo; rebuildMasterCache(true); renderTimeline(); renderMixerStrips(); };
+      sBtn.onclick = () => toggleTrackFlag(trk, 'solo');
 
       const aBtn = document.createElement('button');
       aBtn.className = 'trk-btn' + (trk.autoLevel ? ' a-on' : '');
+      aBtn.dataset.role = 'a';
       aBtn.textContent = 'Auto'; aBtn.title = 'Gentle peak-safe Auto-Level for this track';
-      aBtn.onclick = () => { pushUndo(); trk.autoLevel = !trk.autoLevel; rebuildMasterCache(true); renderTimeline(); };
+      aBtn.onclick = () => toggleTrackFlag(trk, 'autoLevel');
 
       const spBtn = document.createElement('button');
       spBtn.className = 'trk-btn trk-split'; spBtn.dataset.trackId = trk.id;
@@ -3503,12 +3871,16 @@
       const gainLbl = document.createElement('span');
       gainLbl.className = 'mono';
       gainLbl.textContent = (trk.gainDb >= 0 ? '+' : '') + Number(trk.gainDb).toFixed(1) + ' dB';
+      gainInp.dataset.role = 'gain'; gainLbl.dataset.role = 'gainLbl';
+      let tlGainUndo = false;
       gainInp.oninput = () => {
+        if (!tlGainUndo) { pushUndo(); tlGainUndo = true; }
         trk.gainDb = Number(gainInp.value);
         gainLbl.textContent = (trk.gainDb >= 0 ? '+' : '') + Number(trk.gainDb).toFixed(1) + ' dB';
-        rebuildMasterCache(false);
+        mixerChanged();
+        syncTrackGainUi(trk, 'timeline');
       };
-      gainInp.onchange = () => { pushUndo(); renderMixerStrips(); };
+      gainInp.onchange = () => { tlGainUndo = false; };
       gainRow.append(gainInp, gainLbl);
       head.append(stripe, top, ctrls, gainRow);
 
@@ -3547,16 +3919,29 @@
       buildClipLayer(trk, waveWrap);
 
       row.append(head, waveWrap);
-      container.appendChild(row);
-      drawTrackCanvas(cv, regChips, trk, w);
+      return { row, cv, regChips };
+  }
+  /** Rebuild only the given audio track rows in place (razor split, clip fade/trim/move) — no full timeline rebuild. */
+  function refreshTrackRows(ids) {
+    const container = $('tracksContainer');
+    if (!container) return renderTimeline();
+    const w = getTimelineView().width;
+    for (const id of ids) {
+      const trk = state.tracks.find(t => t.id === id);
+      const old = container.querySelector('.track-row[data-track-id="' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '"]');
+      if (!trk || !old) { renderTimeline(); return; }
+      const built = buildTrackRow(trk, w);
+      container.replaceChild(built.row, old);
+      drawTrackCanvas(built.cv, built.regChips, trk, w);
     }
-
-    updateSelectionButtons();
-    updateFitButtons();
-    updateClipToolbar();
-    updateOffscreenChip();
-    drawMinimap();
-    if (sc && Math.abs(sc.scrollTop - savedScrollTop) > 0.5) sc.scrollTop = savedScrollTop;
+    updateSelectionButtons(); updateClipToolbar(); drawMinimap();
+  }
+  let _rowRefreshIds = new Set(), _rowRefreshRaf = 0;
+  /** Coalesce row refreshes to one per animation frame (drag moves fire far more often than the screen paints). */
+  function scheduleTrackRowRefresh(id) {
+    _rowRefreshIds.add(id);
+    if (_rowRefreshRaf) return;
+    _rowRefreshRaf = requestAnimationFrame(() => { _rowRefreshRaf = 0; const ids = Array.from(_rowRefreshIds); _rowRefreshIds = new Set(); refreshTrackRows(ids); });
   }
 
   function updateTrackSelectionClasses() {
@@ -4794,7 +5179,7 @@
     $('makeupSlider').value = String(state.mastering.makeupDb || 0);
     $('makeupVal').textContent = (state.mastering.makeupDb >= 0 ? '+' : '') + Number(state.mastering.makeupDb || 0).toFixed(1) + ' dB';
     $('ceilingSel').value = Number(state.mastering.truePeakCeilingDb ?? -1.0).toFixed(1);
-    $('targetLufsSel').value = String(state.mastering.targetLufs || -16);
+    $('targetLufsSel').value = String(state.mastering.targetLufs || -14);
     $('targetLufsWrap').hidden = state.mastering.masterMode !== 'lufs';
     $('hpfChk').checked = !!state.mastering.highPass80;
   }
@@ -5038,10 +5423,18 @@
     $('trRetryBtn').onclick = () => { sttPatient = true; $('trRetryBtn').hidden = true; transcribeAuto(); };
     updateSttNote();
   }
-  function setSttBusy(busy, text, frac) {
+  function setSttBusy(busy, text, frac, kind) {
     $('trTranscribeBtn').disabled = !!busy;
     for (const id of ['trLangSel', 'trModelSel', 'trDeviceSel', 'trEngineSel']) $(id).disabled = !!busy;
-    $('trProgWrap').hidden = !busy && !text;
+    // v6.3: progress lives INSIDE the transcript box; a successful run removes it completely (full height for the text),
+    // an error / notice stays as a compact banner with a × to dismiss it.
+    const wrap = $('trProgWrap');
+    const done = kind === 'done';
+    wrap.hidden = done || (!busy && !text);
+    wrap.classList.toggle('busy', !!busy);
+    wrap.classList.toggle('error', !busy && !done && !!text);
+    if ($('trProgDismiss')) $('trProgDismiss').hidden = !!busy || done || !text;
+    if ($('transcriptPanel')) $('transcriptPanel').classList.toggle('stt-busy', !!busy);
     $('trCancelBtn').hidden = !busy;
     if (text != null) $('trProgText').textContent = text;
     if (frac != null) $('trProgBar').value = Math.max(0, Math.min(1, frac));
@@ -5203,7 +5596,7 @@
       refreshCaptionCues();
       renderTranscriptPanel();
       if (isStudioStep()) renderCaptionLane();
-      setSttBusy(false, 'Done — ' + state.transcript.words.length + ' words · ' + result.engine, 1);
+      setSttBusy(false, 'Done — ' + state.transcript.words.length + ' words · ' + result.engine, 1, 'done');
       toast('Transcribed ' + state.transcript.words.length + ' words (' + result.engine + ') — captions are on C1');
     } catch (err) {
       if (err && err.message === 'cancelled') { setSttBusy(false, 'Transcription cancelled.', 0); toast('Transcription cancelled'); }
@@ -5540,7 +5933,7 @@
     let anyCut = false;
     if (sel) for (let i = sel.startIdx; i <= sel.endIdx && !anyCut; i++) if (words[i] && L.isWordCut(words[i], state.cuts)) anyCut = true;
     if ($('trRestoreBtn')) $('trRestoreBtn').disabled = !anyCut;
-    if ($('trEditWordBtn')) $('trEditWordBtn').disabled = !(sel && n === 1);
+    if ($('trEditWordBtn')) $('trEditWordBtn').disabled = !sel;
     if ($('trSelInfo')) { $('trSelInfo').textContent = sel ? (n + ' word' + (n > 1 ? 's' : '')) : ''; $('trSelInfo').title = sel && words[sel.startIdx] ? 'Selection starts at ' + L.fmtTime(words[sel.startIdx].start, true) : ''; }
   }
 
@@ -5592,6 +5985,9 @@
     for (const n of names) if (n && !order.includes(n)) order.push(n);
     const blocks = trBuildBlocks(words, names);
     trUi.blocks = blocks;
+    const tlines = L.clusterTranscriptLines(words, names, { blockGapSec: TR_PAUSE_SPLIT });
+    trUi.lines = tlines;
+    let lineCursor = 0;
     const sel = state.trSelection;
     const scrollTop = flow.scrollTop;
     const frag = document.createDocumentFragment();
@@ -5617,17 +6013,28 @@
       spk.title = 'Rename this speaker or assign this block to someone else';
       meta.append(tc, spk);
       const text = document.createElement('div');
-      text.className = 'tr-text';
-      for (let i = b.from; i <= b.to; i++) {
-        const w = words[i];
-        const cut = L.isWordCut(w, state.cuts);
-        const sp = document.createElement('span');
-        sp.className = 'tr-word' + (cut ? ' cut' : '') + (sel && i >= sel.startIdx && i <= sel.endIdx ? ' selected' : '');
-        sp.dataset.idx = String(i);
-        sp.textContent = w.text;
-        sp.title = cut ? 'Cut — click to restore' : (L.fmtTime(w.start, true) + ' · click: seek · drag/Shift+click: select · double-click/Enter: edit');
-        text.appendChild(sp);
-        if (i < b.to) text.appendChild(document.createTextNode(' '));
+      text.className = 'tr-text tr-text-lines';
+      // v6.3: words clustered into lines (= caption cues); double-click a line to edit the whole line at once
+      while (lineCursor < tlines.length && tlines[lineCursor].to < b.from) lineCursor++;
+      for (; lineCursor < tlines.length && tlines[lineCursor].from <= b.to; lineCursor++) {
+        const ln = tlines[lineCursor];
+        const lineEl = document.createElement('div');
+        lineEl.className = 'tr-line';
+        lineEl.dataset.line = String(lineCursor);
+        lineEl.title = L.fmtTime(ln.start, true) + ' · click a word: seek · double-click: edit this line · Enter/F2 on a selection: edit its line';
+        const a0 = Math.max(ln.from, b.from), a1 = Math.min(ln.to, b.to);
+        for (let i = a0; i <= a1; i++) {
+          const w = words[i];
+          const cut = L.isWordCut(w, state.cuts);
+          const sp = document.createElement('span');
+          sp.className = 'tr-word' + (cut ? ' cut' : '') + (sel && i >= sel.startIdx && i <= sel.endIdx ? ' selected' : '');
+          sp.dataset.idx = String(i);
+          sp.textContent = w.text;
+          if (cut) sp.title = 'Cut — click to restore';
+          lineEl.appendChild(sp);
+          if (i < a1) lineEl.appendChild(document.createTextNode(' '));
+        }
+        text.appendChild(lineEl);
       }
       row.append(meta, text);
       frag.appendChild(row);
@@ -5713,16 +6120,17 @@
     });
     window.addEventListener('pointerup', () => { trUi.dragging = false; });
     flow.addEventListener('dblclick', e => {
-      const el = wordEl(e.target);
-      if (!el || el.classList.contains('cut')) return;
+      if (trUi.editing) return;
+      const lineEl = e.target && e.target.closest ? e.target.closest('.tr-line') : null;
+      if (!lineEl) return;
       e.preventDefault();
-      trStartInlineEdit(Number(el.dataset.idx));
+      trStartLineEdit(Number(lineEl.dataset.line));
     });
     flow.addEventListener('keydown', e => {
       if (trUi.editing) return;
       const words = state.transcript.words || [];
       const sel = state.trSelection;
-      if ((e.key === 'Enter' || e.key === 'F2') && sel) { e.preventDefault(); e.stopPropagation(); trStartInlineEdit(trUi.focusIdx >= 0 ? trUi.focusIdx : sel.startIdx); return; }
+      if ((e.key === 'Enter' || e.key === 'F2') && sel) { e.preventDefault(); e.stopPropagation(); trStartLineEdit(trLineOfWord(trUi.focusIdx >= 0 ? trUi.focusIdx : sel.startIdx)); return; }
       if ((e.key === 'Delete' || e.key === 'Backspace') && sel) { e.preventDefault(); e.stopPropagation(); cutSelectedTranscriptWords(); return; }
       if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && words.length && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault(); e.stopPropagation();
@@ -5740,6 +6148,126 @@
       if (e.key === 'Escape' && sel) { e.preventDefault(); e.stopPropagation(); state.trSelection = null; trApplySelectionClasses(); return; }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); e.stopPropagation(); $('trSearchInput').focus(); $('trSearchInput').select(); }
     });
+  }
+
+  function trLineOfWord(idx) {
+    const ls = trUi.lines || [];
+    for (let i = 0; i < ls.length; i++) if (idx >= ls[i].from && idx <= ls[i].to) return i;
+    return -1;
+  }
+  /** v6.3: the whole line becomes one text box (Enter / blur = save, Esc = cancel, Tab = save + next line). */
+  function trStartLineEdit(li) {
+    const flow = $('trWordsFlow');
+    const line = (trUi.lines || [])[li];
+    const el = flow && flow.querySelector('.tr-line[data-line="' + li + '"]');
+    if (!line || !el || trUi.editing) return false;
+    const words = state.transcript.words || [];
+    const idxs = [];
+    for (let i = line.from; i <= line.to; i++) if (words[i] && !L.isWordCut(words[i], state.cuts)) idxs.push(i);
+    if (!idxs.length) { toast('This line is cut — click its words to restore them first'); return false; }
+    trUi.editing = true;
+    state.trSelection = { startIdx: idxs[0], endIdx: idxs[idxs.length - 1] };
+    trUi.focusIdx = idxs[0];
+    trApplySelectionClasses();
+    const orig = idxs.map(i => words[i].text).join(' ');
+    const saved = Array.from(el.childNodes);
+    const ta = document.createElement('textarea');
+    ta.className = 'tr-line-input';
+    ta.value = orig;
+    ta.rows = 1;
+    ta.spellcheck = true;
+    ta.setAttribute('aria-label', 'Edit transcript line');
+    const fit = () => { ta.style.height = 'auto'; ta.style.height = Math.max(26, ta.scrollHeight) + 'px'; };
+    el.classList.add('editing');
+    el.replaceChildren(ta);
+    fit();
+    ta.focus();
+    ta.select();
+    let done = false;
+    const finish = (commit, next) => {
+      if (done) return;
+      done = true;
+      trUi.editing = false;
+      const val = ta.value.replace(/\s+/g, ' ').trim();
+      let changed = false;
+      if (commit && val && val !== orig) changed = trCommitLineText(idxs, val);
+      if (!changed) { el.classList.remove('editing'); el.replaceChildren(...saved); }
+      flow.focus({ preventScroll: true });
+      if (next) { const n = li + next; if (n >= 0 && n < (trUi.lines || []).length) setTimeout(() => trStartLineEdit(n), 0); }
+    };
+    ta.addEventListener('input', fit);
+    ta.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      else if (e.key === 'Tab') { e.preventDefault(); finish(true, e.shiftKey ? -1 : 1); }
+    });
+    ta.addEventListener('blur', () => finish(true));
+    ta.addEventListener('pointerdown', e => e.stopPropagation());
+    ta.addEventListener('dblclick', e => e.stopPropagation());
+    if (window.__podcastStudio) window.__podcastStudio.lastLineEdit = { line: li, from: line.from, to: line.to, text: orig };
+    return true;
+  }
+  /** Replace a run of words with edited text; captions follow (auto cues rebuild; hand-made cues are re-derived). */
+  function trCommitLineText(idxs, val, opts) {
+    const words = state.transcript.words || [];
+    if (!idxs.length) return false;
+    const srcA = words[idxs[0]].start, srcB = words[idxs[idxs.length - 1]].end;
+    const r = L.replaceWordRun(words, idxs, val);
+    if (!r.changed) return false;
+    if (!opts || !opts.noUndo) pushUndo();
+    state.transcript.words = r.words;
+    if (state.trSelection) state.trSelection = { startIdx: r.from, endIdx: r.to };
+    trSyncCustomCuesFromWords(srcA, srcB);
+    trAfterTextEdit();
+    return true;
+  }
+  let _capSyncGuard = false;
+  /** Transcript -> hand-edited C1 cues: every custom cue overlapping [srcA, srcB] re-reads its words. */
+  function trSyncCustomCuesFromWords(srcA, srcB) {
+    if (_capSyncGuard || !Array.isArray(state.customCues) || !state.customCues.length) return 0;
+    _capSyncGuard = true;
+    try {
+      const cuts = renderCuts();
+      const segs = L.computeKeptSegments(state.duration, cuts).segments;
+      const oa = L.mapSourceToOutput(srcA, segs), ob = L.mapSourceToOutput(srcB, segs);
+      const words = state.transcript.words || [];
+      let n = 0;
+      for (const c of state.customCues) {
+        if (c.end < oa - 0.02 || c.start > ob + 0.02) continue;
+        const ids = L.cueWordIndices(words, { start: c.start, end: c.end }, cuts, state.duration);
+        if (!ids.length) continue;
+        const txt = ids.map(i => words[i].text).join(' ');
+        if (txt && txt !== c.text) { c.text = txt; n++; }
+        c.words = ids.map(i => ({ id: words[i].id, text: words[i].text, start: L.mapSourceToOutput(words[i].start, segs), end: L.mapSourceToOutput(words[i].end, segs) }));
+      }
+      return n;
+    } finally { _capSyncGuard = false; }
+  }
+  /** v6.3: C1 caption edited on the timeline / Inspector -> the matching transcript words follow (one-way guarded). */
+  function syncTranscriptFromCue(cue) {
+    if (_capSyncGuard || !cue) return false;
+    const words = state.transcript && state.transcript.words;
+    if (!Array.isArray(words) || !words.length) return false;
+    const cuts = renderCuts();
+    const idxs = L.cueWordIndices(words, cue, cuts, state.duration);
+    if (!idxs.length) return false;
+    _capSyncGuard = true;
+    try {
+      const r = L.replaceWordRun(words, idxs, cue.text);
+      if (!r.changed) return false;
+      state.transcript.words = r.words;
+      const segs = L.computeKeptSegments(state.duration, cuts).segments;
+      const nw = r.words;
+      const keep = [];
+      for (let i = r.from; i <= r.to; i++) if (nw[i] && !L.isWordCut(nw[i], cuts)) keep.push(nw[i]);
+      cue.words = keep.map(w => ({ id: w.id, text: w.text, start: L.mapSourceToOutput(w.start, segs), end: L.mapSourceToOutput(w.end, segs) }));
+      state.trSelection = null;
+      if (isStudioStep()) renderTranscriptPanel();
+      const ps = window.__podcastStudio;
+      if (ps) ps.lastCueSync = { from: r.from, to: r.to, inPlace: !!r.inPlace };
+      return true;
+    } finally { _capSyncGuard = false; }
   }
 
   /** Premiere-style inline edit: the word turns into a text box right inside the sentence. */
@@ -5992,7 +6520,7 @@
     const mp = $('mediaPanel');
     if (!mp) return;
     const mode = state.cameras.length ? 'multicam' : 'audio';
-    if (mp.dataset.autoMode !== mode) { mp.dataset.autoMode = mode; mp.open = mode === 'audio'; }
+    if (mp.dataset.autoMode !== mode) { mp.dataset.autoMode = mode; mp.open = true; }   // v6.3: lives in the Graphics tab, open by default
     const sum = $('mediaPanelCount');
     if (sum) {
       const n = state.speakerPhotos.length, m = state.mediaInserts.length;
@@ -6064,7 +6592,9 @@
     $('trReplaceBtn').onclick = () => trReplace(false);
     $('trReplaceAllBtn').onclick = () => trReplace(true);
     $('trRestoreBtn').onclick = restoreSelectedTranscriptWords;
-    $('trEditWordBtn').onclick = () => { const s = state.trSelection; if (s) trStartInlineEdit(s.startIdx); };
+    $('trEditWordBtn').onclick = () => { const s = state.trSelection; if (s) trStartLineEdit(trLineOfWord(trUi.focusIdx >= 0 ? trUi.focusIdx : s.startIdx)); };
+    if ($('trProgDismiss')) $('trProgDismiss').onclick = () => { $('trProgWrap').hidden = true; $('trProgWrap').classList.remove('error'); };
+    if ($('trPopBtn')) $('trPopBtn').onclick = () => setTrFloating(!trFloat.on);
     $('trSettingsBtn').onclick = () => { trUi.settingsOpen = !trUi.settingsOpen; trSyncSettingsRow(); };
     $('trFillersBtn').onclick = () => { trUi.fillersOpen = !trUi.fillersOpen; renderTranscriptPanel(); };
     $('trReplaceToggle').onclick = () => trToggleReplace();
@@ -7168,8 +7698,8 @@
     return ' + ' + name + ' (' + pkg.cueCount + ' captions from ' + pkg.startTc + ')';
   }
   /** v6.2.6: every graded camera as a 33³ .cube named after its file — Media Pool ▸ 3D LUT in Resolve grades every cut/angle. */
-  function resolveLutCompanion(safeName) {
-    const want = $('resolveLutChk') ? $('resolveLutChk').checked : true;
+  function resolveLutCompanion(safeName, chkId) {
+    const want = $(chkId || 'resolveLutChk') ? $(chkId || 'resolveLutChk').checked : true;
     if (!want || !G) return '';
     const files = [];
     state.cameras.forEach((cam, idx) => {
@@ -7302,6 +7832,73 @@
     noteResolveExport(o, name);
     triggerDownload(new Blob([xml], { type: 'application/xml;charset=utf-8' }), name);
     toast('Downloaded ' + name + ' for DaVinci Resolve!' + resolveSrtCompanion(safeName, o) + resolveLutCompanion(safeName));
+    return xml;
+  }
+
+  // =========================================================================
+  // v6.3: Transcript exports (Export tab) + Adobe Premiere Pro export (FCP7 XML / xmeml v5)
+  // =========================================================================
+  function transcriptExportWords() {
+    const words = (state.transcript && state.transcript.words) || [];
+    return { words, names: trSpeakerNames(words) };
+  }
+  function transcriptExportOpts(names, over) {
+    return Object.assign({
+      names, cuts: renderCuts(), duration: state.duration, title: state.title || '',
+      speakers: $('trExpSpeakersChk') ? $('trExpSpeakersChk').checked : true,
+      timestamps: $('trExpTimesChk') ? $('trExpTimesChk').checked : true,
+      language: (state.transcript && state.transcript.language) || ''
+    }, over || {});
+  }
+  function exportTranscriptTxtFile(plain) {
+    const { words, names } = transcriptExportWords();
+    if (!words.length) { toast('No transcript yet — run Transcribe in the editor first'); return ''; }
+    const txt = L.exportTranscriptText(words, transcriptExportOpts(names, plain ? { speakers: false, timestamps: false } : {}));
+    if (!txt) { toast('Every transcript word is cut — nothing to export'); return ''; }
+    const name = exportBaseName() + (plain ? ' - transcript (plain).txt' : ' - transcript.txt');
+    triggerDownload(new Blob([txt], { type: 'text/plain;charset=utf-8' }), name);
+    if (window.__podcastStudio) window.__podcastStudio.lastTranscriptExport = { name, kind: plain ? 'plain' : 'txt', chars: txt.length };
+    toast('Downloaded ' + name);
+    return txt;
+  }
+  function exportTranscriptJsonFile() {
+    const { words, names } = transcriptExportWords();
+    if (!words.length) { toast('No transcript yet — run Transcribe in the editor first'); return ''; }
+    const js = L.exportTranscriptJson(words, transcriptExportOpts(names, { version: 'v6.3' }));
+    const name = exportBaseName() + ' - transcript.json';
+    triggerDownload(new Blob([js], { type: 'application/json;charset=utf-8' }), name);
+    if (window.__podcastStudio) window.__podcastStudio.lastTranscriptExport = { name, kind: 'json', chars: js.length };
+    toast('Downloaded ' + name + ' (word timings on the edited episode)');
+    return js;
+  }
+  async function exportPremiereXmlFile() {
+    if (state.duration <= 0) { toast('Load audio first before exporting a Premiere sequence'); return ''; }
+    refreshCaptionCues();
+    const { mediaPaths } = await prepareResolveExport();
+    const report = {};
+    const o = {
+      includeCameraStack: $('premiereStackChk') ? $('premiereStackChk').checked : true,
+      mediaPaths, cuts: renderCuts(), fps: $('premiereFpsSel') ? ($('premiereFpsSel').value || 'auto') : 'auto', report
+    };
+    const st = Object.assign({}, state, { customCues: state.customCues });
+    const xml = L.exportPremiereXml(st, o);
+    const safeName = exportBaseName();
+    const name = safeName + ' - Premiere.xml';
+    triggerDownload(new Blob([xml], { type: 'application/xml;charset=utf-8' }), name);
+    let extra = '';
+    const info = { file: name, bytes: xml.length, report, srt: null, luts: [] };
+    const srtPkg = L.exportPremiereSrt(st, o);
+    if (srtPkg.cueCount && (!$('premiereSrtChk') || $('premiereSrtChk').checked)) {
+      const sname = safeName + ' - Premiere captions.srt';
+      setTimeout(() => triggerDownload(new Blob([srtPkg.srt], { type: 'text/plain;charset=utf-8' }), sname), 350);
+      info.srt = { name: sname, cues: srtPkg.cueCount };
+      extra += ' + ' + sname + ' (' + srtPkg.cueCount + ' captions from 00:00:00:00)';
+    }
+    const ps = window.__podcastStudio;
+    if (ps) ps.lastResolveExport = Object.assign({}, ps.lastResolveExport || {}, { luts: [] });
+    extra += resolveLutCompanion(safeName, 'premiereLutChk');
+    if (ps) { info.luts = (ps.lastResolveExport && ps.lastResolveExport.luts) || []; ps.lastPremiereExport = info; }
+    toast('Downloaded ' + name + ' for Adobe Premiere Pro (File ▸ Import…)' + extra);
     return xml;
   }
   function noteResolveExport(o, fileName) {
@@ -7595,6 +8192,7 @@
         pushUndo();
         cue.text = nextVal;
         state.captionCuesCache = editable;
+        syncTranscriptFromCue(cue);          // v6.3: timeline caption -> transcript
       }
       renderCaptionLane();
       updateMulticamMonitors(false);
@@ -8481,12 +9079,16 @@
     const t = L.clamp(Number(sec) || 0, 0, state.duration);
     const r = L.splitTrackClip(trk, t, state.duration);
     if (!r.split) { toast('Click inside a clip of "' + trk.name + '" to split it'); return false; }
+    const t0 = performance.now();
     pushUndo();
     trk.clips = r.clips;
     state.activeTrackId = trk.id;
     state.selectedClip = { kind: 'audio', id: r.rightId, trackId: trk.id };
+    liveAdoptStructure();               // a split is sample-identical: keep the stream playing, no reseat
     rebuildMasterCache(true);
-    renderTimeline();
+    refreshTrackRows([trk.id]);
+    updateTrackSelectionClasses();
+    if (window.__podcastStudio) window.__podcastStudio.lastControlMs = performance.now() - t0;
     toast('Split "' + trk.name + '" at ' + L.fmtTime(t, true) + ' — other tracks untouched');
     return true;
   }
@@ -8500,10 +9102,13 @@
       if (r.split) results.push([trk, r]);
     }
     if (!results.length) { toast('Nothing to split at ' + L.fmtTime(t, true)); return 0; }
+    const t0 = performance.now();
     pushUndo();
     for (const [trk, r] of results) trk.clips = r.clips;
+    liveAdoptStructure();
     rebuildMasterCache(true);
-    renderTimeline();
+    refreshTrackRows(results.map(x => x[0].id));
+    if (window.__podcastStudio) window.__podcastStudio.lastControlMs = performance.now() - t0;
     toast('Split ' + results.length + ' track' + (results.length === 1 ? '' : 's') + ' at ' + L.fmtTime(t, true));
     return results.length;
   }
@@ -8540,7 +9145,7 @@
     pushUndo();
     sel.trk.clips = L.setClipFade(materializeClips(sel.trk), sel.clip.id, edge, next);
     rebuildMasterCache(true);
-    renderTimeline();
+    refreshTrackRows([sel.trk.id]);
     return true;
   }
   function showTlHint(text) {
@@ -8571,6 +9176,70 @@
     return v;
   }
 
+  // ---- v6.3: dot-and-curve fade overlay (same raised-cosine curve the audio engine uses: lib clipFadeGainAt) ----
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  /** Path data in a 1000 x 100 box (x = clip width per mille, y = 0 full level .. 100 silence). */
+  function fadeCurvePaths(fadeSec, dur, edge) {
+    const fw = dur > 0 ? Math.max(0, Math.min(500, (fadeSec / dur) * 1000)) : 0;
+    if (fw < 0.05) return { line: '', shade: '' };
+    const N = 28, pts = [];
+    for (let k = 0; k <= N; k++) {
+      const u = k / N, g = 0.5 - 0.5 * Math.cos(Math.PI * u);
+      const x = edge === 'in' ? u * fw : 1000 - u * fw;
+      pts.push(x.toFixed(2) + ' ' + (100 * (1 - g)).toFixed(2));
+    }
+    const line = 'M' + pts.join(' L');
+    const shade = edge === 'in' ? 'M0 0 L0 100 L' + pts.join(' L') + ' L' + fw.toFixed(2) + ' 0 Z'
+      : 'M1000 0 L1000 100 L' + pts.join(' L') + ' L' + (1000 - fw).toFixed(2) + ' 0 Z';
+    return { line, shade };
+  }
+  function fmtFadeTip(edge, sec) { return (edge === 'in' ? 'Fade in: ' : 'Fade out: ') + (sec >= 10 ? sec.toFixed(1) : sec.toFixed(2).replace(/0$/, '')) + 's'; }
+  function buildFadeOverlay(clip) {
+    const svg = document.createElementNS(SVGNS, 'svg');
+    svg.setAttribute('class', 'clip-fade-svg');
+    svg.setAttribute('viewBox', '0 0 1000 100');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    const mk = (cls) => { const p = document.createElementNS(SVGNS, 'path'); p.setAttribute('class', cls); p.setAttribute('vector-effect', 'non-scaling-stroke'); svg.appendChild(p); return p; };
+    const shIn = mk('fade-shade in'), shOut = mk('fade-shade out'), lnIn = mk('fade-line in'), lnOut = mk('fade-line out');
+    const tip = document.createElement('div');
+    tip.className = 'fade-tip mono';
+    tip.hidden = true;
+    let dots = { in: null, out: null };
+    const place = (c) => {
+      const dur = Math.max(1e-6, Number(c.duration) || 0);
+      for (const edge of ['in', 'out']) {
+        const sec = Math.max(0, Math.min(dur * 0.5, Number(edge === 'in' ? c.fadeIn : c.fadeOut) || 0));
+        const p = fadeCurvePaths(sec, dur, edge);
+        (edge === 'in' ? shIn : shOut).setAttribute('d', p.shade);
+        (edge === 'in' ? lnIn : lnOut).setAttribute('d', p.line);
+        const d = dots[edge];
+        if (d) {
+          const pct = (sec / dur) * 100;
+          const pos = 'max(8px, calc(' + pct.toFixed(3) + '% - 6px))';
+          if (edge === 'in') d.style.left = pos; else d.style.right = pos;
+          d.classList.toggle('set', sec > 0.01);
+          d.title = (sec > 0.01 ? fmtFadeTip(edge, sec) + ' — drag to change · double-click to remove' : (edge === 'in' ? 'Drag right to fade in' : 'Drag left to fade out'));
+          d.setAttribute('aria-valuenow', sec.toFixed(2));
+        }
+      }
+    };
+    return {
+      svg, tip,
+      bindDots(a, b, c) { dots = { in: a, out: b }; place(c); },
+      update(c, edge) {
+        place(c);
+        const dur = Math.max(1e-6, Number(c.duration) || 0);
+        const sec = Number(edge === 'in' ? c.fadeIn : c.fadeOut) || 0;
+        tip.textContent = fmtFadeTip(edge, sec);
+        const pct = Math.min(50, (sec / dur) * 100);
+        tip.style.left = edge === 'in' ? 'max(4px, calc(' + pct.toFixed(3) + '% + 10px))' : '';
+        tip.style.right = edge === 'out' ? 'max(4px, calc(' + pct.toFixed(3) + '% + 10px))' : '';
+        showTlHint(fmtFadeTip(edge, sec));
+      }
+    };
+  }
+
   function buildClipLayer(trk, waveWrap) {
     if (!(state.duration > 0)) return;
     const layer = document.createElement('div');
@@ -8583,14 +9252,45 @@
       box.style.left = viewPct(clip.start) + '%';
       box.style.width = ((clip.duration / viewSpan()) * 100) + '%';
       box.title = trk.name + ' clip (' + L.fmtTime(clip.start, true) + ' · ' + clip.duration.toFixed(1) + 's) — drag the top strip to move, edges to trim, orange dots to fade, B to split, Del to delete';
-      if ((clip.fadeIn || 0) > 0.01) {
-        const shL = document.createElement('div'); shL.className = 'clip-fade-shade-l';
-        shL.style.width = Math.min(50, ((clip.fadeIn / clip.duration) * 100)) + '%'; box.appendChild(shL);
-      }
-      if ((clip.fadeOut || 0) > 0.01) {
-        const shR = document.createElement('div'); shR.className = 'clip-fade-shade-r';
-        shR.style.width = Math.min(50, ((clip.fadeOut / clip.duration) * 100)) + '%'; box.appendChild(shR);
-      }
+      // v6.3: modern fades — a curved equal-gain fade line with dark shading over the faded part + a round handle
+      const fade = buildFadeOverlay(clip);
+      box.appendChild(fade.svg);
+      const fadeDrag = (e, edge) => {
+        if (e.button !== 0) return;
+        e.stopPropagation(); e.preventDefault();
+        selectClip(trk.id, clip.id);
+        materializeClips(trk);
+        const origClips = JSON.parse(JSON.stringify(trk.clips));
+        const oc = origClips.find(c => c.id === clip.id);
+        if (!oc) return;
+        const rect = box.getBoundingClientRect();
+        const W = Math.max(8, rect.width);
+        let pushed = false, last = edge === 'in' ? (oc.fadeIn || 0) : (oc.fadeOut || 0);
+        fade.tip.hidden = false;
+        box.classList.add('fade-dragging');
+        const apply = ev => {
+          const rel = edge === 'in' ? (ev.clientX - rect.left) / W : (rect.right - ev.clientX) / W;
+          const sec = Math.max(0, Math.min(oc.duration * 0.5, rel * oc.duration));
+          const v = sec < oc.duration * 0.004 ? 0 : sec;
+          if (!pushed && Math.abs(v - last) < 1e-3) return;
+          if (!pushed) { pushUndo(); pushed = true; }
+          trk.clips = L.setClipFade(origClips, clip.id, edge, v);
+          const cur = trk.clips.find(c => c.id === clip.id) || oc;
+          last = edge === 'in' ? (cur.fadeIn || 0) : (cur.fadeOut || 0);
+          fade.update(cur, edge);
+        };
+        const onMove = ev => apply(ev);
+        const onUp = () => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          box.classList.remove('fade-dragging');
+          fade.tip.hidden = true;
+          if (pushed) { rebuildMasterCache(true); refreshTrackRows([trk.id]); }
+          updateClipToolbar();
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+      };
       const drag = (e, mode) => {
         if (e.button !== 0) return;
         e.stopPropagation(); e.preventDefault();
@@ -8618,12 +9318,12 @@
             if (cur) showTlHint('Fade out: ' + (cur.fadeOut || 0).toFixed(2) + 's');
           }
           else if (mode === 'move') trk.clips = L.moveClip(origClips, clip.id, origClip.start + dt);
-          renderTimeline();
+          scheduleTrackRowRefresh(trk.id);
         };
         const onUp = () => {
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
-          if (pushed) rebuildMasterCache(true);
+          if (pushed) { rebuildMasterCache(true); scheduleTrackRowRefresh(trk.id); }
           updateClipToolbar();
         };
         window.addEventListener('pointermove', onMove);
@@ -8652,9 +9352,19 @@
       lbl.textContent = trk.name + (clips.length > 1 ? ' · ' + (idx + 1) + '/' + clips.length : '') + ' · ' + clip.duration.toFixed(1) + 's';
       grab.appendChild(lbl);
       // v6.1: NO inline × delete button near fade handles — delete via toolbar Delete Clip, Del key, or right-click menu
-      const fInTitle = 'Drag right to fade in' + ((clip.fadeIn || 0) > 0.01 ? (' (' + clip.fadeIn.toFixed(2) + 's)') : '');
-      const fOutTitle = 'Drag left to fade out' + ((clip.fadeOut || 0) > 0.01 ? (' (' + clip.fadeOut.toFixed(2) + 's)') : '');
-      box.append(grab, mk('clip-trim-l', 'trimL', 'Drag to trim start'), mk('clip-trim-r', 'trimR', 'Drag to trim end'), mk('clip-fade-l', 'fadeIn', fInTitle), mk('clip-fade-r', 'fadeOut', fOutTitle));
+      const mkDot = edge => {
+        const d = document.createElement('div');
+        d.className = (edge === 'in' ? 'clip-fade-l' : 'clip-fade-r') + ' fade-dot' + (((edge === 'in' ? clip.fadeIn : clip.fadeOut) || 0) > 0.01 ? ' set' : '');
+        d.dataset.edge = edge;
+        d.setAttribute('role', 'slider');
+        d.setAttribute('aria-label', edge === 'in' ? 'Fade in' : 'Fade out');
+        d.onpointerdown = e => fadeDrag(e, edge);
+        d.ondblclick = e => { e.stopPropagation(); e.preventDefault(); selectClip(trk.id, clip.id); setSelectedClipFade(edge, 0); };
+        return d;
+      };
+      const dotIn = mkDot('in'), dotOut = mkDot('out');
+      fade.bindDots(dotIn, dotOut, clip);
+      box.append(grab, mk('clip-trim-l', 'trimL', 'Drag to trim start'), mk('clip-trim-r', 'trimR', 'Drag to trim end'), dotIn, dotOut, fade.tip);
       layer.appendChild(box);
     });
     waveWrap.appendChild(layer);
@@ -9189,12 +9899,23 @@
   async function attachInsertFile(ins, file) {
     if (!file) return false;
     if (ins.kind === 'video') {
-      const url = URL.createObjectURL(file);
+      // v6.3: transparent lower thirds (.mov ProRes 4444 / alpha) — Chrome cannot decode ProRes alpha, so the Mac Helper
+      // makes a transparent VP9 .webm preview proxy (yuva420p). The ORIGINAL file stays linked for Native Render.
+      let url = '', proxied = false, alphaPreview = false;
+      const wantsProxy = ins.alpha || /\.mov$/i.test(file.name);
+      if (wantsProxy && state.helper && state.helper.connected) {
+        try {
+          const pr = await requestAlphaPreviewProxy(file);
+          if (pr) { url = URL.createObjectURL(pr.blob); proxied = true; alphaPreview = pr.alpha; }
+        } catch (err) { console.warn('alpha preview proxy failed', err); }
+      }
+      if (!url) url = URL.createObjectURL(file);
       const v = document.createElement('video');
       v.src = url; v.muted = true; v.playsInline = true; v.preload = 'auto';
       await new Promise(res => { v.onloadeddata = res; v.onerror = res; setTimeout(res, 6000); });
       v.addEventListener('seeked', () => { if (!state.playing && isStudioStep()) updateMulticamMonitors(false); });
-      insertAssets[ins.id] = { el: v, kind: 'video', url, file, ok: v.videoWidth > 0 };
+      insertAssets[ins.id] = { el: v, kind: 'video', url, file, ok: v.videoWidth > 0, proxied, alphaPreview };
+      if (ins.alpha && !proxied && !(v.videoWidth > 0)) toast('"' + file.name + '": this browser cannot preview ProRes 4444 alpha — start the Mac Helper (v4.5+) for a transparent preview. Native Render uses the original file.');
       if (!(ins.srcDuration > 0) && isFinite(v.duration)) ins.srcDuration = Math.round(v.duration * 1000) / 1000;
       if (!ins.filename) ins.filename = file.name;
       ins.size = file.size; ins.relativePath = V.relOf(file);
@@ -9212,6 +9933,20 @@
       else if (ins.kind === 'video') { const f = V.findFileFor({ name: ins.filename, relativePath: ins.relativePath, size: ins.size }, filePool); if (f) await attachInsertFile(ins, f); }
     }
   }
+  /** v6.3: POST a video to the Mac Helper /api/proxy with alpha=auto -> transparent VP9 .webm when the source has alpha. */
+  async function requestAlphaPreviewProxy(file) {
+    const fd = new FormData();
+    fd.append('file', file, file.name || 'lower-third.mov');
+    fd.append('alpha', 'auto');
+    const r = await fetch(state.helper.url + '/api/proxy', { method: 'POST', headers: helperHeaders(false), body: fd });
+    if (!r.ok) throw new Error('Helper proxy failed (' + r.status + ')');
+    const blob = await r.blob();
+    const type = (r.headers.get('Content-Type') || blob.type || '').toLowerCase();
+    return { blob, alpha: type.indexOf('webm') >= 0 };
+  }
+  function addLowerThirdMovs(files) {
+    return addMediaInserts(files, { layout: 'overlay', alpha: true, lowerThird: true });
+  }
   async function addMediaInserts(files, opts) {
     opts = opts || {};
     const list = Array.from(files || []).filter(Boolean);
@@ -9222,10 +9957,10 @@
     const added = [];
     for (const f of list) {
       const isVideo = /^video\//.test(f.type) || /\.(mp4|mov|m4v|webm)$/i.test(f.name);
-      const ins = V.sanitizeInsert({ id: L.uid('ins'), name: f.name.replace(/\.[^.]+$/, '').slice(0, 40), kind: isVideo ? 'video' : 'image', filename: f.name, size: f.size, relativePath: V.relOf(f), start: at, duration: isVideo ? 6 : 5, layout: opts.layout || 'full', fade: 'smooth', fadeSec: 0.4 });
+      const ins = V.sanitizeInsert({ id: L.uid('ins'), name: (opts.lowerThird ? 'Lower Third · ' : '') + f.name.replace(/\.[^.]+$/, '').slice(0, 40), kind: isVideo ? 'video' : 'image', filename: f.name, size: f.size, relativePath: V.relOf(f), start: at, duration: isVideo ? 6 : 5, layout: opts.layout || 'full', fade: opts.alpha ? 'cut' : 'smooth', fadeSec: opts.alpha ? 0 : 0.4, alpha: !!opts.alpha, lowerThird: !!opts.lowerThird });
       try {
         await attachInsertFile(ins, f);
-        if (isVideo && ins.srcDuration > 0) ins.duration = Math.max(0.5, Math.min(ins.srcDuration, 30));
+        if (isVideo && ins.srcDuration > 0) ins.duration = Math.max(0.5, opts.lowerThird ? ins.srcDuration : Math.min(ins.srcDuration, 30));
         if (ins.start + ins.duration > state.duration) ins.start = Math.max(0, state.duration - ins.duration);
         state.mediaInserts.push(ins);
         added.push(ins);
@@ -9262,6 +9997,13 @@
       if (!a || !a.el) continue;
       const alpha = V.insertAlpha(ins, srcT);
       const r = V.insertRect(ins.layout, W, H);
+      if (ins.layout === 'overlay') {     // v6.3: transparent overlay (pre-rendered lower third) — never a black box
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        drawMediaFit(ctx, a.el, 0, 0, W, H, 'fit');
+        ctx.restore();
+        continue;
+      }
       ctx.save();
       ctx.globalAlpha = alpha;
       if (ins.layout !== 'full') {
@@ -9363,6 +10105,12 @@
         else th.textContent = a ? '🎞' : '⚠';
         if (ins.kind === 'video' && !a) th.title = 'Video file not linked — use Relink Media';
         const nm = document.createElement('span'); nm.className = 'media-name-lbl'; nm.textContent = ins.name;
+        if (ins.alpha) {
+          const bd = document.createElement('span'); bd.className = 'alpha-badge';
+          bd.textContent = a && a.alphaPreview ? 'α transparent' : 'α';
+          bd.title = a && a.alphaPreview ? 'Transparent preview (Mac Helper VP9 alpha proxy) · Native Render composites the original .mov with its alpha' : 'Transparent overlay · Native Render composites the original file with its alpha';
+          nm.appendChild(bd);
+        }
         const mkNum = (lbl, val, cls, on) => {
           const w = document.createElement('label'); w.className = 'media-field ' + cls;
           const s = document.createElement('span'); s.className = 'muted'; s.textContent = lbl;
@@ -9742,9 +10490,12 @@
     onFiles('insertMediaInput', files => addMediaInserts(files));
     if ($('addPhotosBtn')) $('addPhotosBtn').onclick = () => $('speakerPhotoInput').click();
     if ($('addInsertBtn')) $('addInsertBtn').onclick = () => $('insertMediaInput').click();
+    onFiles('lowerThirdMovInput', files => addLowerThirdMovs(files));
+    if ($('addLowerThirdMovBtn')) $('addLowerThirdMovBtn').onclick = () => $('lowerThirdMovInput').click();
+    if ($('gfxAddLtMov')) $('gfxAddLtMov').onclick = () => $('lowerThirdMovInput').click();
     if ($('b1AddBtn')) $('b1AddBtn').onclick = () => $('insertMediaInput').click();
     if ($('tlAddInsertBtn')) $('tlAddInsertBtn').onclick = () => $('insertMediaInput').click();
-    if ($('expManageVisualsBtn')) $('expManageVisualsBtn').onclick = () => { setStep('words'); setTimeout(() => { const el = $('mediaPanel'); if (el) { el.open = true; el.scrollIntoView({ block: 'start' }); } }, 80); };
+    if ($('expManageVisualsBtn')) $('expManageVisualsBtn').onclick = () => { setStep('words'); setTimeout(() => { openGfxPanel(true); const el = $('mediaPanel'); if (el) { el.open = true; el.scrollIntoView({ block: 'start' }); } }, 80); };
     if ($('photoAutoBtn')) $('photoAutoBtn').onclick = () => { pushUndo(); regeneratePhotoCuts(false); updateMulticamMonitors(true); };
     if ($('p1AutoBtn')) $('p1AutoBtn').onclick = () => { pushUndo(); regeneratePhotoCuts(false); updateMulticamMonitors(true); };
     if ($('maxHoldInput')) $('maxHoldInput').onchange = () => { const v = Number(String($('maxHoldInput').value).replace(',', '.')); state.autoSwitch.maxHoldSec = v > 0 ? v : 0; if (!(v > 0)) $('maxHoldInput').value = ''; };
@@ -10093,12 +10844,14 @@
       $('targetLufsWrap').hidden = state.mastering.masterMode !== 'lufs';
       rebuildMasterCache(true);
     };
+    let makeupUndo = false;
     $('makeupSlider').oninput = e => {
+      if (!makeupUndo) { pushUndo(); makeupUndo = true; }
       state.mastering.makeupDb = Number(e.target.value) || 0;
       $('makeupVal').textContent = (state.mastering.makeupDb >= 0 ? '+' : '') + state.mastering.makeupDb.toFixed(1) + ' dB';
-      rebuildMasterCache(false);
+      mixerChanged();
     };
-    $('makeupSlider').onchange = () => { pushUndo(); };
+    $('makeupSlider').onchange = () => { makeupUndo = false; };
     $('matchPeakBtn').onclick = () => {
       if (!masterCache || masterCache.inputPeakDb <= -110) return;
       pushUndo();
@@ -10299,6 +11052,10 @@
     $('exportFcpxmlBtn').onclick = exportResolveFcpxmlFile;
     if ($('resolveFpsSel')) $('resolveFpsSel').onchange = updateResolveCaptionNote;
     if ($('exportAssBtn')) $('exportAssBtn').onclick = exportAssFile;
+    if ($('exportTxtBtn')) $('exportTxtBtn').onclick = () => exportTranscriptTxtFile(false);
+    if ($('exportTxtPlainBtn')) $('exportTxtPlainBtn').onclick = () => exportTranscriptTxtFile(true);
+    if ($('exportTrJsonBtn')) $('exportTrJsonBtn').onclick = exportTranscriptJsonFile;
+    if ($('exportPremiereBtn')) $('exportPremiereBtn').onclick = () => exportPremiereXmlFile().catch(err => { console.error(err); toast('Premiere export failed: ' + err.message); });
 
                     $('splitClipBtn').onclick = splitSelectedAudioClipAtPlayhead;
     $('syncWaveToggleBtn').onclick = () => {
@@ -10355,7 +11112,7 @@
     if ($('c1CueTextInp')) {
       $('c1CueTextInp').onchange = e => {
         const v = e.target.value.trim();
-        if (v) updateSelCue(c => { c.text = v; });
+        if (v) updateSelCue(c => { if (c.text !== v) { c.text = v; syncTranscriptFromCue(c); } });
       };
     }
     $('c1CuePosSel').onchange = e => updateSelCue(c => { c.pos = e.target.value; });
@@ -10436,7 +11193,7 @@
     if (wantsHelper) checkHelperHealth(true);
 
     window.__podcastStudio = {
-      getState: () => ({
+      getState: () => (flushMasterIfPending(), {
         step: state.step, title: state.title, duration: state.duration, sampleRate: state.sampleRate,
         sourceInfo: state.sourceInfo, mastering: state.mastering, exportMode: state.exportMode, activePresetName: state.activePresetName,
         tracks: state.tracks.map(t => ({
@@ -10499,7 +11256,10 @@
       gradeStats: () => Object.assign({}, gradeStats), autoMatchAll: () => autoMatchCameras(null), detectCamera: id => detectCamera(state.cameras.find(c => c.id === id) || state.cameras[0], true), renderGradePanel,
       graphics: () => JSON.parse(JSON.stringify(state.graphics)), addGfx, deleteGfx, selectGfx, gfxSet,
       sttInfo, setSpeed, shuttleForward, shuttlePause, seekToStart, playbackRate: () => state.playbackRate, speed: () => state.speed,
-      liveStemCount: () => liveStems ? liveStems.items.length : 0,
+      liveStemCount: () => (liveEngine && liveEngine.streaming) ? Object.keys(liveEngine.nodes).length : (liveStems ? liveStems.items.length : 0),
+      liveSnapshot: () => liveEngine && typeof liveEngine.snapshot === 'function' ? liveEngine.snapshot() : null,
+      masterPending: () => masterPending,
+      flushMaster: () => { flushMasterIfPending(); return !masterPending; },
       view: () => { const v = getTimelineView(); return { t0: v.t0, t1: v.t1, span: v.span, width: v.width, pxPerSec: v.pxPerSec, extended: v.extended, viewAll: state.viewAll, zoom: v.zoom, maxZoom: v.maxZoom, viewport: $('rulerScroll').clientWidth }; },
       matchPlayheadSync: (camId, mT, cT) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return matchPlayheadSync(c, mT, cT); },
       openMatchPlayheadModal: (camId) => { const c = state.cameras.find(x => x.id === camId) || state.cameras[0]; return openMatchPlayheadModal(c); },
@@ -10537,6 +11297,21 @@
       serializeProject: () => L.serializeProject(state),
       applyLoadedProject: json => applyLoadedProject(typeof json === 'string' ? L.deserializeProject(json) : json),
       seekSrc: t => { state.playheadSrc = L.clamp(t, 0, state.duration); drawAllPlayheads(); updateTimeDisplay(); updateMulticamMonitors(true); },
+      v63: {
+        lines: () => (trUi.lines || []).map(l => ({ from: l.from, to: l.to, start: l.start, end: l.end, speaker: l.speaker, text: (state.transcript.words || []).slice(l.from, l.to + 1).map(w => w.text).join(' ') })),
+        startLineEdit: li => trStartLineEdit(li), commitLineText: (idxs, val) => trCommitLineText(idxs, val), syncTranscriptFromCue: cue => syncTranscriptFromCue(cue),
+        lastCueSync: () => (window.__podcastStudio && window.__podcastStudio.lastCueSync) || null,
+        trFloat: () => ({ on: trFloat.on, rect: trFloat.rect ? Object.assign({}, trFloat.rect) : null }), setTrFloating: on => setTrFloating(on),
+        secondScreen: () => ({ open: secondScreenOpen(), tracks: monWin.stream ? monWin.stream.getVideoTracks().length : 0 }), openSecondScreen: () => !!openSecondScreen(), closeSecondScreen: () => closeSecondScreen(false),
+        exportPremiere: () => exportPremiereXmlFile(), exportTranscriptTxt: plain => exportTranscriptTxtFile(!!plain), exportTranscriptJson: () => exportTranscriptJsonFile(),
+        lastPremiere: () => (window.__podcastStudio && window.__podcastStudio.lastPremiereExport) || null,
+        premiereXml: o => { refreshCaptionCues(); return L.exportPremiereXml(Object.assign({}, state, { customCues: state.customCues }), Object.assign({ cuts: renderCuts(), fps: 'auto', mediaPaths: {} }, o || {})); },
+        addLowerThirdMovs: files => addLowerThirdMovs(files), insertAsset: id => { const a = insertAssets[id]; return a ? { ok: a.ok, proxied: !!a.proxied, alphaPreview: !!a.alphaPreview, w: a.el && a.el.videoWidth } : null; },
+        sttProgress: () => { const w = $('trProgWrap'); return { hidden: !w || w.hidden || getComputedStyle(w).display === 'none', text: (($('trProgText') || {}).textContent || '') }; },
+        streaming: () => !!(liveEngine && liveEngine.streaming),
+        sttBusy: (b, t, f, k) => setSttBusy(b, t, f, k), helperConnected: () => !!(state.helper && state.helper.connected),
+        checkHelper: () => checkHelperHealth(true)
+      },
       v626: {
         setCamGrade: (id, g) => { const cam = state.cameras.find(c => c.id === id); if (cam) { setCamGrade(cam, Object.assign(G.defaultGrade(), g || {})); } return !!cam; },
         captionNote: () => (($('resolveCaptionNote') || {}).textContent || '')

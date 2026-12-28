@@ -100,7 +100,7 @@ def main():
             pg.route("http://localhost:8789/**", helper)
             pg.goto(url)
             pg.wait_for_function("() => !!%s" % S, timeout=30000)
-            assert pg.locator("#verPill").text_content().strip() in ("v6.2.5", "v6.2.6"), pg.locator("#verPill").text_content()
+            assert pg.locator("#verPill").text_content().strip() in ("v6.2.5", "v6.2.6", "v6.3"), pg.locator("#verPill").text_content()
             pg.evaluate("() => localStorage.setItem('podcast_studio_helper_token', 'e2e-token')")
             pg.evaluate("() => %s.checkHelperHealth(true)" % S)
             pg.wait_for_timeout(400)

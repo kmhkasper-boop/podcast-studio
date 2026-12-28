@@ -2429,3 +2429,91 @@ button:disabled,button[disabled]{opacity:.74}
 .tx-pro .tr-head { min-height: 30px; overflow-y: hidden; }
 .panel-body-words .tx-pro > .tr-words-flow.tr-doc { flex: 1 1 auto; min-height: 140px; }
 .tx-pro .tr-head { flex-wrap: wrap; overflow: visible; row-gap: 6px; }
+
+/* ==================== v6.3 ==================== */
+/* Dot-and-curve audio fades */
+.aclip-box .clip-fade-svg{position:absolute;left:0;right:0;top:15px;bottom:0;width:100%;height:calc(100% - 15px);pointer-events:none;z-index:3;overflow:visible}
+.trk-compact .aclip-box .clip-fade-svg{top:11px;height:calc(100% - 11px)}
+.clip-fade-svg .fade-shade{fill:rgba(4,6,12,.52)}
+.clip-fade-svg .fade-line{fill:none;stroke:#fbbf24;stroke-width:1.6px;stroke-linejoin:round;filter:drop-shadow(0 0 1.5px rgba(0,0,0,.9))}
+.aclip-box.selected .clip-fade-svg .fade-line,.aclip-box.fade-dragging .clip-fade-svg .fade-line{stroke:#fde68a;stroke-width:2px}
+.aclip-box .fade-dot{position:absolute;top:9px;width:12px;height:12px;border-radius:50%;z-index:6;cursor:ew-resize;pointer-events:auto;
+  background:#0b0d12;border:2px solid #fbbf24;box-shadow:0 0 0 2px rgba(0,0,0,.45);transition:transform .08s,background .08s}
+.aclip-box .fade-dot.set{background:#fbbf24;border-color:#fff7d6}
+.aclip-box .fade-dot:hover,.aclip-box.fade-dragging .fade-dot{transform:scale(1.3);background:#fde68a;border-color:#fff}
+.aclip-box .fade-dot::after{content:'';position:absolute;inset:-7px;border-radius:50%}
+.trk-compact .aclip-box .fade-dot{top:5px;width:10px;height:10px}
+.aclip-box .clip-fade-l.fade-dot,.aclip-box .clip-fade-r.fade-dot{top:9px}
+.trk-compact .aclip-box .clip-fade-l.fade-dot,.trk-compact .aclip-box .clip-fade-r.fade-dot{top:5px}
+.aclip-box .fade-tip{position:absolute;top:24px;z-index:8;padding:2px 7px;border-radius:5px;background:rgba(12,14,20,.94);border:1px solid #fbbf24;color:#fde68a;font-size:11px;font-weight:700;white-space:nowrap;pointer-events:none;box-shadow:0 4px 12px rgba(0,0,0,.5)}
+.aclip-box .fade-tip[hidden]{display:none}
+.clip-fade-shade-l,.clip-fade-shade-r{display:none}
+.track-row.solo-dimmed .track-wave-wrap{opacity:.55}
+
+/* Transcript: progress lives inside the transcript box; clustered lines with whole-line editing */
+.tr-box{position:relative;display:flex;flex-direction:column;flex:1 1 auto;min-height:0;gap:0}
+.tr-box .tr-words-flow.tr-doc{flex:1 1 auto;min-height:120px}
+.tr-box .tr-prog-in-box{flex:none;display:flex;align-items:center;gap:10px;margin:0 0 6px;padding:8px 10px;border:1px solid rgba(96,165,250,.35);border-radius:9px;background:rgba(37,99,235,.10);font-size:12px}
+.tr-box .tr-prog-in-box[hidden]{display:none!important}
+.tr-box .tr-prog-in-box progress{flex:0 1 220px;min-width:90px;height:8px;accent-color:#60a5fa}
+.tr-box .tr-prog-in-box span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tr-box .tr-prog-in-box.error{border-color:rgba(248,113,113,.55);background:rgba(239,68,68,.10)}
+.tr-box .tr-prog-in-box.error span{color:#fecaca;white-space:normal}
+.tr-box .tr-prog-in-box.error progress{display:none}
+.tr-prog-x{min-width:24px;padding:0 6px;font-size:15px;line-height:1}
+.transcript-panel.stt-busy .tr-words-flow .tr-empty{opacity:.5}
+.tr-doc .tr-text-lines{display:flex;flex-direction:column;gap:1px}
+.tr-doc .tr-line{display:block;padding:1px 6px;margin:0 -6px;border-radius:5px;line-height:1.6;cursor:text}
+.tr-doc .tr-line:hover{background:rgba(255,255,255,.035);box-shadow:inset 2px 0 0 rgba(96,165,250,.5)}
+.tr-doc .tr-line.editing{background:none;box-shadow:none;padding:2px 0}
+.tr-line-input{display:block;width:100%;box-sizing:border-box;min-height:30px;resize:none;overflow:hidden;margin:0;padding:4px 8px;font:inherit;font-size:14.5px;line-height:1.55;color:#fff;background:#0a1a33;border:1px solid #5aa9ff;border-radius:6px;box-shadow:0 0 0 3px rgba(90,169,255,.25);outline:none}
+.tr-pop-btn.on{background:rgba(96,165,250,.22);border-color:#60a5fa;color:#dbeafe}
+
+/* Transcript pop-out window */
+.transcript-panel.tr-floating{position:fixed;z-index:75;display:flex;flex-direction:column;gap:6px;padding:0 10px 10px;margin:0;background:#0e1116;border:none;border-radius:10px;overflow:hidden;box-shadow:0 0 0 1px rgba(255,255,255,.2),0 18px 50px rgba(0,0,0,.7)}
+.transcript-panel.tr-floating.dragging{box-shadow:0 0 0 1px #60a5fa,0 24px 60px rgba(0,0,0,.8);user-select:none}
+.tr-float-bar{display:none}
+.tr-floating .tr-float-bar{display:flex;align-items:center;gap:8px;height:34px;flex:none;margin:0 -10px;padding:0 6px 0 10px;background:#171b24;border-bottom:1px solid rgba(255,255,255,.08);cursor:grab;touch-action:none;user-select:none;color:#cfd5e2;font-size:12.5px}
+.tr-floating.dragging .tr-float-bar{cursor:grabbing}
+.tr-float-bar .spacer{flex:1}
+.tr-float-bar .tr-float-grip{opacity:.5;font-size:14px}
+.tr-float-bar .tr-float-sub{font-size:11px}
+.tr-float-bar button{height:24px;min-height:24px;padding:0 8px;font-size:12px}
+.tr-float-bar .tr-float-x{font-size:16px;padding:0 8px}
+.tr-floating .tr-head{flex-wrap:nowrap}
+.tr-floating .tr-box{flex:1 1 auto;min-height:0}
+.tr-floating .tr-words-flow.tr-doc{max-height:none}
+.tr-rz{display:none;position:absolute;z-index:4}
+.tr-floating .tr-rz{display:block}
+.tr-rz-n,.tr-rz-s{left:10px;right:10px;height:7px;cursor:ns-resize}.tr-rz-n{top:0}.tr-rz-s{bottom:0}
+.tr-rz-e,.tr-rz-w{top:10px;bottom:10px;width:7px;cursor:ew-resize}.tr-rz-e{right:0}.tr-rz-w{left:0}
+.tr-rz-ne,.tr-rz-nw,.tr-rz-se,.tr-rz-sw{width:14px;height:14px}
+.tr-rz-ne{top:0;right:0;cursor:nesw-resize}.tr-rz-sw{bottom:0;left:0;cursor:nesw-resize}
+.tr-rz-nw{top:0;left:0;cursor:nwse-resize}.tr-rz-se{bottom:0;right:0;cursor:nwse-resize}
+.tr-rz-se::after{content:'';position:absolute;right:3px;bottom:3px;width:8px;height:8px;border-right:2px solid rgba(255,255,255,.35);border-bottom:2px solid rgba(255,255,255,.35)}
+.tr-float-slot{margin:10px;padding:14px;border:1px dashed rgba(96,165,250,.45);border-radius:9px;color:#9fb3d1;font-size:12.5px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+
+/* Second Screen button */
+.pgm-2nd-btn{height:22px;padding:0 7px;font-size:11px;text-transform:none;letter-spacing:0;background:#1a1e27;display:inline-flex;align-items:center;gap:5px}
+.pgm-2nd-btn .ico{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.8}
+.pgm-2nd-btn.on{background:rgba(239,68,68,.18);border-color:#ef4444;color:#fecaca}
+@media (max-width:1360px){ .pgm-2nd-btn span{display:none} }
+
+/* Picture & Video inserts now live in the Graphics tab */
+.gfx-panel .media-panel.gfx-media{margin:12px 0 4px;flex:none}
+.gfx-panel .media-panel.gfx-media[open]{max-height:none;overflow:visible}
+.alpha-badge{display:inline-block;margin-left:6px;padding:0 5px;border-radius:4px;font-size:10px;font-weight:700;line-height:15px;vertical-align:1px;color:#c4b5fd;background:rgba(139,92,246,.18);border:1px solid rgba(139,92,246,.45)}
+#ltMovNote{font-size:11px;margin:4px 0 0}
+
+/* Export tab: transcript + Premiere cards */
+.transcript-export-card{border-color:rgba(62,207,142,.3)}
+.transcript-export-card .tr-exp-opts{display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+.transcript-export-card .btn-row,.premiere-card .btn-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.premiere-card{border-color:rgba(167,139,250,.35)}
+.premiere-card h3{color:#e9e3ff}
+#premiereHowTo{margin-top:8px;line-height:1.5}
+
+.tr-doc .tr-line .tr-word{line-height:inherit}
+/* the transcript box takes exactly the space left in the panel (never pushes the panel taller than the column) */
+.tx-pro > .tr-box{flex:1 1 auto;height:0;min-height:150px}
+.tr-box .tr-words-flow.tr-doc{flex:1 1 0;min-height:0}

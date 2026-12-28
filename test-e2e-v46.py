@@ -108,7 +108,7 @@ def run(url, real_dir=None):
             pg.route("http://127.0.0.1:8789/api/transcribe", transcribe)
             pg.goto(url, wait_until="networkidle", timeout=30000)
             pg.wait_for_selector("#folderDropZone")
-            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5", "v6.2.6")
+            assert pg.locator("#verPill").inner_text().strip() in ("v4.6", "v5.0", "v5.1", "v6.0", "v6.0.1", "v6.1", "v6.2", "v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5", "v6.2.6", "v6.3")
             ok("v4.6 shell loaded")
             for f in ("whisper-worker.js", "mxf.js", "livemix.js"):
                 assert urllib.request.urlopen(url.rstrip("/") + "/" + f).getcode() == 200, f
@@ -313,7 +313,7 @@ def run(url, real_dir=None):
             pl.click('button[data-step="cut"]'); pl.wait_for_selector(".track-gain input")
             s0 = st(pl); mics = [t for t in s0["tracks"] if not t["hidden"] and not t["isMainMix"] and "Mix" not in t["name"]]
             assert len(mics) == 3 and all(t["gainDb"] == 0 for t in s0["tracks"]), ("import default stays untouched (all gains 0 dB, no auto-level)", [(x["name"],x["gainDb"],x["hidden"],x["isMainMix"]) for x in s0["tracks"]])
-            assert s0["mastering"]["masterMode"] == "limiter" and s0["mastering"]["truePeakCeilingDb"] == -1.0
+            assert s0["mastering"]["masterMode"] == "lufs" and s0["mastering"]["targetLufs"] == -14 and s0["mastering"]["truePeakCeilingDb"] == -1.0  # v6.3: YouTube -14 LUFS default (+ clean -1 dBTP limiter)
             assert pl.eval_on_selector(".track-gain input", "e => [e.min, e.max]") == ["-24", "24"]
             pl.click("#playBtn"); pl.wait_for_function("() => window.__podcastStudio.isPlaying() && window.__podcastStudio.liveAudio() && window.__podcastStudio.liveAudio().mode === 'live'")
             eng0 = ps(pl, "liveAudio()")["id"]
@@ -337,7 +337,7 @@ def run(url, real_dir=None):
             lv = [p["resultSpeechDb"] for p in res["plan"] if not p["skipped"]]
             assert len(lv) == 3 and max(lv) - min(lv) < 0.6 and all(abs(x + 18) < 0.8 for x in lv), res["plan"]
             assert all(p["resultPeakDb"] <= -1.4 for p in res["plan"] if not p["skipped"]), res["plan"]
-            assert s2["mastering"]["truePeakCeilingDb"] == -1.0 and s2["mastering"]["masterMode"] == "limiter"
+            assert s2["mastering"]["truePeakCeilingDb"] == -1.0 and s2["mastering"]["masterMode"] == "lufs"
             pl.keyboard.press("Control+z"); pl.wait_for_timeout(500)
             s3 = st(pl); assert all(t["gainDb"] == 0 for t in s3["tracks"]), [t["gainDb"] for t in s3["tracks"]]
             ok("Auto-Level Mics: quiet / loud / mostly-silent mics land at %s dBFS speech (gains %s dB), peak-safe, applied live to the running graph, one Cmd/Ctrl+Z restores 0 dB; imports stay untouched" % (", ".join("%.1f" % x for x in lv), ", ".join("%+.1f" % v for v in g.values())))

@@ -312,7 +312,9 @@ test('Show Preset serialize/deserialize + v1/v2/v3 project schema compatibility'
   const p = L.BUILTIN_PRESETS[0];
   const backP = L.deserializePreset(L.serializePreset(Object.assign({}, p, { name: 'My Dutch Show', logoDataUrl: 'data:image/png;base64,AAAA' })));
   assert.strictEqual(backP.name, 'My Dutch Show');
-  assert.strictEqual(backP.mastering.masterMode, 'limiter');
+  assert.strictEqual(backP.mastering.masterMode, 'lufs');           // v6.3: built-in show preset = YouTube -14 LUFS target
+  assert.strictEqual(backP.mastering.targetLufs, -14);
+  assert.strictEqual(backP.mastering.truePeakCeilingDb, -1.0);      // clean transparent limiter ceiling unchanged
   assert.strictEqual(backP.logoDataUrl, 'data:image/png;base64,AAAA');
 
   const v3 = L.serializeProject({

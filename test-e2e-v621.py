@@ -104,7 +104,7 @@ def main():
             pg.on("pageerror", lambda e: errors.append("pageerror: %s" % e))
             pg.on("console", lambda m: errors.append("console.error: %s" % m.text) if m.type == "error" else None)
             pg.goto(url, wait_until="networkidle")
-            assert pg.locator("#verPill").text_content().strip() in ("v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5", "v6.2.6")
+            assert pg.locator("#verPill").text_content().strip() in ("v6.2.1", "v6.2.2", "v6.2.3", "v6.2.4", "v6.2.5", "v6.2.6", "v6.3")
             # audio-only (no cameras yet): photos drawer starts open
             pg.evaluate("() => { const s = %s; }" % S)
             open0 = pg.evaluate("() => { document.getElementById('mediaPanel').dataset.autoMode = ''; return null; }")
@@ -142,11 +142,12 @@ def main():
                 return { before: !!(tp.compareDocumentPosition(mp) & Node.DOCUMENT_POSITION_FOLLOWING), tTop: t.top, mTop: m.top, mOpen: mp.open,
                          bodyH: b.height, flowH: f.height, flowTop: f.top, bodyTop: b.top, mH: m.height, sttHidden: document.getElementById('trSttRow').hidden };
             }""")
-            assert geo['before'] and geo['tTop'] < geo['mTop'], geo
-            assert not geo['mOpen'], 'photos drawer should be collapsed in multicam: %s' % geo
+            # v6.3: Picture & Video Inserts moved into the Graphics tab -> the transcript owns the words panel
+            in_gfx = pg.evaluate("() => !!document.querySelector('#graphicsPanel #mediaPanel')")
+            assert in_gfx, geo
             assert geo['flowH'] >= 280 and geo['flowH'] / geo['bodyH'] >= 0.6, geo
             assert geo['sttHidden'], 'Whisper settings row should collapse once a transcript exists'
-            ok("1. Transcript above Speaker Photos & Inserts (drawer collapsed in multicam, open in audio-only); transcript viewport %.0f px = %.0f%% of the %.0f px panel" % (geo['flowH'], 100 * geo['flowH'] / geo['bodyH'], geo['bodyH']))
+            ok("1. Inserts live in the Graphics tab (v6.3); transcript viewport %.0f px = %.0f%% of the %.0f px panel" % (geo['flowH'], 100 * geo['flowH'] / geo['bodyH'], geo['bodyH']))
             # ---------------------------------------------------------- 1b. v6.2.2 toolbars never clipped (Whisper settings open)
             saved = pg.evaluate("() => JSON.parse(JSON.stringify(%s.transcript()))" % S)
             reps = []
@@ -197,11 +198,14 @@ def main():
             # ---------------------------------------------------------- 3. inline edit
             target = 3
             old = pg.evaluate("() => %s.transcript().words[%d].text" % (S, target))
+            # v6.3: double-click edits the WHOLE line (textarea) — replace just the target word inside it
             pg.dblclick("#trWordsFlow .tr-word[data-idx='%d']" % target)
-            pg.wait_for_selector("#trWordsFlow .tr-word[data-idx='%d'] input.tr-word-input" % target)
-            inside = pg.evaluate("() => !!document.querySelector('#trWordsFlow .tr-block .tr-text .tr-word input.tr-word-input')")
-            pg.keyboard.press("Control+A")
-            pg.keyboard.type("Kabelzzz")
+            pg.wait_for_selector("#trWordsFlow .tr-line textarea.tr-line-input")
+            inside = pg.evaluate("() => !!document.querySelector('#trWordsFlow .tr-block .tr-text .tr-line textarea.tr-line-input')")
+            ln = pg.evaluate("() => %s.v63.lines().find(l => l.from <= %d && l.to >= %d)" % (S, target, target))
+            val = pg.input_value("textarea.tr-line-input").split()
+            val[target - ln['from']] = 'Kabelzzz'
+            pg.fill("textarea.tr-line-input", " ".join(val))
             pg.keyboard.press("Enter")
             pg.wait_for_timeout(200)
             new = pg.evaluate("() => %s.transcript().words[%d].text" % (S, target))
@@ -212,16 +216,16 @@ def main():
             # Enter / F2 on a selected word also edits
             pg.click("#trWordsFlow .tr-word[data-idx='%d']" % (target + 1))
             pg.keyboard.press("F2")
-            pg.wait_for_selector("input.tr-word-input")
+            pg.wait_for_selector("textarea.tr-line-input")
             pg.keyboard.press("Escape")
             pg.wait_for_timeout(100)
-            assert not pg.locator("input.tr-word-input").count()
+            assert not pg.locator("textarea.tr-line-input").count()
             pg.evaluate("() => %s.undo()" % S)
             pg.wait_for_timeout(300)
             back = pg.evaluate("() => %s.transcript().words[%d].text" % (S, target))
             assert back == old, (back, old)
             pg.evaluate("() => { %s.v621; }" % S)
-            ok("3. Double-click turns '%s' into an inline input inside the sentence; Enter -> 'Kabelzzz' in transcript, C1 captions & SRT; F2/Escape; Undo restores" % old)
+            ok("3. Double-click opens the whole line for editing (v6.3) — '%s' changed inside it; Enter -> 'Kabelzzz' in transcript, C1 captions & SRT; F2/Escape; Undo restores" % old)
 
             # ---------------------------------------------------------- 4. find & replace
             word = pg.evaluate("() => { const ws = %s.transcript().words.map(w => w.text.toLowerCase()); const c = {}; ws.forEach(w => c[w] = (c[w] || 0) + 1); return Object.entries(c).filter(([w]) => w.length > 3).sort((a, b) => b[1] - a[1])[0][0]; }" % S)

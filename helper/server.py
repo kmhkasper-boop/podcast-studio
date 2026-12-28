@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 
-VERSION = "4.4.1"
+VERSION = "4.5.0"
 def detect_stt_backends():
     found = []
     for mod, name in (("mlx_whisper", "mlx-whisper"), ("faster_whisper", "faster-whisper")):
@@ -724,6 +724,29 @@ TOKEN = None  # set in main()
 
 
 
+ALPHA_PIX_PREFIXES = ("yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya8", "ya16", "pal8")
+
+
+def probe_video_alpha(path):
+    """v4.5.0: True when the first video stream carries an alpha channel (ProRes 4444 / PNG / QTRLE / VP9 alpha, ...)."""
+    try:
+        out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                       "-show_entries", "stream=codec_name,pix_fmt,profile:stream_tags=alpha_mode",
+                                       "-of", "json", path], text=True, timeout=30)
+        st = (json.loads(out or "{}").get("streams") or [{}])[0]
+    except Exception:
+        return False
+    pix = str(st.get("pix_fmt") or "").lower()
+    prof = str(st.get("profile") or "").lower()
+    tags = st.get("tags") or {}
+    if pix.startswith(ALPHA_PIX_PREFIXES) and pix != "pal8":
+        return True
+    if str(tags.get("alpha_mode") or tags.get("ALPHA_MODE") or "") == "1":
+        return True
+    # ffprobe reports ProRes 4444 as yuva444p10le only when the alpha plane is present; the profile alone is a hint
+    return st.get("codec_name") == "prores" and "4444" in prof and pix.startswith("yuva")
+
+
 def overlay_rect(layout, W, H):
     """Same geometry as PodcastV62.insertRect in the browser."""
     m = round(W * 0.03)
@@ -790,7 +813,8 @@ def build_overlay_filters(overlays, media_paths, inputs, cur_v, next_idx, W, H, 
         a, b = o["outStart"], o["outEnd"]
         d = b - a
         fade = max(0.0, min(float(o.get("fadeSec") or 0), d / 2))
-        x, y, w, h = overlay_rect(o.get("layout") or "full", W, H)
+        layout = o.get("layout") or "full"
+        x, y, w, h = overlay_rect(layout, W, H)
         idx = next_idx
         next_idx += 1
         if o.get("kind") == "video":
@@ -803,7 +827,13 @@ def build_overlay_filters(overlays, media_paths, inputs, cur_v, next_idx, W, H, 
         fades = ""
         if fade > 0.01:
             fades = f",fade=t=in:st={a:.3f}:d={fade:.3f}:alpha=1,fade=t=out:st={b - fade:.3f}:d={fade:.3f}:alpha=1"
-        parts.append(f"{src}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuva420p{fades}[in{n}]")
+        if layout == "overlay":
+            # v4.5.0: transparent full-frame overlay (pre-rendered lower third .mov with alpha): fit inside, pad with
+            # fully transparent pixels, keep the alpha plane all the way into the overlay filter
+            parts.append(f"{src}scale={w}:{h}:force_original_aspect_ratio=decrease,format=yuva420p,"
+                         f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1{fades}[in{n}]")
+        else:
+            parts.append(f"{src}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuva420p{fades}[in{n}]")
         parts.append(f"{cur_v}[in{n}]overlay={x}:{y}:enable='between(t,{a:.3f},{b:.3f})':eof_action=pass[iv{n}]")
         cur_v = f"[iv{n}]"
         n += 1
@@ -1441,7 +1471,7 @@ class HelperHandler(BaseHTTPRequestHandler):
                 "storyboardPreviews": True,
                 "captionsProres4444": True,
                 "reveal": True,
-                "capabilities": {"captions_prores4444": True, "captions_prores4444_binary": True, "storyboard_previews": True, "local_folder_mode": True, "locate_media": sys.platform == "darwin", "reveal": True},
+                "capabilities": {"captions_prores4444": True, "captions_prores4444_binary": True, "storyboard_previews": True, "local_folder_mode": True, "locate_media": sys.platform == "darwin", "reveal": True, "alpha_proxy": True, "alpha_overlay": True},
             })
             return
         if protected and not self._check_token():
@@ -1543,10 +1573,23 @@ class HelperHandler(BaseHTTPRequestHandler):
             return self._send_json(500, {"ok": False, "error": "ffmpeg not found on PATH"})
         tmpdir = make_job_tmp("ps-proxy-")
         try:
-            _, files = parse_multipart_to_dir(self, tmpdir)
+            fields, files = parse_multipart_to_dir(self, tmpdir)
             if "file" not in files:
                 return self._send_json(400, {"ok": False, "error": "Missing file field"})
             fname, in_path = files["file"]
+            alpha_req = str(fields.get("alpha") or "").lower()
+            if alpha_req in ("auto", "1", "true", "yes") and probe_video_alpha(in_path):
+                # v4.5.0: transparent preview proxy for alpha lower thirds — Chrome plays VP9 + alpha in .webm
+                out_path = os.path.join(tmpdir, "proxy-alpha.webm")
+                cmd = [
+                    "ffmpeg", "-y", "-v", "error", "-i", in_path,
+                    "-vf", "scale=-2:'min(720,ih)',format=yuva420p", "-r", "30",
+                    "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-b:v", "0", "-crf", "32",
+                    "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-an",
+                    out_path,
+                ]
+                subprocess.check_call(cmd)
+                return self._send_file(out_path, "video/webm", "proxy-alpha.webm")
             out_path = os.path.join(tmpdir, "proxy-720p.mp4")
             cmd = [
                 "ffmpeg", "-y", "-v", "error", "-i", in_path,

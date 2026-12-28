@@ -1,4 +1,4 @@
-# Podcast Studio Helper (v4.4.1 — Optional Local Companion)
+# Podcast Studio Helper (v4.5.0 — Optional Local Companion)
 
 Adds fast local **ffmpeg** 720p video proxies (keeping the source frame rate), native **1080p/4K MP4** rendering straight from local files (using the same transparent **Clean Limiter** — no loudnorm distortion, camera scratch audio never mixed in), one-click **Storyboard Studio previews** (`_previews/<name>.preview.mp4`), and optional local **Dutch Speech-to-Text** to [Podcast Studio](https://kmhkasper-boop.github.io/podcast-studio/) and [Storyboard Studio](https://kmhkasper-boop.github.io/storyboard-studio/).
 
@@ -22,6 +22,11 @@ The token lives in `~/Library/Application Support/PodcastStudioHelper/token` (re
 - Only `https://kmhkasper-boop.github.io` and pages on `http://localhost` / `http://127.0.0.1` may talk to the helper (exact match; `Origin: null` is refused).
 - Requests that change things or read local files need the `X-Helper-Token` header and `Content-Type: application/json`.
 - Local paths must be inside your home folder (not `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/Library/Keychains`) or on `/Volumes`. Renders only write `.mp4`/`.mov`/`.wav` and never overwrite an existing file unless asked, and only inside an output/export/render/cache/project folder.
+
+## Transparent lower thirds (v4.5.0)
+- `POST /api/proxy` with the form field `alpha=auto` probes the upload with ffprobe. When the video has an alpha channel (ProRes 4444, PNG/QTRLE, VP9 alpha, …) the helper returns a transparent **VP9 `.webm` (yuva420p)** preview that Chrome plays see-through. Opaque files still get the 720p H.264 proxy.
+- Native Render: inserts with the `overlay` layout are scaled to fit, padded with fully transparent pixels and composited with their alpha (no black box).
+- Health `capabilities` adds `alpha_proxy` and `alpha_overlay`.
 
 ## Storyboard Studio — Reveal in Finder (v4.4.1)
 Storyboard Studio's right-side panel has a **📂 Finder** button on every picture and clip. It calls `POST /api/reveal` (token required) with either

@@ -10,7 +10,7 @@ def check(c, m):
     results.append(bool(c)); print(('PASS ' if c else 'FAIL ') + m, flush=True)
 
 spec = importlib.util.spec_from_file_location('srv', HELPER); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
-check(srv.VERSION == '4.4.1', 'VERSION is 4.4.1')
+check(srv.VERSION >= '4.4.1', 'VERSION is 4.4.1+')
 base = Path(tempfile.mkdtemp(prefix='helper441-'))
 home = base / 'home'; vols = base / 'Volumes'; outside = Path(tempfile.mkdtemp(prefix='outside441-', dir='/var/tmp' if os.path.isdir('/var/tmp') else None))
 for d in ['home', 'priv', 'Volumes/T7/Lucas/The floor keeps the steps/Clips 1080p', 'Volumes/T7/Lucas/Sams toy train/Clips 1080p', 'home/Drive/My Drive/The floor keeps the steps/Clips 1080p']:
@@ -39,7 +39,7 @@ try:
         try:
             s, h = req('GET', '/api/health'); break
         except OSError: time.sleep(0.1)
-    check(s == 200 and h.get('version') == '4.4.1' and h.get('reveal') is True and h['capabilities'].get('reveal') is True, 'health: 4.4.1 + reveal capability')
+    check(s == 200 and h.get('version') >= '4.4.1' and h.get('reveal') is True and h['capabilities'].get('reveal') is True, 'health: 4.4.1+ reveal capability')
     tok = (base / 'priv' / 'tok').read_text().strip()
     s, j = req('POST', '/api/reveal', {'path': str(A)})
     check(s == 401, 'no token -> 401 (%s)' % s)

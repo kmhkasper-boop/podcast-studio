@@ -43,7 +43,7 @@
     <div class="tb-right">
     <button id="presetsBtn" class="btn-ghost" title="Reusable Show Presets (logo, Clean Limiter, captions, cameras)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1.1 5.9L12 16.9l-5.3 2.8 1.1-5.9L3.5 9.7l5.9-.8z"/></svg>Presets</button>
     <button id="helperBtn" class="btn-ghost helper-pill" title="Optional Local Mac Helper (ffmpeg proxies, Dutch Whisper STT, 4K local folder render)"><span class="status-led" id="helperLed"></span>Mac Helper</button>
-    <span class="pill ver" id="verPill">v6.2.6</span>
+    <span class="pill ver" id="verPill">v6.3</span>
     <button id="helpBtn" class="btn-ghost" title="Quick-Start Guide &amp; Keyboard Shortcuts">? Help</button>
     </div>
   </header>
@@ -62,6 +62,7 @@
   <input id="relinkFilesInput" type="file" multiple hidden accept="audio/*,video/*,image/*,.wav,.mp3,.m4a,.flac,.mp4,.mov,.m4v,.mxf,.png,.jpg,.jpeg,.webp">
   <input id="speakerPhotoInput" type="file" multiple hidden accept="image/*,.png,.jpg,.jpeg,.webp,.heic">
   <input id="insertMediaInput" type="file" multiple hidden accept="image/*,video/*,.png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.m4v,.webm">
+  <input id="lowerThirdMovInput" type="file" multiple hidden accept=".mov,.webm,.mp4,.m4v,video/quicktime,video/webm">
 
   <!-- 2. SIX-STEP WORKFLOW RAIL (48px, ALWAYS VISIBLE) -->
   <div id="stepRail" class="step-rail">
@@ -261,6 +262,7 @@
               <button id="pgmPlayBtn" class="icon-btn pgm-float-only" title="Play (Space)" aria-label="Play / Pause"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.8v14.4L19 12z" fill="currentColor" stroke="none"/></svg></button>
               <span id="pgmTimeOverlay" class="pgm-time-overlay">00:00.0</span>
               <button id="pgmFloatBtn" class="icon-btn pgm-float-btn" title="Pop the Program Monitor out into a floating window you can move and resize"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="12" height="12" rx="2"/><path d="M9 7V5.5A1.5 1.5 0 0 1 10.5 4H19a2 2 0 0 1 2 2v8.5a1.5 1.5 0 0 1-1.5 1.5H18"/></svg><span>Float</span></button>
+              <button id="secondScreenBtn" class="icon-btn pgm-2nd-btn" title="Second Screen: open a live duplicate of this preview in its own window — drag it to your other display and press F for fullscreen. The small preview here keeps running."><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="12" height="9" rx="1.5"/><rect x="9.5" y="9" width="12" height="9" rx="1.5"/><path d="M13 21h5"/></svg><span>Second Screen</span></button>
               <button id="fsPreviewBtn" class="icon-btn fs-btn" title="Fullscreen preview (F)" aria-label="Fullscreen preview (F)"><svg class="ico" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>Fullscreen</span><kbd>F</kbd></button>
             </div>
             <div class="mc-pgm-frame">
@@ -390,11 +392,11 @@
                       <span id="lufsText">Peak: — · GR: 0.0 dB · — LUFS</span>
                     </div>
                     <label class="mx-m-field" title="Master dynamics mode — Clean Limiter preserves authentic sound with zero distortion">
-                      <span class="muted">Limiter</span>
+                      <span class="muted">Master</span>
                       <select id="masterModeSel" aria-label="Master dynamics mode">
-                        <option value="limiter" selected>Clean Limiter</option>
+                        <option value="lufs" selected>Loudness Target (standard)</option>
+                        <option value="limiter">Clean Limiter only</option>
                         <option value="peak">Peak Norm</option>
-                        <option value="lufs">LUFS Target</option>
                       </select>
                     </label>
                     <label class="mx-m-field" id="makeupWrap" title="Clean input trim / makeup gain before limiter (-12 to +18 dB)">
@@ -409,11 +411,11 @@
                       </select>
                       <button id="matchPeakBtn" class="btn-ghost btn-xs" title="Cleanly adjust Gain so the loudest peak sits right at the limiter ceiling (no compression)">Match</button>
                     </div>
-                    <label class="mx-m-field" id="targetLufsWrap" hidden>
+                    <label class="mx-m-field" id="targetLufsWrap" title="Integrated loudness target. Every mode always ends in the transparent Clean Limiter at the True-Peak ceiling.">
                       <span class="muted">Target</span>
                       <select id="targetLufsSel" aria-label="Target loudness">
-                        <option value="-16" selected>-16 LUFS (Stereo)</option>
-                        <option value="-14">-14 LUFS (YouTube)</option>
+                        <option value="-14" selected>-14 LUFS (YouTube · standard)</option>
+                        <option value="-16">-16 LUFS (Spotify / Apple Podcasts)</option>
                         <option value="-19">-19 LUFS (Mono)</option>
                       </select>
                     </label>
@@ -480,6 +482,7 @@
           <button id="trPdfBtn" title="Download the transcript as a readable dialogue PDF (speaker turns, no timecodes, cut parts left out)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>PDF</button>
           <button id="trSettingsBtn" class="btn-ghost btn-xs tr-settings-btn" aria-expanded="false" aria-controls="trSttRow" title="Whisper settings: language, model, speed, engine">⚙ Settings</button>
           <div class="spacer"></div>
+          <button id="trPopBtn" class="btn-ghost btn-xs tr-pop-btn" title="Pop the transcript out into a floating window you can move and resize — keep it open next to Cut, Mix or Graphics">⧉ Pop out</button>
           <label class="inline-ctrl"><span class="muted">Style</span>
             <select id="capStyleSel" aria-label="Caption style">
               <option value="studio" selected>Studio Clean</option>
@@ -521,12 +524,6 @@
           </label>
           <span id="trEngineNote" class="muted tr-engine-note"></span>
         </div>
-        <div id="trProgWrap" class="tr-prog" hidden>
-            <progress id="trProgBar" max="1" value="0"></progress>
-            <span id="trProgText" class="muted" role="status" aria-live="polite"></span>
-            <button id="trCancelBtn" class="danger" hidden>Cancel</button>
-            <button id="trRetryBtn" class="primary" hidden>Retry</button>
-          </div>
         <div class="tr-findbar" role="search">
           <span class="tr-find-field">
             <svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5.5 5.5"/></svg>
@@ -539,7 +536,7 @@
           <button id="trFillersBtn" class="btn-ghost btn-xs tr-fillers-btn" aria-expanded="false" aria-controls="trFillersBar" title="Show detected fillers / bloopers" hidden>✂ Fillers</button>
           <span class="spacer"></span>
           <span id="trSelInfo" class="muted tr-sel-info"></span>
-          <button id="trEditWordBtn" class="btn-xs" title="Edit the selected word inline (or double-click it, Enter, F2)" disabled>✎ Edit Word</button>
+          <button id="trEditWordBtn" class="btn-xs" title="Edit the whole line of the selected word (or double-click the line, Enter, F2)" disabled>✎ Edit Line</button>
           <button id="trCutBtn" class="danger btn-xs" title="Cut Selection: ripple-cut the selected words across all audio tracks &amp; cameras (Delete)" disabled>✂ Cut</button>
           <button id="trRestoreBtn" class="btn-xs" title="Restore: bring back cut words in the selection" disabled>↺ Restore</button>
           <span id="trReplaceField" class="tr-find-field tr-replace-field" hidden>
@@ -549,28 +546,17 @@
           </span>
         </div>
         <div id="trFillersBar" class="tr-fillers" hidden></div>
-        <div id="trWordsFlow" class="tr-words-flow tr-doc" tabindex="0" role="textbox" aria-multiline="true" aria-readonly="true" aria-label="Transcript — click a word to seek, double-click to edit"></div>
+        <div id="trBox" class="tr-box">
+          <div id="trProgWrap" class="tr-prog tr-prog-in-box" hidden>
+            <progress id="trProgBar" max="1" value="0"></progress>
+            <span id="trProgText" class="muted" role="status" aria-live="polite"></span>
+            <button id="trCancelBtn" class="danger btn-xs" hidden>Cancel</button>
+            <button id="trRetryBtn" class="primary btn-xs" hidden>Retry</button>
+            <button id="trProgDismiss" class="btn-ghost btn-xs tr-prog-x" title="Dismiss" aria-label="Dismiss message" hidden>×</button>
+          </div>
+          <div id="trWordsFlow" class="tr-words-flow tr-doc tr-lines" tabindex="0" role="textbox" aria-multiline="true" aria-readonly="true" aria-label="Transcript — click a word to seek, double-click a line to edit the whole line"></div>
+        </div>
       </div>
-      <details id="mediaPanel" class="media-panel">
-        <summary><strong>🖼 Pictures &amp; Video Inserts</strong> <span class="muted">speaker photos (audio-only) · B-roll inserts on B1</span> <span id="mediaPanelCount" class="media-count"></span></summary>
-        <div class="media-sec">
-          <div class="media-sec-head">
-            <strong>Speaker Photos</strong> <span id="photoCountLbl" class="muted"></span>
-            <span class="spacer"></span>
-            <button id="photoAutoBtn" class="btn-ghost btn-xs" title="Switch the picture to whoever speaks (uses the mic tracks)" disabled>⟳ Auto-Switch Pictures</button>
-            <button id="addPhotosBtn" class="btn-secondary btn-xs">+ Photos</button>
-          </div>
-          <div id="speakerPhotoList" class="media-list"></div>
-        </div>
-        <div class="media-sec">
-          <div class="media-sec-head">
-            <strong>Picture / Video Inserts</strong> <span id="insertCountLbl" class="muted"></span>
-            <span class="spacer"></span>
-            <button id="addInsertBtn" class="btn-secondary btn-xs">+ Insert at Playhead</button>
-          </div>
-          <div id="insertList" class="media-list"></div>
-        </div>
-      </details>
 
       <div id="graphicsPanel" class="gfx-panel" hidden>
         <div class="gfx-head">
@@ -581,6 +567,7 @@
           <button id="gfxAddText" title="Add on-screen text at the playhead">＋ Text</button>
           <button id="gfxAddLogo" title="Upload a logo / watermark image (stays on this computer)">＋ Logo / Watermark…</button>
           <button id="gfxAddQr" title="Add a QR code (website / link) at the playhead">＋ QR Code</button>
+          <button id="gfxAddLtMov" title="Add a pre-rendered lower third (.mov with transparent background / ProRes 4444, or .webm alpha) at the playhead">＋ Lower Third (.mov)</button>
           <input id="gfxLogoInput" type="file" accept="image/*" hidden>
           <button id="gfxCloseBtn" class="trk-btn" title="Hide this panel (graphics stay)">Hide</button>
         </div>
@@ -588,6 +575,28 @@
           <div id="gfxList" class="gfx-list"></div>
           <div id="gfxInspector" class="gfx-inspector"></div>
         </div>
+        <details id="mediaPanel" class="media-panel gfx-media" open>
+          <summary><strong>🖼 Pictures, Video Inserts &amp; Pre-rendered Lower Thirds</strong> <span class="muted">speaker photos (audio-only) · B-roll and transparent .mov lower thirds on B1</span> <span id="mediaPanelCount" class="media-count"></span></summary>
+          <div class="media-sec">
+            <div class="media-sec-head">
+              <strong>Speaker Photos</strong> <span id="photoCountLbl" class="muted"></span>
+              <span class="spacer"></span>
+              <button id="photoAutoBtn" class="btn-ghost btn-xs" title="Switch the picture to whoever speaks (uses the mic tracks)" disabled>⟳ Auto-Switch Pictures</button>
+              <button id="addPhotosBtn" class="btn-secondary btn-xs">+ Photos</button>
+            </div>
+            <div id="speakerPhotoList" class="media-list"></div>
+          </div>
+          <div class="media-sec">
+            <div class="media-sec-head">
+              <strong>Picture / Video Inserts</strong> <span id="insertCountLbl" class="muted"></span>
+              <span class="spacer"></span>
+              <button id="addLowerThirdMovBtn" class="btn-secondary btn-xs lt-mov-btn" title="Add a pre-rendered lower third with a transparent background (.mov ProRes 4444 / .webm with alpha) at the playhead — full-frame overlay, no black box">＋ Lower Third (.mov alpha)</button>
+              <button id="addInsertBtn" class="btn-secondary btn-xs">+ Insert at Playhead</button>
+            </div>
+            <div id="insertList" class="media-list"></div>
+            <p class="muted tiny lt-mov-note" id="ltMovNote">Pre-rendered lower thirds: export them from After Effects / Motion / Resolve as <strong>ProRes 4444 .mov with alpha</strong> (or a .webm with alpha). They play over the picture with their transparent background — in the preview (Chrome gets a transparent preview proxy from the Mac Helper), on the second screen and in Native Render.</p>
+          </div>
+        </details>
       </div>
 
           </div>
@@ -735,6 +744,17 @@
                   </div>
                 </div>
 
+                <!-- v6.3: Captions Lane (C1) sits on TOP of the track stack (cue editor lives in Inspector) -->
+                <div id="captionLaneRow" class="caption-lane-row" hidden>
+                  <div class="caption-lane-head">
+                    <div class="caption-lane-title">
+                      <span class="track-lane-badge cap">C1</span>
+                      <span>Captions</span>
+                    </div>
+                  </div>
+                  <div id="captionLaneTrack" class="caption-lane-track"></div>
+                </div>
+
                 <!-- Camera Cuts Lane -->
                 <div id="camLaneRow" class="cam-lane-row" hidden>
                   <div class="cam-lane-head">
@@ -749,17 +769,6 @@
 
                 <!-- Video Tracks (V1–V5) -->
                 <div id="videoTracksContainer" class="video-tracks-container" hidden></div>
-
-                <!-- Captions Lane (C1 — clean header; cue editor lives in Inspector!) -->
-                <div id="captionLaneRow" class="caption-lane-row" hidden>
-                  <div class="caption-lane-head">
-                    <div class="caption-lane-title">
-                      <span class="track-lane-badge cap">C1</span>
-                      <span>Captions</span>
-                    </div>
-                  </div>
-                  <div id="captionLaneTrack" class="caption-lane-track"></div>
-                </div>
 
                 <!-- Graphics Lane (G1) -->
                 <div id="graphicsLaneRow" class="caption-lane-row gfx-lane-row" hidden>
@@ -998,12 +1007,26 @@
             </div>
             <div class="export-sub-btns">
               <button id="exportHelperBtn" class="accent2 helper-render-btn" disabled title="Native Render (Mac Helper): renders the MP4 on your Mac with native FFmpeg and the Apple Silicon video encoder instead of inside this browser tab. Much faster and no browser memory limits, so best for long episodes and 4K. Includes camera switches, take In/Out, Clean Limiter, burned-in captions, speaker photos, inserts and logo. Colour grades and graphics (lower thirds, text, QR) are only in Export MP4 (browser). Needs the Podcast Studio Mac Helper running."><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12z"/></svg><span class="hrb-text"><span class="hrb-title">Native Render (Mac Helper)</span><span class="hrb-sub">Fast native FFmpeg + Apple Silicon render via Mac Helper — best for long or 4K exports</span></span></button>
-              <button id="exportSrtBtn" title="Download Dutch .srt subtitle file (re-timed to your cuts)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .srt</button>
-              <button id="exportVttBtn" title="Download WebVTT .vtt subtitle file"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .vtt</button>
-              <button id="exportAssBtn" title="Download styled Advanced SubStation Alpha (.ass) subtitles"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .ass</button>
-              <button id="exportPdfBtn" title="Download the transcript as a readable dialogue PDF (speaker turns, no timecodes, cut parts left out)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>📄 Transcript PDF</button>
             </div>
 
+
+          <div class="card transcript-export-card" id="transcriptExportCard">
+            <h3>📝 Transcript &amp; Captions</h3>
+            <p class="muted tiny" id="trExportNote">Timed on the edited episode (your cuts and take In/Out). Cut words are left out.</p>
+            <div class="form-row inline-row tr-exp-opts">
+              <label class="chk"><input type="checkbox" id="trExpSpeakersChk" checked> Speaker names</label>
+              <label class="chk"><input type="checkbox" id="trExpTimesChk" checked> Timestamps</label>
+            </div>
+            <div class="export-sub-btns tr-exp-btns">
+              <button id="exportTxtBtn" title="Readable transcript as plain text (.txt) — speaker turns, optional timestamps"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Transcript .txt</button>
+              <button id="exportTxtPlainBtn" title="Plain text only: no speakers, no timestamps (.txt)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Plain .txt</button>
+              <button id="exportTrJsonBtn" title="Word-level transcript with speakers and times (.json) — re-importable in Podcast Studio"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Transcript .json</button>
+                <button id="exportSrtBtn" title="Download Dutch .srt subtitle file (re-timed to your cuts)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .srt</button>
+                <button id="exportVttBtn" title="Download WebVTT .vtt subtitle file"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .vtt</button>
+                <button id="exportAssBtn" title="Download styled Advanced SubStation Alpha (.ass) subtitles"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>Export .ass</button>
+                <button id="exportPdfBtn" title="Download the transcript as a readable dialogue PDF (speaker turns, no timecodes, cut parts left out)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>📄 Transcript PDF</button>
+            </div>
+          </div>
           <div class="card resolve-card" id="resolveExportCard">
             <h3>🎬 DaVinci Resolve Timeline</h3>
             <div class="form-row">
@@ -1020,6 +1043,20 @@
               <button id="exportSplitWavsBtn" title="Downloads full-length unedited source mic WAVs for DaVinci Resolve relinking"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>Split Source Mic WAVs (for Resolve)</button>
             </div>
             <p class="muted tiny" id="resolveHowTo"><strong>In DaVinci Resolve:</strong> 1) start a <em>new, empty</em> project and set <strong>File ▸ Project Settings ▸ Master Settings ▸ Timeline frame rate</strong> to the rate shown here (it locks once media is in the project). 2) <strong>File ▸ Import ▸ Timeline…</strong> and pick the <code>.fcpxml</code> (Multicam) or the <code>.otio</code> (flat); leave <em>Automatically import source clips into media pool</em> ticked. Cameras relink by file name + embedded start timecode, the mic WAVs by their full path (Mac Helper running). Camera scratch audio is never included. 3) <strong>Grades:</strong> Project Settings ▸ Color Management ▸ <em>Open LUT Folder</em>, drop the <code>.cube</code> files in, <em>Update Lists</em>, then Media Pool ▸ right-click each camera clip ▸ <strong>3D LUT</strong> ▸ its LUT — that grades every cut and every multicam angle of that camera at once. 4) <strong>Captions:</strong> right-click in the Media Pool ▸ <em>Import Subtitle…</em> ▸ the <code>.srt</code>, then right-click it ▸ <strong>Insert Selected Subtitles to Timeline Using Timecode</strong>.</p>
+          </div>
+
+          <div class="card premiere-card" id="premiereExportCard">
+            <h3>🎞 Adobe Premiere Pro Sequence</h3>
+            <div class="form-row">
+              <label class="chk" title="V1 = your switched program. Every synced camera angle sits on its own track above it (track turned off, so the program stays visible) — ready for re-picking shots or Premiere's Multi-Camera."><input type="checkbox" id="premiereStackChk" checked> Include every synced camera angle (V2…, tracks off) above the switched program on V1</label>
+              <label class="chk"><input type="checkbox" id="premiereSrtChk" checked> Also download captions as .srt (Premiere caption track, starts at 00:00:00:00)</label>
+              <label class="chk" title="One 33³ .cube per graded camera. In Premiere: Lumetri Color ▸ Basic Correction ▸ Input LUT ▸ Browse… and pick the camera's .cube."><input type="checkbox" id="premiereLutChk" checked> Also download camera grades as .cube LUTs (Lumetri Color ▸ Input LUT)</label>
+              <label class="chk">Sequence fps <select id="premiereFpsSel"><option value="auto" selected>Match cameras (recommended)</option><option value="23.976">23.976</option><option value="24">24</option><option value="25">25</option><option value="29.97">29.97</option><option value="30">30</option><option value="50">50</option><option value="59.94">59.94</option><option value="60">60</option></select></label>
+            </div>
+            <div class="export-btns">
+              <button id="exportPremiereBtn" class="primary"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M8 15V9h2.6a2 2 0 0 1 0 4H8M14.5 15v-4m0 1.2c.5-.9 1.3-1.3 2.3-1.2"/></svg>Export Premiere Pro .xml</button>
+            </div>
+            <p class="muted tiny" id="premiereHowTo"><strong>In Premiere Pro:</strong> <strong>File ▸ Import…</strong> and pick the <code>.xml</code> — it becomes a bin with the sequence (frame rate and size of your cameras). Cameras are picture-only (camera scratch audio is never included); your mic WAVs sit on A1…, in sync (stereo files split into L/R). With the Mac Helper running every file carries its full path and links straight away; otherwise use <em>Link Media</em> once. Captions: <strong>File ▸ Import</strong> the <code>.srt</code> and drag it onto the sequence at 00:00:00:00. Grades: Lumetri Color ▸ <em>Input LUT</em> ▸ Browse ▸ the camera's <code>.cube</code>.</p>
           </div>
           </div>
         </div>
